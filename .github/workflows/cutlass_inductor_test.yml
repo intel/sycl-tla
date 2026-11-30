@@ -140,6 +140,8 @@ jobs:
 
       - name: Run TorchInductor Backend test
         shell: bash
+        # Normally ~120 min; fail fast instead of hanging until the 6h job limit
+        timeout-minutes: 150
         run: |
           rm -rf /tmp/torchinductor_*
           source ~/.pytorch-venv/bin/activate
