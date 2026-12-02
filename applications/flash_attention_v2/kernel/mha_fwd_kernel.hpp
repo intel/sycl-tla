@@ -814,9 +814,9 @@ public:
     int const seq_len_qo = s.seq_len_qo;
     int const seq_len_kv = s.seq_len_kv;
     int const seq_len_kv_cache = s.seq_len_kv_cache;
-    __builtin_assume(seq_len_qo >= 0);
-    __builtin_assume(seq_len_kv >= 0);
-    __builtin_assume(seq_len_kv_cache >= 0);
+    MHA_ASSUME(seq_len_qo >= 0);
+    MHA_ASSUME(seq_len_kv >= 0);
+    MHA_ASSUME(seq_len_kv_cache >= 0);
 
     int thr_id = int(ThreadIdxX());
     constexpr int q_sg_tile = get<0>(shape_div(TileShapeQK{}, shape(SubgroupLayoutQK{})));
@@ -956,9 +956,9 @@ public:
 
       auto sequence_length_shape = get_sequence_length_shape(s, idx_b);
       auto [seq_len_qo, seq_len_kv, seq_len_kv_cache] = sequence_length_shape;
-      __builtin_assume(seq_len_qo >= 0);
-      __builtin_assume(seq_len_kv >= 0);
-      __builtin_assume(seq_len_kv_cache >= 0);
+      MHA_ASSUME(seq_len_qo >= 0);
+      MHA_ASSUME(seq_len_kv >= 0);
+      MHA_ASSUME(seq_len_kv_cache >= 0);
       int q_rows = seq_len_qo;
       if constexpr (TileScheduler::kGqaFusion) {
         q_rows *= head_group_q;
@@ -1590,9 +1590,9 @@ public:
     int const seq_len_qo = int(s.seq_len_qo);
     int const seq_len_kv = int(s.seq_len_kv);
     int const seq_len_kv_cache = int(s.seq_len_kv_cache);
-    __builtin_assume(seq_len_qo >= 0);
-    __builtin_assume(seq_len_kv >= 0);
-    __builtin_assume(seq_len_kv_cache >= 0);
+    MHA_ASSUME(seq_len_qo >= 0);
+    MHA_ASSUME(seq_len_kv >= 0);
+    MHA_ASSUME(seq_len_kv_cache >= 0);
 
     int thr_id = int(ThreadIdxX());
     constexpr int kv_tile_size = get<1>(TileShapeQK{});
@@ -1697,9 +1697,9 @@ public:
       int head_kv = batch_head_id % s.num_heads_kv;
       int idx_b = batch_head_id / s.num_heads_kv;
       auto [q_len, kv_len, cache_len] = sequence_lengths(s, idx_b);
-      __builtin_assume(q_len >= 0);
-      __builtin_assume(kv_len >= 0);
-      __builtin_assume(cache_len >= 0);
+      MHA_ASSUME(q_len >= 0);
+      MHA_ASSUME(kv_len >= 0);
+      MHA_ASSUME(cache_len >= 0);
       int local_k_blocks = cute::ceil_div(cache_len + kv_len, kv_tile_size);
       int active_partitions = num_partitions;
       if constexpr (is_var_len) {
