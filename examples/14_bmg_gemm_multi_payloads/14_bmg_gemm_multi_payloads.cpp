@@ -296,6 +296,8 @@ gemm_multi_payload_device(ATensor  const& A,     // (M,K)
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
+template <class...> class MultiPayloadGemmKernel;
+
 struct ExampleRunner {
 
   // The code section below describes datatype for input, output matrices and computation between
@@ -416,7 +418,8 @@ struct ExampleRunner {
       intelex::grf_size<256>
     };
 
-    auto event = Q.parallel_for(sycl::nd_range<2>(global, local), kernel_props,
+    auto event = Q.parallel_for<MultiPayloadGemmKernel<ATensor, BTensor, DTensor>>(
+      sycl::nd_range<2>(global, local), kernel_props,
       [=](auto) {
         auto D = mD;
         gemm_multi_payload_device(mA, mB, D, TiledMma{});

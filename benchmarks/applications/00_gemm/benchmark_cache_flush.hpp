@@ -57,6 +57,9 @@ enum class CacheFlushMode {
 /// FlushKernel mode (runs a flush kernel between iterations).
 /// The benchmark loop uses a uniform interface regardless of mode.
 ///////////////////////////////////////////////////////////////////////////////////////////////////
+// Named kernel: a host compiler other than clang (-fsycl-host-compiler) rejects unnamed kernel lambdas.
+template <class Helper> class CacheFlushKernel;
+
 template <
   class ElementA,
   class ElementB,
@@ -92,7 +95,7 @@ struct CacheFlushHelper {
     cache_dtype* mem_to = reinterpret_cast<cache_dtype*>(dev_cache_block.get());
     cache_dtype* mem_from = reinterpret_cast<cache_dtype*>(dev_cache_block.get() + sizeof(cache_dtype));
 
-    q.parallel_for(sycl::nd_range<1>(global_size, local_size), [=](auto idx) {
+    q.parallel_for<CacheFlushKernel<CacheFlushHelper>>(sycl::nd_range<1>(global_size, local_size), [=](auto idx) {
       size_t i = idx.get_global_id();
       if (i < num_elements) {
         mem_to[0] += mem_from[i];

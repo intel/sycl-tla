@@ -160,6 +160,17 @@ auto prefill_tile(detail::XeFmhaFwdConfig<Causal, BlockScale, ShapeQK, ShapePV, 
 
 } // namespace
 
+// Named kernels at namespace scope: a host compiler other than clang
+// (-fsycl-host-compiler) rejects unnamed kernel lambdas.
+class SinglePageOffsetsKernel;
+class PageDivisionKernel;
+// Device pass only: a g++ host pass rejects the unknown attribute under -Werror.
+#ifdef __SYCL_DEVICE_ONLY__
+#define FMHA_TEST_SUB_GROUP_16 [[sycl::reqd_sub_group_size(16)]]
+#else
+#define FMHA_TEST_SUB_GROUP_16
+#endif
+
 TEST(XE_FMHA_Fwd_Api, dispatch_parts_runs_the_part_of_the_selected_format) {
   sycl::queue queue{sycl::property::queue::in_order{}};
   for (std::string const dtype : {"bf16", "fp8_e4m3"}) {
@@ -889,8 +900,8 @@ TEST(XE_FMHA_Fwd_Api, decode_single_page_offsets_skip_length_scan) {
   int const* cu = cumulative.get();
   int* counts = reads.get();
   int* output = offsets.get();
-  queue.parallel_for(sycl::nd_range<1>{16, 16},
-      [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+  queue.parallel_for<SinglePageOffsetsKernel>(sycl::nd_range<1>{16, 16},
+      [=](sycl::nd_item<1> item) FMHA_TEST_SUB_GROUP_16 {
         PageOffsetShape const single{{3, cu, counts}, {253, cu + 5, counts}};
         PageOffsetShape const multiple{{3, cu, counts + 1}, {253, cu + 5, counts + 1}};
         PageOffsetShape const prefill{{3, cu, counts + 2}, {253, cu + 10, counts + 2}};
@@ -933,8 +944,8 @@ TEST(XE_FMHA_Fwd_Api, decode_page_division_preserves_ragged_prefixes_and_reads) 
   int const* cu = lengths.get();
   int* counts = reads.get();
   int* output = offsets.get();
-  queue.parallel_for(sycl::nd_range<1>{cases * 16, 16},
-      [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+  queue.parallel_for<PageDivisionKernel>(sycl::nd_range<1>{cases * 16, 16},
+      [=](sycl::nd_item<1> item) FMHA_TEST_SUB_GROUP_16 {
         int const index = int(item.get_group_linear_id()), batch = index % width;
         int const page_size = page_sizes[index / width];
         PageOffsetShape const before{{3, cu, counts + index}, {1023, cu + width, counts + index}};
