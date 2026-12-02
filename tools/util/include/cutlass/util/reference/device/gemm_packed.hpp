@@ -137,7 +137,7 @@ void gemm_packed(int M, int N, int K, int L, float alpha, float beta,
               ? static_cast<float>(Bl[b_row ? std::size_t(gk) * ldb + gn_ : std::size_t(gn_) * ldb + gk])
               : 0.f;
         }
-        it.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(it.get_group());
 
         for (int kk = 0; kk < BK; ++kk) {
           float a[RT], b[RT];
@@ -153,7 +153,7 @@ void gemm_packed(int M, int N, int K, int L, float alpha, float beta,
             }
           }
         }
-        it.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(it.get_group());
       }
 
       for (int i = 0; i < RT; ++i) {
