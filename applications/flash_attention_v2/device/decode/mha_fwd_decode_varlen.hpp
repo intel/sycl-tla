@@ -44,6 +44,7 @@
 #pragma once
 
 #include "device/mha_fwd_entry.hpp"
+#include "device/decode/mha_fwd_decode_blhd_flat.hpp"
 #include "utils/mha_port.hpp"
 
 namespace MHA_NAMESPACE::device {
@@ -358,6 +359,22 @@ struct XeFmhaFwdDecodeVarlen<128> {
 
     // Packed Q rows = GQA group * Q length; decode varlen requires Q length = 1.
     const int total_rows = args.num_heads_q / args.num_heads_kv;
+
+#if INTEL_TARGET_XE35
+    if constexpr (std::is_same_v<D, dtype::Fp8E4M3>) {
+      if (fmha_blhd_flat_decode_varlen_d128_fp8_eligible(args)) {
+        // fmha-split-label: blhd_flat_d128_hkv4_g8
+        if (total_rows == 8)
+          return visit(XeFmhaFwdBlhdFlatDecodeConfig<4, 8, 128, cutlass::float_e4m3_t>{});
+        // fmha-split-label: blhd_flat_d128_hkv4_g16
+        if (total_rows == 16)
+          return visit(XeFmhaFwdBlhdFlatDecodeConfig<4, 16, 128, cutlass::float_e4m3_t>{});
+        // fmha-split-label: blhd_flat_d128_hkv4_g4
+        if (total_rows == 4)
+          return visit(XeFmhaFwdBlhdFlatDecodeConfig<4, 4, 128, cutlass::float_e4m3_t>{});
+      }
+    }
+#endif
 
     if (total_rows <= 8)
       return FMHA_RUN_Q(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8);

@@ -1851,11 +1851,12 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
       /* Compute row-wise maxima for this block */
       auto tS_bmax = reduce<1, ReduceMode::Full, /*EnableFast64Rows=*/!CausalMask>(tSrS, sycl::maximum<void>{});
 
-      constexpr bool kUnconditionalRescale = !BlockScale && !BlhdGqa
-          && ((Stages == 1 && (sizeof_bits_v<typename TensorK::element_type> == 16
-                               || (F8kvF16mma && kMaxHeadSizeQK <= 256)))
-              || (kIsDecodeTile && (sizeof_bits_v<typename TensorK::element_type> == 16
-                                    || ((F8kvF16mma || PerTensorScale) && kMaxHeadSizeQK <= 256))));
+      constexpr bool kUnconditionalRescale = !BlockScale
+          && ((!BlhdGqa && Stages == 1 && (sizeof_bits_v<typename TensorK::element_type> == 16
+                                           || (F8kvF16mma && kMaxHeadSizeQK <= 256)))
+              || (kIsDecodeTile && ((!BlhdGqa && (sizeof_bits_v<typename TensorK::element_type> == 16
+                                                  || F8kvF16mma) && kMaxHeadSizeQK <= 256)
+                                    || (PerTensorScale && kMaxHeadSizeQK <= 256))));
 
       FragARow rescale;
       uint32_t subgroup_needs_rescale = 0;

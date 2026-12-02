@@ -29,15 +29,18 @@
  *
  ***************************************************************************************************/
 /*! \file
-    \brief BLHD-only flattened-SLM decode kernel for hdim=256 bf16 Q + fp8_e4m3 KV on Xe35.
+    \brief BLHD-only flattened-SLM decode kernel for FP8 E4M3 KV (hdim=256 bf16 Q fixed-length
+    and hdim=128 fp8_e4m3 Q paged varlen) on Xe35.
 
-    In BLHD (NHD) layout, K/V have shape [B, L, Hkv, 256] (or paged [num_pages, page_size, Hkv, 256]).
-    A single-head work-group strides by Hkv * 256 B between tokens, losing DRAM efficiency.
+    In BLHD (NHD) layout, K/V have shape [B, L, Hkv, D] (or paged [num_pages, page_size, Hkv, D]).
+    A single-head work-group strides by Hkv * D bytes between tokens, losing DRAM efficiency.
     This kernel assigns all Hkv heads of one batch (or split) to one 16-subgroup work-group,
-    cooperatively loads K/V as flattened (token, head) rows with pitch = 256 B into SLM,
+    cooperatively loads K/V as flattened (token, head) rows with pitch = D bytes into SLM,
     and runs per-head FP8 DPAS Q*K^T and P*V from SLM. BHLD paths are untouched.
 */
 #pragma once
+
+#include "cutlass/cutlass.h"
 
 #if INTEL_TARGET_XE35
 
@@ -50,20 +53,18 @@
 #include <memory>
 
 #include "cutlass/bfloat16.h"
-#include "cutlass/cutlass.h"
 #include "cutlass/float8.h"
 #include "cutlass/util/sycl_event_manager.hpp"
 #include "cute/atom/copy_traits_xe_2d.hpp"
 #include "mha_fwd_arguments.hpp"
 #include "device/mha_fwd_dispatch.hpp"
+#include "utils/mha_port.hpp"
 
 namespace MHA_NAMESPACE::device::detail {
 
 namespace blhd_flat {
 
-constexpr int kD = 256;
 constexpr int kTileK = 64;
-constexpr int kSlmKStride = 68; // 17 x uint4 (gcd(17,8)=1 -> 0 bank conflicts on uint4 read)
 
 using Vec2u = uint32_t __attribute__((ext_vector_type(2)));
 using Vec4f = float __attribute__((ext_vector_type(4)));
@@ -127,26 +128,63 @@ inline __attribute__((always_inline)) cute::intel::uchar2 cvt_f32x2_to_e4m3x2(fl
 
 inline __attribute__((always_inline)) sycl::vec<uint32_t, 4>
 vnni_pack_4x4(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+#ifdef __SYCL_DEVICE_ONLY__
+  uint32_t v0, v1, v2, v3;
+  asm(
+    "{\n"
+    ".decl WP0 v_type=G type=UB num_elts=64 alias=<%4,0>\n"
+    ".decl WP1 v_type=G type=UB num_elts=64 alias=<%5,0>\n"
+    ".decl WP2 v_type=G type=UB num_elts=64 alias=<%6,0>\n"
+    ".decl WP3 v_type=G type=UB num_elts=64 alias=<%7,0>\n"
+    ".decl VP0 v_type=G type=UB num_elts=64 alias=<%0,0>\n"
+    ".decl VP1 v_type=G type=UB num_elts=64 alias=<%1,0>\n"
+    ".decl VP2 v_type=G type=UB num_elts=64 alias=<%2,0>\n"
+    ".decl VP3 v_type=G type=UB num_elts=64 alias=<%3,0>\n"
+    "mov (M1_NM, 16) VP0(0,0)<4> WP0(0,0)<4;1,0>\n"
+    "mov (M1_NM, 16) VP0(0,1)<4> WP1(0,0)<4;1,0>\n"
+    "mov (M1_NM, 16) VP0(0,2)<4> WP2(0,0)<4;1,0>\n"
+    "mov (M1_NM, 16) VP0(0,3)<4> WP3(0,0)<4;1,0>\n"
+    "mov (M1_NM, 16) VP1(0,0)<4> WP0(0,1)<4;1,0>\n"
+    "mov (M1_NM, 16) VP1(0,1)<4> WP1(0,1)<4;1,0>\n"
+    "mov (M1_NM, 16) VP1(0,2)<4> WP2(0,1)<4;1,0>\n"
+    "mov (M1_NM, 16) VP1(0,3)<4> WP3(0,1)<4;1,0>\n"
+    "mov (M1_NM, 16) VP2(0,0)<4> WP0(0,2)<4;1,0>\n"
+    "mov (M1_NM, 16) VP2(0,1)<4> WP1(0,2)<4;1,0>\n"
+    "mov (M1_NM, 16) VP2(0,2)<4> WP2(0,2)<4;1,0>\n"
+    "mov (M1_NM, 16) VP2(0,3)<4> WP3(0,2)<4;1,0>\n"
+    "mov (M1_NM, 16) VP3(0,0)<4> WP0(0,3)<4;1,0>\n"
+    "mov (M1_NM, 16) VP3(0,1)<4> WP1(0,3)<4;1,0>\n"
+    "mov (M1_NM, 16) VP3(0,2)<4> WP2(0,3)<4;1,0>\n"
+    "mov (M1_NM, 16) VP3(0,3)<4> WP3(0,3)<4;1,0>\n"
+    "}\n"
+    : "=rw"(v0), "=rw"(v1), "=rw"(v2), "=rw"(v3)
+    : "rw"(w0), "rw"(w1), "rw"(w2), "rw"(w3)
+  );
+  return sycl::vec<uint32_t, 4>(v0, v1, v2, v3);
+#else
   uint32_t v0 = (w0 & 0xFFu) | ((w1 & 0xFFu) << 8) | ((w2 & 0xFFu) << 16) | ((w3 & 0xFFu) << 24);
   uint32_t v1 = ((w0 >> 8) & 0xFFu) | (((w1 >> 8) & 0xFFu) << 8) | (((w2 >> 8) & 0xFFu) << 16) | (((w3 >> 8) & 0xFFu) << 24);
   uint32_t v2 = ((w0 >> 16) & 0xFFu) | (((w1 >> 16) & 0xFFu) << 8) | (((w2 >> 16) & 0xFFu) << 16) | (((w3 >> 16) & 0xFFu) << 24);
   uint32_t v3 = (w0 >> 24) | ((w1 >> 24) << 8) | ((w2 >> 24) << 16) | ((w3 >> 24) << 24);
   return sycl::vec<uint32_t, 4>(v0, v1, v2, v3);
+#endif
 }
 
+template <int D>
 inline __attribute__((always_inline)) void load_flat_2d_32x16(
     uint8_t const* base, int rows, int xdw, int y, uint32_t* dst) {
 #ifdef __SYCL_DEVICE_ONLY__
   int* p = __builtin_IB_subgroup_createBlock2DAddressPayload(
-      (long)base, kD - 1, rows - 1, kD - 1, xdw, y, 16, 32, 1);
+      (long)base, D - 1, rows - 1, D - 1, xdw, y, 16, 32, 1);
   cute::XE_LOAD_2D<32, 32, 16, 16>::copy(p, dst);
 #else
   (void)base; (void)rows; (void)xdw; (void)y; (void)dst;
 #endif
 }
 
+template <class ElementQ>
 struct Params {
-  cutlass::bfloat16_t const* Q = nullptr;
+  ElementQ const* Q = nullptr;
   uint8_t const* K = nullptr;
   uint8_t const* V = nullptr;
   cutlass::bfloat16_t* O = nullptr;
@@ -154,6 +192,9 @@ struct Params {
   float const* descale_k = nullptr;
   float const* descale_v = nullptr;
   int const* page_table = nullptr;
+  int const* cu_seqlens_q = nullptr;
+  int const* cu_seqlens_kv = nullptr;
+  int const* cu_seqlens_kv_cache = nullptr;
   float* partial_o = nullptr;
   float* partial_max = nullptr;
   float* partial_sum = nullptr;
@@ -171,21 +212,35 @@ struct Params {
   float softmax_scale = 1.0f;
 };
 
-template <int Hkv, int G>
+template <int Hkv, int G, int D = 256, class ElementQ = cutlass::bfloat16_t, bool IsVarLen = false>
 class BlhdFlatDecodeOperation final : public FmhaFwdOperation {
-  static_assert((Hkv == 4 && (G == 16 || G == 4)) || (Hkv == 2 && G == 8));
+  static_assert(D == 256 || D == 128);
+  static_assert((D == 256 && ((Hkv == 4 && (G == 16 || G == 4)) || (Hkv == 2 && G == 8))) ||
+                (D == 128 && Hkv == 4 && (G == 16 || G == 8 || G == 4)));
+  static constexpr int kD = D;
+  static constexpr int kSlmKStride = (kD == 256) ? 68 : 36; // coprime to 8 uint4 banks
+  static constexpr int kNCols = kD / 16;
+  static constexpr int kQkKs = kD / 32;
+  static constexpr int kColBlocks = kD / 64;
+  static constexpr int kColShift = (kColBlocks == 4) ? 2 : 1;
+  static constexpr int kColMask = kColBlocks - 1;
+  static constexpr bool kTwoMsgsPerSg = (kD == 256 && Hkv == 4);
+  static constexpr int kSlmVRowU4 = kD / 4;
   static constexpr int kHq = Hkv * G;
   static constexpr int kQPerHead = G / 4;
   static constexpr int kKvSgs = 16 / (Hkv * kQPerHead);
   static constexpr bool kReduceK = (kKvSgs > 1);
+  static constexpr int kNs = 4 / kKvSgs;
+  static constexpr int kPvKs = (kKvSgs == 1) ? 2 : 1;
   static constexpr int kSgsPerHead = 16 / Hkv;
   static constexpr int kToksPerMsg = 32 / Hkv;
   static constexpr int kTgPerMsg = kToksPerMsg / 4;
   static constexpr size_t kSlmKDwords = Hkv * kTileK * kSlmKStride;
   static constexpr size_t kSlmVDwords = Hkv * (kTileK / 4) * kD;
+  static constexpr bool kFp8Q = std::is_same_v<ElementQ, cutlass::float_e4m3_t>;
 
   sycl::queue* queue_ = nullptr;
-  Params p_{};
+  Params<ElementQ> p_{};
 
 public:
   ~BlhdFlatDecodeOperation() override {
@@ -197,8 +252,11 @@ public:
   }
 
   cutlass::Status initialize(FmhaFwdArguments const& args) {
-    if (args.queue == nullptr) {
-      return fmha_reject(args, "BLHD flat decode requires a valid SYCL queue");
+    if (args.queue == nullptr || !args.queue->is_in_order()) {
+      return fmha_reject(args, "BLHD flat decode requires a valid in-order SYCL queue");
+    }
+    if (args.q == nullptr || args.k == nullptr || args.v == nullptr || args.o == nullptr) {
+      return fmha_reject(args, "BLHD flat decode requires non-null Q/K/V/O buffers");
     }
     int const kv_len = args.seq_len_kv + args.seq_len_kv_cache;
     if (kv_len <= 0 || args.batch <= 0) {
@@ -207,7 +265,24 @@ public:
     if (args.page_size > 0 && (args.page_size < kTileK || args.page_size % kTileK != 0)) {
       return fmha_reject(args, "BLHD flat decode requires page_size to be a multiple of 64");
     }
-    // Verify packed BLHD head/seq strides on K/V (head dim contiguous = 256).
+    if (args.page_table != nullptr && (args.page_size <= 0 || args.max_pages_per_seq <= 0
+        || int64_t(kv_len) > int64_t(args.max_pages_per_seq) * args.page_size)) {
+      return fmha_reject(args, "BLHD flat decode requires valid page_table and page capacity");
+    }
+    if (args.kv_pool_rows < 0
+        || (args.kv_pool_rows > 0 && (args.page_table == nullptr || args.page_size <= 0
+            || args.kv_pool_rows % args.page_size != 0))) {
+      return fmha_reject(args, "BLHD flat decode requires valid KV pool rows");
+    }
+    if constexpr (IsVarLen) {
+      if (args.page_size <= 0 || args.cu_seqlens_q == nullptr || args.cu_seqlens_kv == nullptr) {
+        return fmha_reject(args, "BLHD flat varlen decode requires paged KV and cumulative lengths");
+      }
+      if (args.stride_q.batch != kHq * kD || args.stride_o.batch != kHq * kD) {
+        return fmha_reject(args, "BLHD flat varlen decode requires packed Q/O batch strides");
+      }
+    }
+    // Verify packed BLHD head/seq strides on K/V (head dim contiguous = kD).
     if (args.stride_k.head != kD || args.stride_k.seq != Hkv * kD ||
         args.stride_v.head != kD || args.stride_v.seq != Hkv * kD ||
         args.stride_q.head != kD || args.stride_o.head != kD) {
@@ -221,6 +296,9 @@ public:
     p_.kv_pool_rows = args.kv_pool_rows;
     p_.softmax_scale = args.softmax_scale;
     p_.page_table = args.page_table;
+    p_.cu_seqlens_q = args.cu_seqlens_q;
+    p_.cu_seqlens_kv = args.cu_seqlens_kv;
+    p_.cu_seqlens_kv_cache = args.cu_seqlens_kv_cache;
     p_.pages_per_seq = args.page_size > 0 ? (kv_len + args.page_size - 1) / args.page_size : 1;
     p_.max_pages_per_seq = args.page_table != nullptr ? args.max_pages_per_seq : p_.pages_per_seq;
     p_.q_batch_stride = args.stride_q.batch > 0 ? int64_t(args.stride_q.batch) : int64_t(kHq) * kD;
@@ -232,9 +310,10 @@ public:
     p_.v_batch_stride = args.stride_v.batch > 0 ? int64_t(args.stride_v.batch) : default_kv_batch_stride;
 
     int const ntiles_total = (kv_len + kTileK - 1) / kTileK;
+    int const target_wgs = (kD == 128) ? std::max(64, query_sm_count(*args.queue)) : 64;
     int splits = 1;
-    if (args.batch < 64 && ntiles_total >= 2) {
-      splits = (64 + args.batch - 1) / args.batch;
+    if (args.batch < target_wgs && ntiles_total >= 2) {
+      splits = (target_wgs + args.batch - 1) / args.batch;
       splits = std::min(splits, ntiles_total);
     }
     p_.splits = splits;
@@ -249,22 +328,24 @@ public:
   }
 
   void update(FmhaFwdArguments const& args) override {
-    p_.Q = static_cast<cutlass::bfloat16_t const*>(args.q);
+    p_.Q = static_cast<ElementQ const*>(args.q);
     p_.K = static_cast<uint8_t const*>(args.k);
     p_.V = static_cast<uint8_t const*>(args.v);
     p_.O = static_cast<cutlass::bfloat16_t*>(args.o);
     p_.descale_q = args.descale_q;
     p_.descale_k = args.descale_k;
     p_.descale_v = args.descale_v;
+    p_.page_table = args.page_table;
+    p_.cu_seqlens_q = args.cu_seqlens_q;
+    p_.cu_seqlens_kv = args.cu_seqlens_kv;
+    p_.cu_seqlens_kv_cache = args.cu_seqlens_kv_cache;
   }
 
   void run() override {
     namespace syclex = sycl::ext::oneapi::experimental;
     namespace intelex = sycl::ext::intel::experimental;
 
-    Params const p = p_;
-    int const ntiles_total = (p.kv_len + kTileK - 1) / kTileK;
-    int const tiles_per_split = (ntiles_total + p.splits - 1) / p.splits;
+    Params<ElementQ> const p = p_;
     int const nwg = p.B * p.splits;
     int const tiles_per_page = p.page_size > 0 ? p.page_size / kTileK : 0;
 
@@ -278,15 +359,6 @@ public:
         int const wg = int(it.get_group_linear_id());
         int const b = wg / p.splits;
         int const sp = wg % p.splits;
-        int const t_start = sp * tiles_per_split;
-        int const t_end = std::min(ntiles_total, t_start + tiles_per_split);
-        if (t_start >= t_end) return;
-
-        float const scale_q = p.descale_q != nullptr ? *p.descale_q : 1.0f;
-        float const scale_k = p.descale_k != nullptr ? *p.descale_k : 1.0f;
-        float const scale_v = p.descale_v != nullptr ? *p.descale_v : 1.0f;
-        float const inv_scale_q = 1.0f / scale_q;
-        float const scale_log2e = p.softmax_scale * scale_q * scale_k * 1.4426950408889634074f;
 
         int const my_h = sgi / kSgsPerHead;
         int const my_sub = sgi % kSgsPerHead;
@@ -294,39 +366,97 @@ public:
         int const my_kv = kReduceK ? (my_sub % kKvSgs) : 0;
         int const q_row0 = my_h * G + my_q * 4;
 
-        // Load and quantize bf16 Q -> fp8_e4m3 in DPAS A layout.
-        Vec2u q_reg[8];
+        int const kv_len_b = IsVarLen
+            ? ((p.cu_seqlens_kv[b + 1] - p.cu_seqlens_kv[b])
+               + (p.cu_seqlens_kv_cache != nullptr
+                      ? (p.cu_seqlens_kv_cache[b + 1] - p.cu_seqlens_kv_cache[b]) : 0))
+            : p.kv_len;
+        int const ntiles_total = (kv_len_b + kTileK - 1) / kTileK;
+        int const tiles_per_split = (ntiles_total + p.splits - 1) / p.splits;
+        int const t_start = sp * tiles_per_split;
+        int const t_end = std::min(ntiles_total, t_start + tiles_per_split);
+        if (t_start >= t_end) {
+          if (p.splits > 1 && (!kReduceK || my_kv == 0) && lane == 0) {
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+              size_t const ridx = (size_t(b) * kHq + (q_row0 + m)) * p.splits + sp;
+              p.partial_max[ridx] = -INFINITY;
+              p.partial_sum[ridx] = 0.f;
+            }
+          }
+          return;
+        }
+
+        int page_offset_b = 0;
+        if constexpr (IsVarLen) {
+          if (p.kv_pool_rows == 0) {
+            int local_pages = 0;
+            for (int i = lane; i < b; i += 16) {
+              int const len_i = (p.cu_seqlens_kv[i + 1] - p.cu_seqlens_kv[i])
+                  + (p.cu_seqlens_kv_cache != nullptr
+                         ? (p.cu_seqlens_kv_cache[i + 1] - p.cu_seqlens_kv_cache[i]) : 0);
+              local_pages += (len_i + p.page_size - 1) / p.page_size;
+            }
+            page_offset_b = sycl::reduce_over_group(sg, local_pages, sycl::plus<int>());
+          }
+        }
+
+        float const scale_q = p.descale_q != nullptr ? *p.descale_q : 1.0f;
+        float const scale_k = p.descale_k != nullptr ? *p.descale_k : 1.0f;
+        float const scale_v = p.descale_v != nullptr ? *p.descale_v : 1.0f;
+        float const inv_scale_q = 1.0f / scale_q;
+        float const scale_log2e = p.softmax_scale * scale_q * scale_k * 1.4426950408889634074f;
+
+        // Load Q into DPAS A layout (quantizing bf16 -> fp8_e4m3 when needed).
+        Vec2u q_reg[kQkKs];
         int const half = lane >> 3;
         int const g = lane & 7;
-        cutlass::bfloat16_t const* q_batch = p.Q + int64_t(b) * p.q_batch_stride;
+        int64_t const q_batch_off = IsVarLen
+            ? int64_t(p.cu_seqlens_q[b]) * kHq * kD
+            : int64_t(b) * p.q_batch_stride;
+        ElementQ const* q_batch = p.Q + q_batch_off;
         #pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
+        for (int ks = 0; ks < kQkKs; ++ks) {
           int const d0 = ks * 32 + g * 4;
           #pragma unroll
           for (int r = 0; r < 2; ++r) {
             int const row = q_row0 + r * 2 + half;
-            cutlass::bfloat16_t const* qp = q_batch + int64_t(row) * kD + d0;
-            auto p01 = cvt_f32x2_to_e4m3x2(float(qp[0]) * inv_scale_q, float(qp[1]) * inv_scale_q);
-            auto p23 = cvt_f32x2_to_e4m3x2(float(qp[2]) * inv_scale_q, float(qp[3]) * inv_scale_q);
-            q_reg[ks][r] = uint32_t(p01[0]) | (uint32_t(p01[1]) << 8)
-                         | (uint32_t(p23[0]) << 16) | (uint32_t(p23[1]) << 24);
+            if constexpr (kFp8Q) {
+              uint8_t const* qp = reinterpret_cast<uint8_t const*>(q_batch + int64_t(row) * kD + d0);
+              q_reg[ks][r] = *reinterpret_cast<uint32_t const*>(qp);
+            } else {
+              cutlass::bfloat16_t const* qp = q_batch + int64_t(row) * kD + d0;
+              auto p01 = cvt_f32x2_to_e4m3x2(float(qp[0]) * inv_scale_q, float(qp[1]) * inv_scale_q);
+              auto p23 = cvt_f32x2_to_e4m3x2(float(qp[2]) * inv_scale_q, float(qp[3]) * inv_scale_q);
+              q_reg[ks][r] = uint32_t(p01[0]) | (uint32_t(p01[1]) << 8)
+                           | (uint32_t(p23[0]) << 16) | (uint32_t(p23[1]) << 24);
+            }
           }
         }
 
-        Vec4f acc_o[16];
+        Vec4f acc_o[kNCols];
         #pragma unroll
-        for (int n = 0; n < 16; ++n) acc_o[n] = Vec4f{0.f, 0.f, 0.f, 0.f};
+        for (int n = 0; n < kNCols; ++n) acc_o[n] = Vec4f{0.f, 0.f, 0.f, 0.f};
         float row_max[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
         float row_sum[4] = {0.f, 0.f, 0.f, 0.f};
 
-        int const m0 = (Hkv == 4) ? (sgi * 2) : sgi;
+        int const m0 = kTwoMsgsPerSg ? (sgi * 2) : sgi;
         int const m1 = sgi * 2 + 1;
-        int const rb0 = m0 >> 2, c0 = m0 & 3;
-        int const rb1 = m1 >> 2, c1 = m1 & 3;
+        int const rb0 = m0 >> kColShift, c0 = m0 & kColMask;
+        int const rb1 = m1 >> kColShift, c1 = m1 & kColMask;
 
         uint32_t* slm_k = slm.get_multi_ptr<sycl::access::decorated::no>().get();
         uint32_t* slm_v = slm_k + kSlmKDwords;
         auto* slm_v4 = reinterpret_cast<sycl::vec<uint32_t, 4>*>(slm_v);
+
+        int64_t const kv_b_off_k = (p.kv_pool_rows > 0) ? 0
+            : (IsVarLen ? int64_t(page_offset_b) * p.page_size * Hkv * kD
+                        : int64_t(b) * p.k_batch_stride);
+        int64_t const kv_b_off_v = (p.kv_pool_rows > 0) ? 0
+            : (IsVarLen ? int64_t(page_offset_b) * p.page_size * Hkv * kD
+                        : int64_t(b) * p.v_batch_stride);
+
+        bool const has_rem = (kv_len_b % kTileK) != 0;
 
         auto get_tile_ptrs = [&](int t, uint8_t const*& kb, uint8_t const*& vb, int& srows, int& yoff) {
           if (p.page_size > 0) {
@@ -335,18 +465,17 @@ public:
             int const blk = p.page_table != nullptr
                 ? p.page_table[b * p.max_pages_per_seq + page_local]
                 : page_local;
-            int64_t const b_off_k = p.kv_pool_rows > 0 ? 0 : int64_t(b) * p.k_batch_stride;
-            int64_t const b_off_v = p.kv_pool_rows > 0 ? 0 : int64_t(b) * p.v_batch_stride;
             int64_t const row0 = int64_t(blk) * p.page_size + int64_t(tile_in_page) * kTileK;
             int64_t const off = row0 * Hkv * kD;
-            kb = p.K + b_off_k + off;
-            vb = p.V + b_off_v + off;
-            srows = kTileK * Hkv;
+            kb = p.K + kv_b_off_k + off;
+            vb = p.V + kv_b_off_v + off;
+            int const valid_toks = (has_rem && t == ntiles_total - 1) ? (kv_len_b - t * kTileK) : kTileK;
+            srows = valid_toks * Hkv;
             yoff = 0;
           } else {
-            kb = p.K + int64_t(b) * p.k_batch_stride;
-            vb = p.V + int64_t(b) * p.v_batch_stride;
-            srows = p.kv_len * Hkv;
+            kb = p.K + kv_b_off_k;
+            vb = p.V + kv_b_off_v;
+            srows = kv_len_b * Hkv;
             yoff = t * kTileK * Hkv;
           }
         };
@@ -355,13 +484,11 @@ public:
         int surf_rows, y_off;
         get_tile_ptrs(t_start, k_base, v_base, surf_rows, y_off);
         uint32_t kbuf0[32];
-        uint32_t kbuf1[Hkv == 4 ? 32 : 1];
-        load_flat_2d_32x16(k_base, surf_rows, c0 * 16, y_off + rb0 * 32, kbuf0);
-        if constexpr (Hkv == 4) {
-          load_flat_2d_32x16(k_base, surf_rows, c1 * 16, y_off + rb1 * 32, kbuf1);
+        uint32_t kbuf1[kTwoMsgsPerSg ? 32 : 1];
+        load_flat_2d_32x16<kD>(k_base, surf_rows, c0 * 16, y_off + rb0 * 32, kbuf0);
+        if constexpr (kTwoMsgsPerSg) {
+          load_flat_2d_32x16<kD>(k_base, surf_rows, c1 * 16, y_off + rb1 * 32, kbuf1);
         }
-
-        bool const has_rem = (p.kv_len % kTileK) != 0;
 
         for (int tile = t_start; tile < t_end; ++tile) {
           #pragma unroll
@@ -370,7 +497,7 @@ public:
             int const tok = rb0 * kToksPerMsg + (r / Hkv);
             slm_k[(h_id * kTileK + tok) * kSlmKStride + c0 * 16 + lane] = kbuf0[r];
           }
-          if constexpr (Hkv == 4) {
+          if constexpr (kTwoMsgsPerSg) {
             #pragma unroll
             for (int r = 0; r < 32; ++r) {
               int const h_id = r & 3;
@@ -380,22 +507,21 @@ public:
           }
 
           uint32_t vbuf0[32];
-          uint32_t vbuf1[Hkv == 4 ? 32 : 1];
-          load_flat_2d_32x16(v_base, surf_rows, c0 * 16, y_off + rb0 * 32, vbuf0);
-          if constexpr (Hkv == 4) {
-            load_flat_2d_32x16(v_base, surf_rows, c1 * 16, y_off + rb1 * 32, vbuf1);
+          uint32_t vbuf1[kTwoMsgsPerSg ? 32 : 1];
+          load_flat_2d_32x16<kD>(v_base, surf_rows, c0 * 16, y_off + rb0 * 32, vbuf0);
+          if constexpr (kTwoMsgsPerSg) {
+            load_flat_2d_32x16<kD>(v_base, surf_rows, c1 * 16, y_off + rb1 * 32, vbuf1);
           }
 
           sycl::group_barrier(it.get_group());
 
-          constexpr int kNs = kReduceK ? 1 : 4;
           Vec4f s_reg[kNs];
           auto const* my_k4 = reinterpret_cast<sycl::vec<uint32_t, 4> const*>(slm_k + my_h * kTileK * kSlmKStride);
           #pragma unroll
           for (int ns = 0; ns < kNs; ++ns) {
-            int const tok_idx = (kReduceK ? my_kv : ns) * 16 + lane;
+            int const tok_idx = (kReduceK ? (my_kv * kNs + ns) : ns) * 16 + lane;
             #pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
+            for (int ks = 0; ks < kQkKs; ++ks) {
               auto lo = my_k4[tok_idx * (kSlmKStride / 4) + ks * 2 + 0];
               auto hi = my_k4[tok_idx * (kSlmKStride / 4) + ks * 2 + 1];
               Vec8u b_reg{lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
@@ -408,8 +534,8 @@ public:
           if (has_rem && tile == ntiles_total - 1) {
             #pragma unroll
             for (int ns = 0; ns < kNs; ++ns) {
-              int const gtok = tile * kTileK + (kReduceK ? my_kv : ns) * 16 + lane;
-              if (gtok >= p.kv_len) {
+              int const gtok = tile * kTileK + (kReduceK ? (my_kv * kNs + ns) : ns) * 16 + lane;
+              if (gtok >= kv_len_b) {
                 s_reg[ns] = Vec4f{-INFINITY, -INFINITY, -INFINITY, -INFINITY};
               }
             }
@@ -420,7 +546,9 @@ public:
           #pragma unroll
           for (int m = 0; m < 4; ++m) {
             float bmax = s_reg[0][m];
-            if constexpr (!kReduceK) {
+            if constexpr (kNs == 2) {
+              bmax = sycl::fmax(s_reg[0][m], s_reg[1][m]);
+            } else if constexpr (kNs == 4) {
               bmax = sycl::fmax(sycl::fmax(s_reg[0][m], s_reg[1][m]),
                                 sycl::fmax(s_reg[2][m], s_reg[3][m]));
             }
@@ -440,11 +568,19 @@ public:
           #pragma unroll
           for (int m = 0; m < 4; ++m) {
             float const rmax = row_max[m];
-            if constexpr (kReduceK) {
+            if constexpr (kNs == 1) {
               float p0 = (rmax == -INFINITY) ? 0.f : sycl::native::exp2(s_reg[0][m] * scale_log2e - rmax + 8.f);
               auto c0p = cvt_f32x2_to_e4m3x2(p0, 0.f);
               p_col[0] |= uint32_t(c0p[0]) << (m * 8);
               float psum = sycl::reduce_over_group(sg, p0, sycl::plus<float>());
+              row_sum[m] = row_sum[m] * rescale[m] + psum;
+            } else if constexpr (kNs == 2) {
+              float p0 = (rmax == -INFINITY) ? 0.f : sycl::native::exp2(s_reg[0][m] * scale_log2e - rmax + 8.f);
+              float p1 = (rmax == -INFINITY) ? 0.f : sycl::native::exp2(s_reg[1][m] * scale_log2e - rmax + 8.f);
+              auto c01 = cvt_f32x2_to_e4m3x2(p0, p1);
+              p_col[0] |= uint32_t(c01[0]) << (m * 8);
+              p_col[1] |= uint32_t(c01[1]) << (m * 8);
+              float psum = sycl::reduce_over_group(sg, p0 + p1, sycl::plus<float>());
               row_sum[m] = row_sum[m] * rescale[m] + psum;
             } else {
               float p0 = sycl::native::exp2(s_reg[0][m] * scale_log2e - rmax + 8.f);
@@ -464,13 +600,12 @@ public:
 
           if (tile > t_start && any_rescale) {
             #pragma unroll
-            for (int n = 0; n < 16; ++n) {
+            for (int n = 0; n < kNCols; ++n) {
               #pragma unroll
               for (int m = 0; m < 4; ++m) acc_o[n][m] *= rescale[m];
             }
           }
 
-          constexpr int kPvKs = kReduceK ? 1 : 2;
           Vec2u p_reg[kPvKs];
           #pragma unroll
           for (int ks = 0; ks < kPvKs; ++ks) {
@@ -479,7 +614,7 @@ public:
             for (int j = 0; j < 4; ++j) {
               int const src = ((g & 3) << 2) + j;
               uint32_t w;
-              if constexpr (kReduceK) {
+              if constexpr (kNs == 1) {
                 uint32_t w0 = sycl::select_from_group(sg, p_col[0], src);
                 w = (g < 4) ? w0 : 0u;
               } else {
@@ -502,19 +637,19 @@ public:
             for (int tg = 0; tg < kTgPerMsg; ++tg) {
               int const base_r = tg * 4 * Hkv + h_id;
               auto v4_0 = vnni_pack_4x4(vbuf0[base_r], vbuf0[base_r + Hkv], vbuf0[base_r + 2 * Hkv], vbuf0[base_r + 3 * Hkv]);
-              slm_v4[(h_id * 16 + rb0 * kTgPerMsg + tg) * 64 + c0 * 16 + lane] = v4_0;
-              if constexpr (Hkv == 4) {
+              slm_v4[(h_id * 16 + rb0 * kTgPerMsg + tg) * kSlmVRowU4 + c0 * 16 + lane] = v4_0;
+              if constexpr (kTwoMsgsPerSg) {
                 auto v4_1 = vnni_pack_4x4(vbuf1[base_r], vbuf1[base_r + 4], vbuf1[base_r + 8], vbuf1[base_r + 12]);
-                slm_v4[(h_id * 16 + rb1 * 2 + tg) * 64 + c1 * 16 + lane] = v4_1;
+                slm_v4[(h_id * 16 + rb1 * 2 + tg) * kSlmVRowU4 + c1 * 16 + lane] = v4_1;
               }
             }
           }
 
           if (tile + 1 < t_end) {
             get_tile_ptrs(tile + 1, k_base, v_base, surf_rows, y_off);
-            load_flat_2d_32x16(k_base, surf_rows, c0 * 16, y_off + rb0 * 32, kbuf0);
-            if constexpr (Hkv == 4) {
-              load_flat_2d_32x16(k_base, surf_rows, c1 * 16, y_off + rb1 * 32, kbuf1);
+            load_flat_2d_32x16<kD>(k_base, surf_rows, c0 * 16, y_off + rb0 * 32, kbuf0);
+            if constexpr (kTwoMsgsPerSg) {
+              load_flat_2d_32x16<kD>(k_base, surf_rows, c1 * 16, y_off + rb1 * 32, kbuf1);
             }
           }
 
@@ -522,13 +657,20 @@ public:
 
           uint32_t const* my_v = slm_v + my_h * 16 * kD;
           #pragma unroll
-          for (int ns = 0; ns < 16; ++ns) {
+          for (int ns = 0; ns < kNCols; ++ns) {
             int const col = ns * 16 + lane;
-            if constexpr (kReduceK) {
+            if constexpr (kNs == 1) {
               Vec8u b_reg{0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
               #pragma unroll
               for (int k = 0; k < 4; ++k) {
                 b_reg[k] = my_v[(my_kv * 4 + k) * kD + col];
+              }
+              dpas_hf8_4x16x32(acc_o[ns], p_reg[0], b_reg);
+            } else if constexpr (kNs == 2) {
+              Vec8u b_reg;
+              #pragma unroll
+              for (int k = 0; k < 8; ++k) {
+                b_reg[k] = my_v[(my_kv * 8 + k) * kD + col];
               }
               dpas_hf8_4x16x32(acc_o[ns], p_reg[0], b_reg);
             } else {
@@ -550,16 +692,16 @@ public:
           constexpr int kQSlots = Hkv * kQPerHead;
           int const q_slot = my_h * kQPerHead + my_q;
           float* r_o = reinterpret_cast<float*>(slm_k);
-          float* r_max = r_o + kQSlots * 4 * 4 * kD;
-          float* r_sum = r_max + kQSlots * 4 * 4;
+          float* r_max = r_o + kQSlots * kKvSgs * 4 * kD;
+          float* r_sum = r_max + kQSlots * kKvSgs * 4;
           #pragma unroll
           for (int m = 0; m < 4; ++m) {
-            int const base = ((q_slot * 4 + my_kv) * 4 + m) * kD;
+            int const base = ((q_slot * kKvSgs + my_kv) * 4 + m) * kD;
             #pragma unroll
-            for (int ns = 0; ns < 16; ++ns) r_o[base + ns * 16 + lane] = acc_o[ns][m];
+            for (int ns = 0; ns < kNCols; ++ns) r_o[base + ns * 16 + lane] = acc_o[ns][m];
             if (lane == 0) {
-              r_max[(q_slot * 4 + my_kv) * 4 + m] = row_max[m];
-              r_sum[(q_slot * 4 + my_kv) * 4 + m] = row_sum[m];
+              r_max[(q_slot * kKvSgs + my_kv) * 4 + m] = row_max[m];
+              r_sum[(q_slot * kKvSgs + my_kv) * 4 + m] = row_sum[m];
             }
           }
           sycl::group_barrier(it.get_group());
@@ -568,23 +710,23 @@ public:
           for (int m = 0; m < 4; ++m) {
             float gmax = -INFINITY;
             #pragma unroll
-            for (int kv = 0; kv < 4; ++kv) gmax = sycl::fmax(gmax, r_max[(q_slot * 4 + kv) * 4 + m]);
+            for (int kv = 0; kv < kKvSgs; ++kv) gmax = sycl::fmax(gmax, r_max[(q_slot * kKvSgs + kv) * 4 + m]);
             float gsum = 0.f;
-            float w[4];
+            float w[kKvSgs];
             #pragma unroll
-            for (int kv = 0; kv < 4; ++kv) {
-              float const km = r_max[(q_slot * 4 + kv) * 4 + m];
+            for (int kv = 0; kv < kKvSgs; ++kv) {
+              float const km = r_max[(q_slot * kKvSgs + kv) * 4 + m];
               w[kv] = (km == -INFINITY) ? 0.f : sycl::native::exp2(km - gmax);
-              gsum += r_sum[(q_slot * 4 + kv) * 4 + m] * w[kv];
+              gsum += r_sum[(q_slot * kKvSgs + kv) * 4 + m] * w[kv];
             }
             row_max[m] = gmax;
             row_sum[m] = gsum;
             #pragma unroll
-            for (int ns = 0; ns < 16; ++ns) {
+            for (int ns = 0; ns < kNCols; ++ns) {
               float acc = 0.f;
               #pragma unroll
-              for (int kv = 0; kv < 4; ++kv) {
-                acc += r_o[((q_slot * 4 + kv) * 4 + m) * kD + ns * 16 + lane] * w[kv];
+              for (int kv = 0; kv < kKvSgs; ++kv) {
+                acc += r_o[((q_slot * kKvSgs + kv) * 4 + m) * kD + ns * 16 + lane] * w[kv];
               }
               acc_o[ns][m] = acc;
             }
@@ -595,12 +737,15 @@ public:
           float inv_sum[4];
           #pragma unroll
           for (int m = 0; m < 4; ++m) inv_sum[m] = scale_v / row_sum[m];
-          cutlass::bfloat16_t* o_batch = p.O + int64_t(b) * p.o_batch_stride;
+          int64_t const o_batch_off = IsVarLen
+              ? int64_t(p.cu_seqlens_q[b]) * kHq * kD
+              : int64_t(b) * p.o_batch_stride;
+          cutlass::bfloat16_t* o_batch = p.O + o_batch_off;
           #pragma unroll
           for (int m = 0; m < 4; ++m) {
             cutlass::bfloat16_t* op = o_batch + int64_t(q_row0 + m) * kD;
             #pragma unroll
-            for (int ns = 0; ns < 16; ++ns) {
+            for (int ns = 0; ns < kNCols; ++ns) {
               op[ns * 16 + lane] = cutlass::bfloat16_t(acc_o[ns][m] * inv_sum[m]);
             }
           }
@@ -614,7 +759,7 @@ public:
             }
             float* pop = p.partial_o + ridx * kD;
             #pragma unroll
-            for (int ns = 0; ns < 16; ++ns) {
+            for (int ns = 0; ns < kNCols; ++ns) {
               pop[ns * 16 + lane] = acc_o[ns][m];
             }
           }
@@ -642,20 +787,24 @@ public:
           float gmax = -INFINITY;
           for (int s = 0; s < p.splits; ++s) gmax = sycl::fmax(gmax, p.partial_max[size_t(row) * p.splits + s]);
           float gsum = 0.f;
-          float acc[16] = {0.f};
+          float acc[kNCols] = {0.f};
           for (int s = 0; s < p.splits; ++s) {
             size_t const ridx = size_t(row) * p.splits + s;
             float const sm = p.partial_max[ridx];
-            float w = (sm == -INFINITY) ? 0.f : sycl::native::exp2(sm - gmax);
+            if (sm == -INFINITY) continue;
+            float w = sycl::native::exp2(sm - gmax);
             gsum += p.partial_sum[ridx] * w;
             float const* src = p.partial_o + ridx * kD;
             #pragma unroll
-            for (int ns = 0; ns < 16; ++ns) acc[ns] += src[ns * 16 + lane] * w;
+            for (int ns = 0; ns < kNCols; ++ns) acc[ns] += src[ns * 16 + lane] * w;
           }
           float const inv = scale_v / gsum;
-          cutlass::bfloat16_t* dst = p.O + int64_t(b) * p.o_batch_stride + int64_t(hq) * kD;
+          int64_t const o_batch_off = IsVarLen
+              ? int64_t(p.cu_seqlens_q[b]) * kHq * kD
+              : int64_t(b) * p.o_batch_stride;
+          cutlass::bfloat16_t* dst = p.O + o_batch_off + int64_t(hq) * kD;
           #pragma unroll
-          for (int ns = 0; ns < 16; ++ns) dst[ns * 16 + lane] = cutlass::bfloat16_t(acc[ns] * inv);
+          for (int ns = 0; ns < kNCols; ++ns) dst[ns * 16 + lane] = cutlass::bfloat16_t(acc[ns] * inv);
         });
       });
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
@@ -667,22 +816,51 @@ public:
 
 } // namespace blhd_flat
 
-inline bool fmha_blhd_flat_decode_eligible(FmhaFwdArguments const& args) {
+inline bool fmha_blhd_flat_packed_strides(FmhaFwdArguments const& args, int dim) {
+  if (args.stride_k.head != dim || args.stride_k.seq != args.num_heads_kv * dim) return false;
+  if ((args.stride_v.head != 0 || args.stride_v.seq != 0) &&
+      (args.stride_v.head != dim || args.stride_v.seq != args.num_heads_kv * dim)) return false;
+  if (args.stride_q.head != 0 && args.stride_q.head != dim) return false;
+  if (args.stride_o.head != 0 && args.stride_o.head != dim) return false;
+  return true;
+}
+
+inline bool fmha_blhd_flat_decode_common_eligible(
+    FmhaFwdArguments const& args, int dim, bool require_paged) {
   if (!fmha_blhd_layout(args)) return false;
   if (args.batch < 16) return false;
   if (args.seq_len_qo != 1) return false;
-  if (args.is_causal && args.seq_len_kv > 1) return false;
-  if (args.head_size_qk != 256 || args.head_size_vo != 256) return false;
-  if (args.page_size > 0 && (args.page_size < 64 || args.page_size % 64 != 0)) return false;
+  if (args.head_size_qk != dim || args.head_size_vo != dim) return false;
+  if (require_paged) {
+    if (args.page_size < 64 || args.page_size % 64 != 0) return false;
+  } else if (args.page_size > 0 && (args.page_size < 64 || args.page_size % 64 != 0)) {
+    return false;
+  }
   int const kv_len = args.seq_len_kv + args.seq_len_kv_cache;
   if (kv_len < 512) return false;
   if (args.num_heads_kv <= 0 || args.num_heads_q % args.num_heads_kv != 0) return false;
+  return fmha_blhd_flat_packed_strides(args, dim);
+}
+
+inline bool fmha_blhd_flat_decode_eligible(FmhaFwdArguments const& args) {
+  if (args.is_causal && args.seq_len_kv > 1) return false;
+  if (!fmha_blhd_flat_decode_common_eligible(args, 256, /*require_paged=*/false)) return false;
   int const g = args.num_heads_q / args.num_heads_kv;
   return (args.num_heads_kv == 4 && (g == 16 || g == 4)) ||
          (args.num_heads_kv == 2 && g == 8);
 }
 
-template <int Hkv, int G>
+inline bool fmha_blhd_flat_decode_varlen_d128_fp8_eligible(FmhaFwdArguments const& args) {
+  if (!fmha_blhd_flat_decode_common_eligible(args, 128, /*require_paged=*/true)) return false;
+  if (args.num_heads_kv != 4) return false;
+  int const q_batch = args.num_heads_q * 128;
+  if ((args.stride_q.batch != 0 && args.stride_q.batch != q_batch) ||
+      (args.stride_o.batch != 0 && args.stride_o.batch != q_batch)) return false;
+  int const g = args.num_heads_q / 4;
+  return g == 4 || g == 8 || g == 16;
+}
+
+template <int Hkv, int G, int D = 256, class ElementQ = cutlass::bfloat16_t>
 struct XeFmhaFwdBlhdFlatDecodeConfig {
   using TileConfiguration = XeFmhaFwdBlhdFlatDecodeConfig;
   static constexpr int kKvTileSize = blhd_flat::kTileK;
@@ -702,7 +880,7 @@ struct XeFmhaFwdBlhdFlatDecodeConfig {
                                         std::unique_ptr<FmhaFwdOperation>& operation) {
     // fast_exp is not implemented for the flat decode kernel.
     if constexpr (FastExp) return cutlass::Status::kErrorNotSupported;
-    auto op = std::make_unique<blhd_flat::BlhdFlatDecodeOperation<Hkv, G>>();
+    auto op = std::make_unique<blhd_flat::BlhdFlatDecodeOperation<Hkv, G, D, ElementQ, isVarLen>>();
     cutlass::Status status = op->initialize(args);
     if (status != cutlass::Status::kSuccess) return status;
     operation = std::move(op);
