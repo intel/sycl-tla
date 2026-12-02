@@ -1,0 +1,8 @@
+#############################################################################
+### Benchmarks for a small scope ###
+#############################################################################
+
+gemm --A=bf16:row --B=bf16:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=4096 --k=4096
+gemm --A=bf16:row --B=bf16:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=4096 --k=4096
+gemm --A=bf16:row --B=bf16:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32 --n=4096 --k=4096
+gemm --A=bf16:row --B=bf16:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=4096 --k=8192

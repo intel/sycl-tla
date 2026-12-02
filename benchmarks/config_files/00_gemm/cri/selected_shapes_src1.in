@@ -1,0 +1,1034 @@
+# LLM-inference-shaped shape sweep (src1): a much larger grid than
+# selected_shapes_src0.in over the same four gemm types selected_shapes.in already tunes --
+# MXFP4(E2M1), MXFP8(E4M3), BF16, and FP8(E4M3) -- including both the scalar-scale-A and
+# regular block-scaled variants for the two MX types.
+#
+# Each line names a gemm family (e.g. "gemm", "gemm_mx") plus --A=/--B=/--C=/--D=/--ACC=
+# operand dtype[:layout] flags, CUTLASS-profile style (see
+# benchmarks/applications/00_gemm/api_gemm_type_resolver.hpp); the two together resolve to
+# the exact gemm type gemm_launch() registers, so the long type name itself also still works
+# directly on a line, with no flags. These lines name no tile: the tile solver picks one for each
+# shape (add `--tile=<wg_m>x<wg_n>x<wg_k>x<sg_m>x<sg_n>` to a line to pin a tile yourself; for the
+# MX types `--group_size=<n>` narrows the solver to the tiles of that block-scaling group size).
+#
+#   ninja cutlass_benchmarks_gemm_api
+#   ./benchmarks/00_gemm/cutlass_benchmarks_gemm_api \
+#       --config_file=../benchmarks/config_files/00_gemm/cri/selected_shapes_src1.in
+#
+# Runs through the launch-API benchmark only (alias resolution is not wired into the
+# direct cutlass_benchmarks_gemm binary). --list_gemm_types reports the types and tiles the
+# binary actually has.
+
+# MXFP4(E2M1)
+
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=2560 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=3072 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=2048 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=2560 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=4096 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=6400 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=6912 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=8192 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=10240 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=12800 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=13824 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=25600 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=27648 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=6144 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=9216 --k=4096 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=10240 --k=4096 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=10240 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=12288 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=12800 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=13824 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=25600 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=27648 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=51200 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=8 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=24 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=48 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=48 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=96 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=112 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=128 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=224 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=224 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=256 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=448 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=512 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=640 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1280 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1280 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=2560 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=8192 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=55296 --k=5120 --group_size=32
+
+# MXFP8(E4M3)
+
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=2560 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=3072 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=2048 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=2560 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=4096 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=6400 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=6912 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=8192 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=10240 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=12800 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=13824 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=25600 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=27648 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=6144 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=9216 --k=4096 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=10240 --k=4096 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=10240 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=12288 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=12800 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=13824 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=25600 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=27648 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=51200 --k=5120 --group_size=32
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=8 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=24 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=48 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=48 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=96 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=112 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=128 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=224 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=224 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=256 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=448 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=512 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=640 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1280 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1280 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=2560 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=10240 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=8192 --n=9216 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=55296 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=2560 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=3072 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=2048 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=2560 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=4096 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=6400 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=6912 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=8192 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=10240 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=12800 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=13824 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=25600 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=27648 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=6144 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=10240 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=12288 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=12800 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=13824 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=25600 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=27648 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=51200 --k=5120 --group_size=32
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=55296 --k=5120 --group_size=32
+
+# FP8(E4M3)
+
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=2560 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=3072 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=2560
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=6400
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=6912
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=8192
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=10240
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=12800
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=13824
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=25600
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=5120 --k=27648
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=6144 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=9216 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=10240 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=10240 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=12288 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=12800 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=13824 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=25600 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=27648 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=51200 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=55296 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=2 --n=10240 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=2560 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=3072 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=2560
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=6400
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=6912
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=8192
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=10240
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=12800
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=13824
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=25600
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=5120 --k=27648
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=6144 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=9216 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=10240 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=12288 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=12800 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=13824 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=25600 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=27648 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=51200 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=55296 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=8 --n=10240 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=2560 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=3072 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=2560
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=6400
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=6912
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=8192
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=10240
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=12800
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=13824
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=25600
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=5120 --k=27648
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=6144 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=9216 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=10240 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=12288 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=12800 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=13824 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=25600 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=27648 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=51200 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=55296 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=24 --n=10240 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=48 --n=9216 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=48 --n=10240 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=2560 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=3072 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=2560
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=6400
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=6912
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=8192
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=10240
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=12800
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=13824
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=25600
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=5120 --k=27648
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=6144 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=10240 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=12288 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=12800 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=13824 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=25600 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=27648 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=51200 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=64 --n=55296 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=96 --n=9216 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=112 --n=10240 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=128 --n=10240 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=2560 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=3072 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=2560
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=6400
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=6912
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=8192
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=10240
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=12800
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=13824
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=25600
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=5120 --k=27648
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=6144 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=10240 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=12288 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=12800 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=13824 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=25600 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=27648 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=51200 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=192 --n=55296 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=224 --n=9216 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=224 --n=10240 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=256 --n=9216 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=2560 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=3072 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=2560
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=6400
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=6912
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=8192
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=10240
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=12800
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=13824
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=25600
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=5120 --k=27648
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=6144 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=10240 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=12288 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=12800 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=13824 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=25600 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=27648 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=51200 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=384 --n=55296 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=448 --n=9216 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=512 --n=10240 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=640 --n=10240 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=2560 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=3072 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=2560
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=6400
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=6912
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=8192
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=10240
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=12800
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=13824
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=25600
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=5120 --k=27648
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=6144 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=10240 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=12288 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=12800 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=13824 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=25600 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=27648 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=51200 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=896 --n=55296 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=2560 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=3072 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=2560
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=6400
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=6912
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=8192
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=10240
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=12800
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=13824
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=25600
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=5120 --k=27648
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=6144 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=9216 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=10240 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=12288 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=12800 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=13824 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=25600 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=27648 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=51200 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=55296 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1280 --n=9216 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1280 --n=10240 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=2560 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=3072 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=2560
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=6400
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=6912
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=8192
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=10240
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=12800
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=13824
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=25600
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=5120 --k=27648
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=6144 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=10240 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=12288 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=12800 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=13824 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=25600 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=27648 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=51200 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1792 --n=55296 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=2560 --n=9216 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=2560 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=3072 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=2560
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=6400
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=6912
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=8192
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=10240
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=12800
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=13824
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=25600
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=5120 --k=27648
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=6144 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=10240 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=10240 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=12288 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=12800 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=13824 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=25600 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=27648 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=51200 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=55296 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=2560 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=3072 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=2560
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=6400
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=6912
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=8192
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=10240
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=12800
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=13824
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=25600
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=5120 --k=27648
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=6144 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=10240 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=12288 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=12800 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=13824 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=25600 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=27648 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=51200 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=5120 --n=55296 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=8192 --n=9216 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=2560 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=3072 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=2560
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=6400
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=6912
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=8192
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=10240
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=12800
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=13824
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=25600
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=5120 --k=27648
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=6144 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=10240 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=12288 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=12800 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=13824 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=25600 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=27648 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=51200 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=10240 --n=55296 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=2560 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=3072 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=2560
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=6400
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=6912
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=8192
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=10240
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=12800
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=13824
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=25600
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=5120 --k=27648
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=6144 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=10240 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=12288 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=12800 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=13824 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=25600 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=27648 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=51200 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=32768 --n=55296 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=2 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=2 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=8 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=8 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=16 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=24 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=24 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=48 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=48 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=96 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=96 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=112 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=112 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=128 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=128 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=224 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=224 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=256 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=256 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=448 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=448 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=512 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=512 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=640 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=640 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1024 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1280 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1280 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=2560 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=2560 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=4096 --k=2048
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=8192 --n=4096 --k=1024
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=8192 --n=4096 --k=2048

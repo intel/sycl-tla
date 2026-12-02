@@ -179,7 +179,7 @@ public:
   cutlass::Status
   initialize_workspace(Arguments const& args, void* workspace = nullptr, cudaStream_t stream = nullptr, 
     CudaHostAdapter* cuda_adapter = nullptr) {
-    return Status::kSuccess;
+    return CollectiveEpilogue::initialize_workspace(args.problem_shape, args.epilogue, workspace, stream, cuda_adapter);
   }
 
   static dim3

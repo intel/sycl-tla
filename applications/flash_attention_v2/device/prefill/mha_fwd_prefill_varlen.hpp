@@ -1,0 +1,354 @@
+/****************************************************************************************************
+ * Copyright (C) 2026 Intel Corporation, All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ ***************************************************************************************************/
+/*! \file
+    \brief Flash Attention V2 forward prefill (variable sequence length): definition of
+    xe_fmha_fwd_prefill_varlen<HeadDim>().
+
+    See https://arxiv.org/pdf/2307.08691 for details of Flash Attention V2 algorithm.
+*/
+#pragma once
+
+#include "device/mha_fwd_entry.hpp"
+#include "utils/mha_port.hpp"
+
+namespace MHA_NAMESPACE::device {
+
+namespace detail {
+
+using namespace cute;
+
+// Configuration selection of xe_fmha_fwd_prefill_varlen<HeadDim>(), specialized for every
+// supported head dimension: Formats lists the data formats it dispatches over and
+// select<D>(args, visit) chooses the tile configuration of data format D.
+template <int HeadDim>
+struct XeFmhaFwdPrefillVarlen;
+
+template <>
+struct XeFmhaFwdPrefillVarlen<64> {
+  using Formats = dtype::VarlenDtypes;
+
+  // Calls `visit(Config{})` with the tile configuration selected for `args`.
+  template <class D, class Visitor>
+  static decltype(auto) select(FmhaFwdArguments const& args, Visitor&& visit) {
+    using ElementQ = typename D::ElementQ;
+    using ElementK = typename D::ElementK;
+    using ElementV = typename D::ElementV;
+    using ElementScale = typename D::ElementScale;
+    constexpr bool BlockScale = D::BlockScale;
+
+    constexpr bool kMixed = dtype::is_qfp16_kvfp8_mmafp16<D>;
+    using ShapeQK = Shape<_128, _64, _32>;
+    using ShapePV = Shape<_128, _32, _64>;
+    using ShapeOut = Shape<_128, _64>;
+    using SubgroupLayoutQK = std::conditional_t<kMixed, Layout<Shape<_16, _1, _1>>, Layout<Shape<_8, _1, _1>>>;
+
+    constexpr int PipelineStages = 2;
+
+    using FMHACausal = XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+                                       void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>;
+    using FMHANonCausal = XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+                                          void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>;
+    if (args.is_causal)
+      return visit(FMHACausal{});
+    return visit(FMHANonCausal{});
+  }
+};
+
+template <>
+struct XeFmhaFwdPrefillVarlen<72> {
+  using Formats = dtype::Bf16Dtypes;
+
+  // Calls `visit(Config{}[, Schedule{}])` with the tile configuration selected for `args`.
+  template <class D, class Visitor>
+  static decltype(auto) select(FmhaFwdArguments const& args, Visitor&& visit) {
+    using ElementQ = typename D::ElementQ;
+    using ElementK = typename D::ElementK;
+    using ElementV = typename D::ElementV;
+
+    // Head size 72 runs on the hdim96 tile (DPAS K-chunks of 16 need a multiple of 16; 80 was
+    // measured slower than 96). With BLHD data, K/V heads are read through 64 B-aligned 96-wide
+    // windows of the token row (AlignedHeadWindow), which removes the unaligned 144 B head segments
+    // and the messages crossing the 72-wide surface edge. Q, O and K/V heads without a window use their
+    // own surface with the base moved back to 64 B (fmha_align_head_base), as block 2D requires.
+    using ShapeQK = Shape<_128, _64, _32>;
+    using ShapePV = Shape<_128, _32, _64>;
+    using ShapeOut = Shape<_128, _96>;
+    using SubgroupLayoutQK = Layout<Shape<_8, _1, _1>>;
+
+    constexpr int PipelineStages = 2;
+
+    // XeFmhaFwdConfig's default strides, copies and store policy, then AlignedHeadWindow.
+    using StrideQKO = Stride<int, _1, int, int>;
+    using StrideV = Stride<_1, int, int, int>;
+    using StrideScale = Stride<_1, int, int, int>;
+    using FMHACausal = XeFmhaFwdConfig<true, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void,
+        PipelineStages, ElementQ, ElementK, ElementV, float, /*kGqaFusion=*/false, cutlass::bfloat16_t,
+        /*MMAOperation=*/void, StrideQKO, StrideQKO, StrideV, StrideQKO, StrideScale, StrideScale, StrideScale,
+        void, void, void, void, XeStoreCachePolicy::kWT_WB_WB, /*AlignedHeadWindow=*/true>;
+    using FMHANonCausal = XeFmhaFwdConfig<false, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void,
+        PipelineStages, ElementQ, ElementK, ElementV, float, /*kGqaFusion=*/false, cutlass::bfloat16_t,
+        /*MMAOperation=*/void, StrideQKO, StrideQKO, StrideV, StrideQKO, StrideScale, StrideScale, StrideScale,
+        void, void, void, void, XeStoreCachePolicy::kWT_WB_WB, /*AlignedHeadWindow=*/true>;
+    // BLHD data runs the varlen kernel of BLHD ([tokens, heads, head size]) Q/K/V/O.
+    using BlhdSchedule = XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>,
+                                           /*DisableGqaKVPrefetch=*/-1, /*BlhdLayout=*/true>;
+
+    if (fmha_blhd_layout(args)) {
+      if (args.is_causal) {
+        // fmha-split-label: blhd_causal
+        return visit(FMHACausal{}, BlhdSchedule{});
+      }
+      // fmha-split-label: blhd_noncausal
+      return visit(FMHANonCausal{}, BlhdSchedule{});
+    }
+    if (args.is_causal)
+      return visit(FMHACausal{});
+    return visit(FMHANonCausal{});
+  }
+};
+
+template <>
+struct XeFmhaFwdPrefillVarlen<96> {
+  using Formats = dtype::VarlenDtypesNoE2M1;
+
+  // Calls `visit(Config{})` with the tile configuration selected for `args`.
+  template <class D, class Visitor>
+  static decltype(auto) select(FmhaFwdArguments const& args, Visitor&& visit) {
+    using ElementQ = typename D::ElementQ;
+    using ElementK = typename D::ElementK;
+    using ElementV = typename D::ElementV;
+    using ElementScale = typename D::ElementScale;
+    constexpr bool BlockScale = D::BlockScale;
+
+    constexpr bool kMixed = dtype::is_qfp16_kvfp8_mmafp16<D>;
+    using ShapeQK = std::conditional_t<kMixed, Shape<_128, _32, _32>, Shape<_128, _64, _32>>;
+    using ShapePV = std::conditional_t<kMixed, Shape<_128, _32, _32>, Shape<_128, _32, _64>>;
+    using ShapeOut = Shape<_128, _96>;
+    using SubgroupLayoutQK = std::conditional_t<kMixed, Layout<Shape<_16, _1, _1>>, Layout<Shape<_8, _1, _1>>>;
+
+    constexpr int PipelineStages = 2;
+
+    using FMHACausal = XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+                                       void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>;
+    using FMHANonCausal = XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+                                          void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>;
+    if (args.is_causal)
+      return visit(FMHACausal{});
+    return visit(FMHANonCausal{});
+  }
+};
+
+template <>
+struct XeFmhaFwdPrefillVarlen<128> {
+  using Formats = dtype::VarlenDtypes;
+
+  // Calls `visit(Config{})` with the tile configuration selected for `args`.
+  template <class D, class Visitor>
+  static decltype(auto) select(FmhaFwdArguments const& args, Visitor&& visit) {
+    using ElementQ = typename D::ElementQ;
+    using ElementK = typename D::ElementK;
+    using ElementV = typename D::ElementV;
+    using ElementScale = typename D::ElementScale;
+    constexpr bool BlockScale = D::BlockScale;
+
+    constexpr bool kMixed = dtype::is_qfp16_kvfp8_mmafp16<D>;
+    constexpr bool kMx = dtype::is_mx<D>;
+
+    constexpr int PipelineStages = 2;
+
+#if INTEL_TARGET_XE35
+    if constexpr (!kMixed && !kMx) {
+      using ShapeQK = std::conditional_t<dtype::is_fp8<D>, Shape<_512, _64, _128>, Shape<_512, _64, _64>>;
+      using ShapePV = Shape<_512, _64, _64>;
+      using ShapeOut = Shape<_512, _128>;
+      using SubgroupLayoutQK = Layout<Shape<_32, _1, _1>>;
+      using ShapeQK_Causal = Shape<_256, _64, _64>;
+      using ShapePV_Causal = Shape<_256, _64, _64>;
+      using ShapeOut_Causal = Shape<_256, _128>;
+      using SubgroupLayoutQK_Causal = Layout<Shape<_16, _1, _1>>;
+      using ShapeQK4 = Shape<_128, _64, _64>;
+      using ShapePV4 = Shape<_128, _64, _64>;
+      using ShapeOut4 = Shape<_128, _128>;
+      using SubgroupLayoutQK4 = Layout<Shape<_8, _1, _1>>;
+
+      using FMHACausal = XeFmhaFwdConfig<true, BlockScale, ShapeQK_Causal, ShapePV_Causal, ShapeOut_Causal,
+                                         SubgroupLayoutQK_Causal, void, PipelineStages,
+                                         ElementQ, ElementK, ElementV, ElementScale>;
+      using FMHANonCausal = XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut,
+                                            SubgroupLayoutQK, void, PipelineStages,
+                                            ElementQ, ElementK, ElementV, ElementScale>;
+      using FMHACausal4 = XeFmhaFwdConfig<true, BlockScale, ShapeQK4, ShapePV4, ShapeOut4,
+                                          SubgroupLayoutQK4, void, PipelineStages,
+                                          ElementQ, ElementK, ElementV, ElementScale>;
+      using FMHANonCausal4 = XeFmhaFwdConfig<false, BlockScale, ShapeQK4, ShapePV4, ShapeOut4,
+                                             SubgroupLayoutQK4, void, PipelineStages,
+                                             ElementQ, ElementK, ElementV, ElementScale>;
+      const int num_xe_cores = query_sm_count(*args.queue);
+      const int num_q_tiles_256 = (args.seq_len_qo + 255) / 256;
+      const int total_wgs_256 = num_q_tiles_256 * args.num_heads_q * args.batch;
+      const bool use_small = args.seq_len_qo < 512 || total_wgs_256 < 2 * num_xe_cores;
+
+      if (args.is_causal) {
+        if (use_small)
+          return visit(FMHACausal4{});
+        return visit(FMHACausal{});
+      }
+      if (args.seq_len_qo < 512)
+        return visit(FMHANonCausal4{});
+      return visit(FMHANonCausal{});
+    }
+    else
+#endif
+    {
+#if INTEL_TARGET_XE35
+      constexpr bool kMxLarge = dtype::is_mxfp8<D>;
+#else
+      constexpr bool kMxLarge = false;
+#endif
+      // Mixed: 128x32x32; MXFP8 on CRI: 512x64x64; other MX: 128x64x32; otherwise (non-CRI): 256x32x32.
+      using ShapeQK = std::conditional_t<kMixed, Shape<_128, _32, _32>,
+                      std::conditional_t<kMxLarge, Shape<_512, _64, _64>,
+                      std::conditional_t<kMx, Shape<_128, _64, _32>, Shape<_256, _32, _32>>>>;
+      using ShapePV = std::conditional_t<kMixed, Shape<_128, _32, _32>,
+                      std::conditional_t<kMxLarge, Shape<_512, _64, _64>,
+                      std::conditional_t<kMx, Shape<_128, _32, _64>, Shape<_256, _32, _32>>>>;
+      using ShapeOut = std::conditional_t<kMixed, Shape<_128, _128>,
+                       std::conditional_t<kMxLarge, Shape<_512, _128>,
+                       std::conditional_t<kMx, Shape<_128, _128>, Shape<_256, _128>>>>;
+      using SubgroupLayoutQK = std::conditional_t<kMxLarge, Layout<Shape<_32, _1, _1>>, Layout<Shape<_16, _1, _1>>>;
+
+      using FMHACausal = XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+                                         void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>;
+      using FMHANonCausal = XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+                                            void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>;
+      if (args.is_causal)
+        return visit(FMHACausal{});
+      return visit(FMHANonCausal{});
+    }
+  }
+};
+
+template <>
+struct XeFmhaFwdPrefillVarlen<192> {
+  using Formats = dtype::VarlenDtypes;
+
+  // Calls `visit(Config{})` with the tile configuration selected for `args`.
+  template <class D, class Visitor>
+  static decltype(auto) select(FmhaFwdArguments const& args, Visitor&& visit) {
+    using ElementQ = typename D::ElementQ;
+    using ElementK = typename D::ElementK;
+    using ElementV = typename D::ElementV;
+    using ElementScale = typename D::ElementScale;
+    constexpr bool BlockScale = D::BlockScale;
+
+    constexpr bool kMixed = dtype::is_qfp16_kvfp8_mmafp16<D>;
+    using ShapeQK = std::conditional_t<kMixed, Shape<_128, _32, _32>, Shape<_256, _64, _32>>;
+    using ShapePV = std::conditional_t<kMixed, Shape<_128, _32, _32>, Shape<_256, _32, _64>>;
+    using ShapeOut = std::conditional_t<kMixed, Shape<_128, _192>, Shape<_256, _192>>;
+    using SubgroupLayoutQK = Layout<Shape<_16, _1, _1>>;
+
+    constexpr int PipelineStages = 2;
+
+    using FMHACausal = XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+                                       void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>;
+    using FMHANonCausal = XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+                                          void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>;
+    if (args.is_causal)
+      return visit(FMHACausal{});
+    return visit(FMHANonCausal{});
+  }
+};
+
+template <>
+struct XeFmhaFwdPrefillVarlen<256> {
+  using Formats = dtype::VarlenDtypes;
+
+  // Calls `visit(Config{})` with the tile configuration selected for `args`.
+  template <class D, class Visitor>
+  static decltype(auto) select(FmhaFwdArguments const& args, Visitor&& visit) {
+    using ElementQ = typename D::ElementQ;
+    using ElementK = typename D::ElementK;
+    using ElementV = typename D::ElementV;
+    using ElementScale = typename D::ElementScale;
+    constexpr bool BlockScale = D::BlockScale;
+
+    constexpr int PipelineStages = 2;
+
+#if INTEL_TARGET_XE35
+    if constexpr (dtype::is_bf16<D> || dtype::is_fp8<D>) {
+      constexpr bool kBf16 = dtype::is_bf16<D>;
+      using ShapeQK = std::conditional_t<kBf16, Shape<_128, _16, _64>, Shape<_256, _32, _128>>;
+      using ShapePV = std::conditional_t<kBf16, Shape<_128, _64, _16>, Shape<_256, _128, _32>>;
+      using ShapeOut = std::conditional_t<kBf16, Shape<_128, _256>, Shape<_256, _256>>;
+      using SubgroupLayoutQK = std::conditional_t<kBf16, Layout<Shape<_8, _1, _1>>, Layout<Shape<_16, _1, _1>>>;
+
+      using FMHACausal = XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+                                         void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>;
+      using FMHANonCausal = XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+                                            void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>;
+
+      int64_t const original_wgs = ((int64_t(args.seq_len_qo) + 511) / 512) *
+          args.num_heads_q * args.batch;
+      if (fmha_blhd_layout(args) && args.num_heads_q > args.num_heads_kv &&
+          original_wgs > query_sm_count(*args.queue)) {
+        // Smaller KV tiles favor head reuse; retain the original tile for MHA.
+        if (args.is_causal)
+          return visit(FMHACausal{});
+        return visit(FMHANonCausal{});
+      }
+    }
+#endif
+
+    constexpr bool kMixed = dtype::is_qfp16_kvfp8_mmafp16<D>;
+    using ShapeQK = std::conditional_t<kMixed, Shape<_64, _64, _64>, Shape<_256, _64, _64>>;
+    using ShapePV = std::conditional_t<kMixed, Shape<_64, _64, _64>, Shape<_256, _64, _64>>;
+    using ShapeOut = std::conditional_t<kMixed, Shape<_64, _256>, Shape<_256, _256>>;
+    using SubgroupLayoutQK = std::conditional_t<kMixed, Layout<Shape<_8, _1, _1>>, Layout<Shape<_32, _1, _1>>>;
+
+    using FMHACausal = XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+                                       void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>;
+    using FMHANonCausal = XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+                                          void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>;
+    if (args.is_causal)
+      return visit(FMHACausal{});
+    return visit(FMHANonCausal{});
+  }
+};
+
+} // namespace detail
+
+template <int HeadDim>
+int xe_fmha_fwd_prefill_varlen(FmhaFwdArguments const& args) {
+  using Select = detail::XeFmhaFwdPrefillVarlen<HeadDim>;
+  return detail::fmha_fwd_run_select<true, Select, false, true>(typename Select::Formats{}, args);
+}
+
+} // namespace MHA_NAMESPACE::device

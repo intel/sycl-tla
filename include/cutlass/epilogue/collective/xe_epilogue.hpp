@@ -1,6 +1,6 @@
 /***************************************************************************************************
  * Copyright (c) 2024 - 2024 Codeplay Software Ltd. All rights reserved.
- * Copyright (C) 2025 Intel Corporation, All rights reserved.
+ * Copyright (C) 2025 - 2026 Intel Corporation, All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Redistribution and use in source and binary forms, with or without
@@ -80,7 +80,7 @@ public:
   //
   // Type Aliases
   //
-  using DispatchPolicy = IntelXeXMX16;
+  using DispatchPolicy = IntelXeGeneric;
 
   using WGTileMNK = WGTileMNK_;
   using ElementC = ElementC_;
@@ -96,16 +96,31 @@ public:
   using ThreadEpilogueOp = typename fusion::FusionCallbacksTraits<FusionCallbacks>::Operation;
   using ElementCompute = typename ThreadEpilogueOp::ElementCompute;
   using ElementOutput = ElementD;
+  using ElementAccumulator = ElementCompute;
 
   static constexpr int CopyBitsC = cute::min(sizeof(NonVoidElementC) * 8, 64);
   static constexpr int CopyBitsD = cute::min(sizeof(ElementD) * 8, 64);
+
+  // CopyOpR2G may be void (fully automatic), C<XeStoreCachePolicy>
+  // (automatic block shape with explicit cache policy), or an explicit copy op.
+  static constexpr bool IsCachePolicyOnly = cute::is_xe_store_cache_v<CopyOpR2G>;
+  static constexpr auto StoreCachePolicy = [] {
+    if constexpr (IsCachePolicyOnly) {
+      return CopyOpR2G::value;
+    } else {
+      return cute::XeStoreCachePolicy::kDefault;
+    }
+  }();
 
   // NOTE: GmemTiledCopy* may not be the actual C/D copy operations. They are declared here only so
   //         that GemmUniversalAdapter can inspect their alignment requirements.
   //       The real C/D copy operations are deduced inside operator() once we have access to
   //         the TiledMMA.
   using GmemTiledCopyC = replace_void_t<CopyOpG2R,  XE_LOAD_2D<CopyBitsC, 8, 512 / CopyBitsC>>;
-  using GmemTiledCopyD = replace_void_t<CopyOpR2G, XE_STORE_2D<CopyBitsD, 8, 512 / CopyBitsD>>;
+  using DefaultGmemTiledCopyD = XE_STORE_2D<CopyBitsD, 8, 512 / CopyBitsD, StoreCachePolicy>;
+  using GmemTiledCopyD = conditional_t<IsCachePolicyOnly,
+                                       DefaultGmemTiledCopyD,
+                                       replace_void_t<CopyOpR2G, DefaultGmemTiledCopyD>>;
 
   static constexpr int SubgroupSize = DispatchPolicy::SubgroupSize;
 
@@ -191,7 +206,11 @@ public:
   static cutlass::Status
   initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, cudaStream_t stream,
                        CudaHostAdapter* cuda_adapter = nullptr) {
-    return Status::kSuccess;
+    // get_workspace_size() reserves nothing, so fusions that need a workspace are not supported yet.
+    if (FusionCallbacks::get_workspace_size(problem_shape, args.thread) != 0) {
+      return Status::kErrorNotSupported;
+    }
+    return FusionCallbacks::initialize_workspace(problem_shape, args.thread, workspace, stream, cuda_adapter);
   }
 
   template <class ProblemShape>
@@ -270,44 +289,58 @@ public:
 
     using MMATile = decltype(take<0,2>(typename TiledMMA::AtomShape_MNK{}));
 
-    static constexpr int EpiRPreferred = 8;
-    static constexpr int EpiCPreferred = 512 / cute::min(sizeof_bits_v<NonVoidElementC>, sizeof_bits_v<ElementD>);    // 1 cache line
-    static constexpr int EpiR = cute::gcd(EpiRPreferred, get<0>(MMATile{}));
-    static constexpr int EpiC = cute::gcd(EpiCPreferred, get<1>(MMATile{}));
+    // Compute the epilogue tile size.
+    //
+    // When no EpilogueTile is specified (void / EpilogueTileAuto):
+    //   Use a default tile whose rows target 8 and columns target one cache line
+    //   (512 bits), each clamped to the MMA atom tile via gcd.
+    //
+    // When the user provides an explicit EpilogueTile:
+    //   The requested tile may not evenly divide the per-SG accumulator shape
+    //   (which would make flat_divide create phantom iterations that read
+    //   out-of-bounds accumulator data).  Instead of falling back to the
+    //   default, we *fit* the tile: divide the request by the MMA atom tile,
+    //   gcd with the per-SG MMA iteration count, then multiply back.  This
+    //   yields the largest tile <= the request that still divides evenly.
+    const auto epilogue_tile = [&]() {
+      if constexpr (is_void_v<EpilogueTile_> || is_same_v<EpilogueTile_, EpilogueTileAuto>) {
+        // Default: gcd(preferred, MMA atom) in each dimension
+        static constexpr int RowsPreferred = 8;
+        static constexpr int ColsPreferred = 512 / cute::min(sizeof_bits_v<NonVoidElementC>,
+                                                             sizeof_bits_v<ElementD>);
+        static constexpr int EpiRows = cute::gcd(RowsPreferred, get<0>(MMATile{}));
+        static constexpr int EpiCols = cute::gcd(ColsPreferred, get<1>(MMATile{}));
+        return Shape<Int<EpiRows>, Int<EpiCols>>{};
+      } else {
+        // Fit in MMA-tile space to guarantee result is always a multiple of MMATile
+        static constexpr auto RequestedPerMMA = shape_div(EpilogueTile_{}, MMATile{});
+        static constexpr int EpiRows = cute::gcd(get<0>(RequestedPerMMA),
+                                                 size<1>(Accumulator{})) * get<0>(MMATile{});
+        static constexpr int EpiCols = cute::gcd(get<1>(RequestedPerMMA),
+                                                 size<2>(Accumulator{})) * get<1>(MMATile{});
+        return Shape<Int<EpiRows>, Int<EpiCols>>{};
+      }
+    }();
 
-    using DefaultEpilogueTile = Shape<Int<EpiR>, Int<EpiC>>;
-    using RequestedEpilogueTile = conditional_t<is_void_v<EpilogueTile_> || is_same_v<EpilogueTile_, EpilogueTileAuto>,
-                                       DefaultEpilogueTile,
-                                       EpilogueTile_>;
-
-    // When the user-specified EpilogueTile groups multiple MMA iterations, the per-SG
-    // iteration count in each dimension must be evenly divisible.  Otherwise flat_divide
-    // creates phantom iterations that read out-of-bounds accumulator data and corrupt
-    // the output.  Fall back to the safe DefaultEpilogueTile when divisibility fails.
-    static constexpr auto _req_mma_per_epi = shape_div(RequestedEpilogueTile{}, MMATile{});
-    static constexpr auto _acc_mma_m = size<1>(Accumulator{});
-    static constexpr auto _acc_mma_n = size<2>(Accumulator{});
-    static constexpr bool _epi_divides = (_acc_mma_m % get<0>(_req_mma_per_epi) == 0) &&
-                                         (_acc_mma_n % get<1>(_req_mma_per_epi) == 0);
-    using EpilogueTile = conditional_t<_epi_divides, RequestedEpilogueTile, DefaultEpilogueTile>;
-
-    // Check if C is in column-major layout or not
+    // Deduce C load copy atom: use transpose load for column-major C.
+    // Transpose load requires >= 32-bit element size; sub-32-bit types are packed.
     constexpr bool IsColMajorC = cutlass::gemm::detail::is_major<0, StrideC>();
-    // Actual transpose load supports either 32-bit or 64-bit data element size only
     static constexpr int CopyBitsCTranspose = cute::max(CopyBitsC, 32);
-    // For sub-32-bit data types, calculate the number of elements packed into 32-bits
     static constexpr int Sub32BitFactor = CopyBitsCTranspose / CopyBitsC;
-    // Get copy atom operations for non-transposed and transposed load respectively
-    using DefaultCopyOpG2RNonTranspose =  XE_LOAD_2D<CopyBitsC, cute::gcd(8, get<0>(EpilogueTile{})), cute::gcd(512 / CopyBitsC, get<1>(EpilogueTile{}))>;
-    using DefaultCopyOpG2RTranspose = XE_LOAD_2D_TRANSPOSE<CopyBitsCTranspose, cute::gcd(512 / CopyBitsC, get<1>(EpilogueTile{})), cute::gcd(8 / Sub32BitFactor, get<0>(EpilogueTile{}))>;
-    // Use transpose load if C is in column-major layout
-    // Use non-transpose load for C otherwise
+
+    using DefaultCopyOpG2RNonTranspose =  XE_LOAD_2D<CopyBitsC, cute::gcd(8, get<0>(epilogue_tile)), cute::gcd(512 / CopyBitsC, get<1>(epilogue_tile))>;
+    using DefaultCopyOpG2RTranspose = XE_LOAD_2D_TRANSPOSE<CopyBitsCTranspose, cute::gcd(512 / CopyBitsC, get<1>(epilogue_tile)), cute::gcd(8 / Sub32BitFactor, get<0>(epilogue_tile))>;
     using DefaultCopyOpG2R = conditional_t<IsColMajorC, DefaultCopyOpG2RTranspose, DefaultCopyOpG2RNonTranspose>;
 
-    using DefaultCopyOpR2G = XE_STORE_2D<CopyBitsD, cute::gcd(8, get<0>(EpilogueTile{})), cute::gcd(512 / CopyBitsD, get<1>(EpilogueTile{}))>;
+    using DefaultCopyOpR2G = XE_STORE_2D<CopyBitsD,
+                       cute::gcd(8, get<0>(epilogue_tile)),
+                       cute::gcd(512 / CopyBitsD, get<1>(epilogue_tile)),
+                       StoreCachePolicy>;
 
     using ActualGmemTiledCopyC = replace_void_t<CopyOpG2R, DefaultCopyOpG2R>;
-    using ActualGmemTiledCopyD = replace_void_t<CopyOpR2G, DefaultCopyOpR2G>;
+    using ActualGmemTiledCopyD = conditional_t<IsCachePolicyOnly,
+                           DefaultCopyOpR2G,
+                           replace_void_t<CopyOpR2G, DefaultCopyOpR2G>>;
 
     auto batch_idx = get<3>(tile_coord_mnkl);
 
@@ -319,7 +352,7 @@ public:
     auto tCDgCD = thr_mma.partition_C(gCD);                                             // (mma_v,mma_m,mma_n) -> coord
 
     // Tile accumulator into epilogue tiles.
-    auto mma_per_epi = shape_div(EpilogueTile{}, MMATile{});
+    auto mma_per_epi = shape_div(epilogue_tile, MMATile{});
     auto tiled_acc_layout = group<0,3>(prepend(flat_divide(remove<0>(accumulators.layout()), mma_per_epi),
                                                get<0>(accumulators.layout())));
     auto tiled_acc = make_tensor(accumulators.data(), tiled_acc_layout);                // ((mma_v,mma_m,mma_n),epi_m,epi_n)
@@ -335,7 +368,7 @@ public:
 
     // Partition global coordinate tensors into epilogue tiles,
     // matching the work-division from the TiledMMA.
-    auto gCD_epi_layout = append(append(make_identity_layout(EpilogueTile{}),
+    auto gCD_epi_layout = append(append(make_identity_layout(epilogue_tile),
                                         get<3>(sg_v_coord)), get<4>(sg_v_coord));
     auto gCD_epi = make_tensor(tCDgCD.data(), gCD_epi_layout);                          // (m,n,epi_m,epi_n) -> coord
 
@@ -343,7 +376,9 @@ public:
 
     auto tDrD = thr_copy_d.partition_sg_fragment_S(gCD_epi(_,_,0,0));                   // (atom_v,atom_m,atom_n)
 
-    // Accumulator TV layout for reorder operations.
+    // Build the thread-value (TV) layout that maps accumulator elements to coordinates.
+    // This layout is used by reorder() to transform between MMA accumulator layout
+    // and the 2D block store layout expected by the hardware copy atoms.
     using AccTVLayout = decltype(thr_mma.partition_sg_fragment_C(gCD).tv_layout());
     auto cd_compute_tv = make_layout(get<0>(AccTVLayout{}),
                                      sg_v_coord(_,_,_,_0{},_0{}));
@@ -356,31 +391,37 @@ public:
     // skip all callback overhead and directly reorder + store.
     // reorder() handles both type conversion and layout transformation.
     //
+    // NOTE: We deliberately avoid using recast<Array<ElementD, N>>(accumulator) here.
+    //   recast() calls recast_ptr() which internally uses reinterpret_cast to convert
+    //   between unrelated pointer types (e.g. float* → half_t*).  Dereferencing the
+    //   resulting pointer violates the C++ strict aliasing rule ([basic.lval] p11),
+    //   which states that accessing an object through a glvalue of an incompatible type
+    //   is undefined behavior.  Compilers may exploit this rule for optimizations,
+    //   leading to miscompilation in practice.
+    //   See: https://en.cppreference.com/w/cpp/language/reinterpret_cast#Type_aliasing
+    //
+    //   Instead, we perform element-wise conversion via NumericConverter, which also
+    //   guarantees single-step rounding (avoids double-rounding through reorder's
+    //   hardware path for narrow types like e4m3).
+    //
     if constexpr (has_is_identity<FusionCallbacks>::value) {
       if (fusion_callbacks.is_identity()) {
-        using ElementAccumulator = typename Accumulator::element_type;
-        constexpr int ComputeVectorLen = size<0>(Accumulator{});
-        auto tiled_acc_v = recast<Array<ElementAccumulator, ComputeVectorLen>>(tiled_acc);
-
-        // Use ElementD for the compute fragment so that reorder() only performs layout
-        // transformation without type conversion.  The float→ElementD conversion is done
-        // explicitly via NumericArrayConverter to match the full path's single-step rounding.
-        // Without this, reorder's hardware path (float→half→e4m3) double-rounds and produces
-        // different results for midpoint values.
         auto tDrD_compute_wi = make_fragment_like<ElementD>(tiled_acc(_,_0{},_0{}));
         auto tDrD_compute = make_subgroup_tensor(tDrD_compute_wi, cd_compute_tv);
-        auto tDrD_compute_v = recast<Array<ElementD, ComputeVectorLen>>(tDrD_compute_wi);
 
         static constexpr auto RoundStyle = ThreadEpilogueOp::RoundStyle;
-        NumericArrayConverter<ElementD, ElementAccumulator, ComputeVectorLen, RoundStyle> convert_output{};
+        NumericConverter<ElementD, typename Accumulator::element_type, RoundStyle> convert_output{};
+
+        static_assert(EpiTilesM == size<1>(tiled_acc), "EpiTilesM must match the number of epilogue tiles in the M dimension");
+        static_assert(EpiTilesN == size<2>(tiled_acc), "EpiTilesN must match the number of epilogue tiles in the N dimension");
 
         CUTLASS_PRAGMA_UNROLL
         for (int epi_m = 0; epi_m < EpiTilesM; epi_m++) {
           CUTLASS_PRAGMA_UNROLL
           for (int epi_n = 0; epi_n < EpiTilesN; epi_n++) {
             CUTLASS_PRAGMA_UNROLL
-            for (int epi_v = 0; epi_v < size<0>(tiled_acc_v); ++epi_v) {
-              tDrD_compute_v(epi_v) = convert_output(tiled_acc_v(epi_v, epi_m, epi_n));
+            for (int epi_v = 0; epi_v < size<0>(tiled_acc); ++epi_v) {
+              tDrD_compute(epi_v) = convert_output(tiled_acc(epi_v, epi_m, epi_n));
             }
 
             if constexpr (is_destination_supported) {
@@ -408,6 +449,23 @@ public:
     auto tCrC_compute_wi = make_fragment_like<NonVoidElementC>(tiled_acc(_,_0{},_0{}));
     auto tCrC_compute = make_subgroup_tensor(tCrC_compute_wi, cd_compute_tv);           // (mma_v,mma_m,mma_n)
 
+    // If the C load will be skipped (e.g. beta == 0 or nullptr C with beta == 0),
+    // explicitly zero the per-WI fragment so the EVT compute step sees defined
+    // zeros instead of uninitialized register contents (which can encode NaN
+    // and poison `homogeneous_multiply_add(beta, source, alpha, acc)` with
+    // 0 * NaN = NaN). We zero the underlying rmem fragment directly to avoid
+    // walking a SubgroupTensor's TV layout, which can have a logical size larger
+    // than the per-WI engine and would corrupt unrelated registers.
+    if (!is_C_load_needed) {
+      // Not cute::clear(): for sub-dword ElementC (e.g. bfloat16_t) IGC coalesces the
+      // zero-fill into a dword-typed vISA alias over a word-aligned decl, which the
+      // finalizer rejects ("base variable must be at least type-aligned to this variable").
+      CUTE_NO_UNROLL
+      for (int i = 0; i < cute::size(tCrC_compute_wi); ++i) {
+        tCrC_compute_wi(i) = NonVoidElementC(0);
+      }
+    }
+
     // Calculate residues for boundary checks.
     auto residue_gCD    = MN - gCD(_0{});                                               // (res_m, res_n)
     auto residue_tCDgCD = MN - tCDgCD(_0{});                                            // (res_m, res_n)
@@ -419,7 +477,7 @@ public:
         WGTileMNK{},
         tile_coord_mnkl,
         TiledMMA{},
-        EpilogueTile{},
+        epilogue_tile,
         copy_d,
         gCD,
         residue_gCD,
@@ -436,11 +494,28 @@ public:
     auto tiled_acc_v = recast<Array<ElementAccumulator, ComputeVectorLen>>(tiled_acc);
 
     // Create D subgroup fragments for epilogue compute.
+    //
+    // NOTE: the visit() results live in their own array of FragmentVisit and are
+    //   copied element-wise into tDrD_compute_wi, instead of being written through
+    //   recast<FragmentVisit>(tDrD_compute_wi) and read back element-wise by
+    //   reorder().  That type-punned write/read pair is the pattern removed from the
+    //   identity path above; IGC dropped the visit() stores for some tiles (e.g. a
+    //   4x16 subgroup tile with a 16-bit D), so reorder() stored zeros.
     using FragmentVisit = decltype(cst_callbacks.visit(tiled_acc_v(0), 0, 0, 0));
     using ElementVisit = typename FragmentVisit::Element;
+    constexpr int VisitFrags = size<0>(tiled_acc_v);
+    static_assert(FragmentVisit::kElements == ComputeVectorLen,
+                  "visit() must return one element per accumulator element");
+    static_assert(VisitFrags * ComputeVectorLen == size<0>(tiled_acc),
+                  "visit fragments must cover the epilogue tile");
     auto tDrD_compute_wi = make_fragment_like<ElementVisit>(tiled_acc(_,_0{},_0{}));
     auto tDrD_compute = make_subgroup_tensor(tDrD_compute_wi, cd_compute_tv);           // (mma_v,mma_m,mma_n)
-    auto tDrD_compute_v = recast<FragmentVisit>(tDrD_compute_wi);
+    auto tDrD_visit = make_tensor<FragmentVisit>(Int<VisitFrags>{});                    // (epi_v), owns the storage
+    // reduce() takes its VTensor argument by value, so a callback that mutates
+    // visit_results in place (e.g. a running reduction across epi_m/epi_n) must write
+    // through a non-owning view of tDrD_visit's storage, not a copy of it; otherwise the
+    // mutation is lost and the D store below reads the unreduced values.
+    auto tDrD_visit_view = make_tensor(tDrD_visit.data(), tDrD_visit.layout());         // (epi_v), aliases tDrD_visit
 
     // Epilogue tile loops with fusion callbacks.
     cst_callbacks.begin();
@@ -463,16 +538,28 @@ public:
 
         // Apply epilogue compute via visitor, one vector at a time.
         CUTLASS_PRAGMA_UNROLL
-        for (int epi_v = 0; epi_v < size<0>(tiled_acc_v); ++epi_v) {
-          tDrD_compute_v(epi_v) = cst_callbacks.visit(tiled_acc_v(epi_v, epi_m, epi_n),
-                                                      epi_v, epi_m, epi_n);
+        for (int epi_v = 0; epi_v < VisitFrags; ++epi_v) {
+          tDrD_visit(epi_v) = cst_callbacks.visit(tiled_acc_v(epi_v, epi_m, epi_n),
+                                                  epi_v, epi_m, epi_n);
         }
 
         bool last_epi = (epi_m == EpiTilesM - 1) && (epi_n == EpiTilesN - 1);
-        cst_callbacks.reduce(nullptr, [=]{}, epi_m, epi_n, last_epi, tDrD_compute_v);
+        cst_callbacks.reduce(nullptr, [=]{}, epi_m, epi_n, last_epi, tDrD_visit_view);
 
-        // Reorder D (type conversion + layout) and store.
+        // Reorder D (type conversion + layout) and store. tDrD_compute is otherwise unused
+        // when ElementD is void (no D to materialize), so the copy that feeds it is skipped
+        // too -- nothing would read it.
         if constexpr (is_destination_supported) {
+          // tiled_acc_v(epi_v) holds accumulator elements [epi_v*ComputeVectorLen,
+          // +ComputeVectorLen) of tiled_acc(_,epi_m,epi_n), so element i of visit result
+          // epi_v is D element epi_v*ComputeVectorLen + i.
+          CUTLASS_PRAGMA_UNROLL
+          for (int epi_v = 0; epi_v < VisitFrags; ++epi_v) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < ComputeVectorLen; ++i) {
+              tDrD_compute(epi_v * ComputeVectorLen + i) = tDrD_visit(epi_v)[i];
+            }
+          }
           reorder(tDrD_compute, tDrD);
           copy(copy_d, tDrD, tDgD(_,_,_,epi_m,epi_n));
         }

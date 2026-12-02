@@ -1,5 +1,6 @@
 /***************************************************************************************************
  * Copyright (c) 2023 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * Copyright (c) 2025 - 2026 Intel Corporation, All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Redistribution and use in source and binary forms, with or without
@@ -30,6 +31,7 @@
  **************************************************************************************************/
 #pragma once
 
+#include "cutlass/conv/convolution.h"
 #include "cutlass/arch/arch.h"
 #include "cutlass/gemm/gemm.h"
 
@@ -1264,10 +1266,6 @@ struct MainloopIntelXeXMX16Group : MainloopIntelXeXMX16<Stages_, KernelScheduler
 };
 
 template<int Stages_, class KernelScheduler = KernelXePtrArrayCooperative>
-struct MainloopXeL1StagedGroup : MainloopIntelXeXMX16<Stages_, KernelScheduler> {
-};
-
-template<int Stages_, class KernelScheduler = KernelXePtrArrayCooperative>
 struct MainloopIntelXeXMX16GroupMixedPrecision : MainloopIntelXeXMX16<Stages_, KernelScheduler> {
 };
 
@@ -1295,6 +1293,7 @@ struct MainloopDeviceAgnostic {
   using ClusterShape = Shape<_1,_1,_1>;
   using Schedule = KernelMultistage;
 };
+
 #endif
 
 #if defined(CUTLASS_ENABLE_SYCL) 
@@ -1307,6 +1306,89 @@ struct MainloopXeL1Staged {
   using ArchTag = arch::IntelXe;
   using Schedule = KernelSchedule;
   using ClusterShape = Shape<_1,_1,_1>;
+};
+
+template<int Stages_, class KernelSchedule = KernelXe>
+struct MainloopXeL1StagedMixedPrecision : MainloopXeL1Staged<Stages_, KernelSchedule> {
+};
+
+template<int Stages_, class KernelScheduler = KernelXePtrArrayCooperative>
+struct MainloopXeL1StagedGroupMixedPrecision : MainloopXeL1Staged<Stages_, KernelScheduler> {
+};
+
+template<int Stages_, class KernelSchedule = KernelXe>
+struct MainloopXeL1StagedFP8Scaling : MainloopXeL1Staged<Stages_, KernelSchedule> {
+};
+
+template<int Stages_, class KernelSchedule = KernelXe>
+struct MainloopXeL1StagedW8A8 : MainloopXeL1Staged<Stages_, KernelSchedule> {
+};
+
+template<int Stages_, class KernelScheduler = KernelXePtrArrayCooperative>
+struct MainloopXeL1StagedGroupFP8 : MainloopXeL1Staged<Stages_, KernelScheduler> {
+};
+
+#endif
+
+#if defined(SYCL_INTEL_TARGET)
+template<int Stages_, class KernelScheduler = KernelXePtrArrayCooperative>
+struct MainloopXeL1StagedGroup : MainloopXeL1Staged<Stages_, KernelScheduler> {
+};
+
+template<int Stages_, class GroupSize_ = cute::Int<32>, class KernelSchedule = KernelXePtrArrayCooperative>
+struct MainloopIntelXeXMX16BlockScaledGroup : MainloopXeL1Staged<Stages_, KernelSchedule> {
+  using GroupSize = GroupSize_;
+};
+
+template<int Stages_, class GroupSize_ = cute::Int<32>, class KernelSchedule = KernelXe, bool Use2DBlockLoadScaleA_ = true>
+struct MainloopIntelXeXMX16BlockScaled : MainloopXeL1Staged<Stages_, KernelSchedule> {
+  using GroupSize = GroupSize_;
+  static constexpr bool Use2DBlockLoadScaleA = Use2DBlockLoadScaleA_;
+};
+
+// Per-tile store policy of the Xe MoE greedy mainloop (cutlass::gemm::collective::CollectiveMma
+// in xe_moe_mainloop.hpp): InPlace = the mxfp4 last K-tile writes bf16 D in place, ScalesAhead =
+// mxfp4 scales prefetched one K-tile ahead, Defer = this tile parks its accumulator
+// (XeMoeDeferredStore, cutlass::epilogue::collective). A template parameter of
+// MainloopXeMoeGreedy below, not of the TileShape/TiledMma slots, because the kernel's large,
+// large-deferred and small tiles need three distinct CollectiveMma types and only Large vs.
+// Small differ by TiledMma: Large and LargeDeferred share TiledMma and differ by TilePolicy
+// alone.
+template <bool InPlace, bool ScalesAhead, bool Defer>
+struct XeMoeTilePolicy {
+  static constexpr bool kInPlace = InPlace;
+  static constexpr bool kScalesAhead = ScalesAhead;
+  static constexpr bool kDefer = Defer;
+};
+using XeMoeDefaultTilePolicy = XeMoeTilePolicy<false, false, false>;
+
+// The Xe MoE greedy mainloop's scale shape (cutlass::gemm::collective::CollectiveMma in
+// xe_moe_mainloop.hpp): Plain has no scales (bf16); otherwise GroupK == 0 is a per-token /
+// per-expert tensor scale, GroupK > 0 is an MX (block) scale, and BlockFp8 selects the
+// software-applied float block scale (DeepSeek-style fp8, and INT4 x INT8's per-token /
+// per-channel scale) over the hardware block-scaled DPAS operand.
+// kPrefetchDistance is the number of K tiles the A/B prefetch runs ahead of the loads.
+// TilePolicy_, GmemTiledCopyD_, ElementS_ and ScaleMma_ ride on the dispatch policy rather than
+// the CollectiveMma primary template's slots: that template has no D or scale slots (D and its
+// copy belong to a separate CollectiveEpilogue in every other Xe kernel), but this mainloop
+// fuses the D store (the mxfp4 in-place last K-tile) and reads the scale pointers itself.
+// ScaleMma is the TiledMMA the scale surfaces are sized from: every tile of a kernel shares one
+// scale geometry (its large tile's) even though the small tile's own CollectiveMma below uses a
+// different TiledMma for its K loop; void means "use this specialization's own TiledMma"
+// (Plain, where no scale surface is built).
+template <bool Plain_, int GroupN_ = 0, int GroupK_ = 0, bool BlockFp8_ = false,
+          class TilePolicy_ = XeMoeDefaultTilePolicy, class GmemTiledCopyD_ = void, class ElementS_ = void,
+          class ScaleMma_ = void>
+struct MainloopXeMoeGreedy {
+  static constexpr bool kPlain = Plain_;
+  static constexpr int kGroupN = GroupN_;
+  static constexpr int kGroupK = GroupK_;
+  static constexpr bool kBlockFp8 = BlockFp8_;
+  static constexpr int kPrefetchDistance = 2;
+  using TilePolicy = TilePolicy_;
+  using GmemTiledCopyD = GmemTiledCopyD_;
+  using ElementS = ElementS_;
+  using ScaleMma = ScaleMma_;
 };
 #endif
 

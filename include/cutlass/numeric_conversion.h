@@ -62,7 +62,8 @@ enum class FloatRoundStyle {
   round_toward_infinity,        ///< round toward infinity
   round_toward_neg_infinity,    ///< round toward negative infinity
   round_half_ulp_truncate,      ///< add 0.5ulp to integer representation then round toward zero
-  round_half_ulp_trunc_dntz     ///< like round_half_ulp_truncate, except denorms are rounded *toward* zero
+  round_half_ulp_trunc_dntz,    ///< like round_half_ulp_truncate, except denorms are rounded *toward* zero
+  round_half_ulp_truncate_unguarded ///< like round_half_ulp_truncate, without its finite-only guard (NaNs are not preserved)
 };
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
@@ -550,6 +551,39 @@ struct NumericConverter<float, cutlass::bfloat16_t, Round> {
     return static_cast<float>(s);
   }
 
+#if defined(CUTLASS_ENABLE_SYCL)
+  /// Intel Xe: one register vector of 8 bfloat16_t per lane (4 GRFs at SIMD16) to 8 floats
+  /// (8 GRFs) with the native `mov :f :bf` conversion, four SIMD32 movs. Exact, like convert()
+  /// above. `Src` and `Dst` are the per-lane register vectors (8 x 16-bit, 8 x float), bound as
+  /// whole operands so IGC converts the registers in place. Requires a 16-lane sub-group and
+  /// converged control flow: the movs are NoMask, so they write every lane of `dst`.
+  /// No kernel in this repository calls it yet; it is for downstream kernels that widen whole
+  /// bf16 register vectors.
+  template <class Src, class Dst>
+  CUTLASS_DEVICE
+  static void convert(Src const &src, Dst &dst) {
+    static_assert(sizeof(Src) == 8 * sizeof(uint16_t) && sizeof(Dst) == 8 * sizeof(float),
+                  "convert(src, dst): expects 8 bfloat16_t in and 8 floats out per lane");
+#if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
+    asm(
+      "{\n"
+      ".decl %1_bf v_type=G type=BF num_elts=128 alias=<%1,0>\n"
+      ".decl %0_f  v_type=G type=F  num_elts=128 alias=<%0,0>\n"
+      "mov (M1_NM, 32) %0_f(0,0)<1> %1_bf(0,0)<1;1,0>\n"
+      "mov (M1_NM, 32) %0_f(2,0)<1> %1_bf(1,0)<1;1,0>\n"
+      "mov (M1_NM, 32) %0_f(4,0)<1> %1_bf(2,0)<1;1,0>\n"
+      "mov (M1_NM, 32) %0_f(6,0)<1> %1_bf(3,0)<1;1,0>\n"
+      "}\n"
+      : "=rw"(dst)
+      : "rw"(src));
+#else
+    (void)src;
+    (void)dst;
+    CUTLASS_NOT_IMPLEMENTED();
+#endif
+  }
+#endif
+
   CUTLASS_HOST_DEVICE
   result_type operator()(source_type const &s) const {
     return convert(s);
@@ -564,16 +598,38 @@ struct NumericConverter<cutlass::bfloat16_t, float, FloatRoundStyle::round_to_ne
 
   CUTLASS_HOST_DEVICE
   static result_type convert(source_type const & s) {
-    #if defined(__INTEL_LLVM_COMPILER) && (__INTEL_LLVM_COMPILER < 20250200) && defined(__SYCL_DEVICE_ONLY__)
-    // Temporary patch to avoid linking in the devicelib fallback unconditionally.
-    // This is the work around to fix performance regression in 2025.1 
-    result_type res;
-    res.storage=(__spirv_ConvertFToBF16INTEL(s));
-    return res;
-    #else
     return static_cast<cutlass::bfloat16_t>(s);
-    #endif
   }
+
+#if defined(CUTLASS_ENABLE_SYCL)
+  /// Intel Xe: one register vector of 8 floats per lane (8 GRFs at SIMD16) to 8 bfloat16_t
+  /// (4 GRFs) with the native `mov :bf` conversion, four SIMD32 movs. Rounds to nearest even,
+  /// like convert() above. `Src` and `Dst` are the per-lane register vectors (8 x float,
+  /// 8 x 16-bit), bound as whole operands so IGC converts the registers in place.
+  template <class Src, class Dst>
+  CUTLASS_DEVICE
+  static void convert(Src const &src, Dst &dst) {
+    static_assert(sizeof(Src) == 8 * sizeof(float) && sizeof(Dst) == 8 * sizeof(uint16_t),
+                  "convert(src, dst): expects 8 floats in and 8 bfloat16_t out per lane");
+#if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
+    asm(
+      "{\n"
+      ".decl %1_f  v_type=G type=F  num_elts=128 alias=<%1,0>\n"
+      ".decl %0_bf v_type=G type=BF num_elts=128 alias=<%0,0>\n"
+      "mov (M1_NM, 32) %0_bf(0,0)<1> %1_f(0,0)<1;1,0>\n"
+      "mov (M1_NM, 32) %0_bf(1,0)<1> %1_f(2,0)<1;1,0>\n"
+      "mov (M1_NM, 32) %0_bf(2,0)<1> %1_f(4,0)<1;1,0>\n"
+      "mov (M1_NM, 32) %0_bf(3,0)<1> %1_f(6,0)<1;1,0>\n"
+      "}\n"
+      : "=rw"(dst)
+      : "rw"(src));
+#else
+    (void)src;
+    (void)dst;
+    CUTLASS_NOT_IMPLEMENTED();
+#endif
+  }
+#endif
 
   CUTLASS_HOST_DEVICE
   result_type operator()(source_type const &s) const {
@@ -603,6 +659,39 @@ struct NumericConverter<cutlass::bfloat16_t, float, FloatRoundStyle::round_half_
 
     uint16_t x16 = uint16_t((x32 >> 16) & 0xffff);
     return cutlass::bfloat16_t::bitcast(x16);
+  }
+
+  CUTLASS_HOST_DEVICE
+  result_type operator()(source_type const &s) const {
+    return convert(s);
+  }
+};
+
+/// Adds half an ulp of bfloat16_t to the fp32 encoding and keeps its high 16 bits: round to
+/// nearest with ties away from zero, as round_half_ulp_truncate, but without the finite-only
+/// guard. A mantissa carry moves into the exponent, so values round up into the next binade and
+/// past the largest finite value to infinity. Infinities and zeros keep their sign. NaNs are not
+/// preserved: a NaN whose payload is only in the dropped bits becomes infinity, as with
+/// truncation, and one whose kept mantissa bits are all ones can carry out of the exponent (into
+/// the sign bit).
+template <>
+struct NumericConverter<cutlass::bfloat16_t, float, FloatRoundStyle::round_half_ulp_truncate_unguarded> {
+  using result_type = cutlass::bfloat16_t;
+  using source_type = float;
+  static FloatRoundStyle const round_style = FloatRoundStyle::round_half_ulp_truncate_unguarded;
+
+  /// The whole rounded 32-bit word: the result is its high 16 bits, the low bits are not
+  /// cleared, for a pack that keeps the high halves. Plain integer C++ on purpose: on Intel Xe
+  /// an inline-asm input operand costs one copy mov per register when the operand is a DPAS
+  /// accumulator, and this add reads it in place.
+  CUTLASS_HOST_DEVICE
+  static constexpr uint32_t convert_to_high_bits(source_type const & s) {
+    return __builtin_bit_cast(uint32_t, s) + 0x8000u;
+  }
+
+  CUTLASS_HOST_DEVICE
+  static result_type convert(source_type const & s) {
+    return cutlass::bfloat16_t::bitcast(uint16_t(convert_to_high_bits(s) >> 16));
   }
 
   CUTLASS_HOST_DEVICE
@@ -7103,6 +7192,7 @@ public:
 };
 
 #endif // defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 

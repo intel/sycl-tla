@@ -33,9 +33,12 @@ set(CUTLASS_EXAMPLES_COMMON_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/common)
 add_custom_target(cutlass_examples)
 add_custom_target(test_examples)
 
+# Example ctests only check correctness, so BMG/PVC CI trims the default 100 timing iterations.
+set(CUTLASS_CI_EXAMPLE_ITERATIONS 10 CACHE STRING "--iterations prepended to example ctests in BMG/PVC CI (0 = keep example defaults)")
+
 function(cutlass_example_add_executable NAME)
 
-  set(options)
+  set(options NO_CI_ITERATIONS)
   set(oneValueArgs DISABLE_TESTS)
   set(multiValueArgs DEPENDS DEPENDEES TEST_COMMAND_OPTIONS)
   cmake_parse_arguments(_ "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
@@ -79,11 +82,27 @@ function(cutlass_example_add_executable NAME)
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
 
+  set(TEST_OPTION_VARS ${__TEST_COMMAND_OPTIONS})
+  set(TEST_OPTIONS_PREFIX_ARGS)
+  if (CUTLASS_SYCL_RUNNING_CI AND SYCL_INTEL_TARGET AND NOT SYCL_TARGET_INTEL_GPU_CRI
+      AND CUTLASS_CI_EXAMPLE_ITERATIONS GREATER 0
+      AND NOT __NO_CI_ITERATIONS)
+    if (NOT TEST_OPTION_VARS)
+      set(TEST_OPTION_VARS NO_TEST_ARGS)
+    endif()
+    # Prepended so an explicit --iterations in the test's own options still wins.
+    foreach(OPTION_VAR IN LISTS TEST_OPTION_VARS)
+      set(CI_${OPTION_VAR} --iterations=${CUTLASS_CI_EXAMPLE_ITERATIONS} ${${OPTION_VAR}})
+    endforeach()
+    set(TEST_OPTIONS_PREFIX_ARGS TEST_COMMAND_OPTIONS_PREFIX CI_)
+  endif()
+
   cutlass_add_executable_tests(
     test_examples_${NAME} ${NAME}
     DEPENDS ${__DEPENDS}
     DEPENDEES test_examples ${__DEPENDEES}
-    TEST_COMMAND_OPTIONS ${__TEST_COMMAND_OPTIONS}
+    TEST_COMMAND_OPTIONS ${TEST_OPTION_VARS}
+    ${TEST_OPTIONS_PREFIX_ARGS}
     DISABLE_EXECUTABLE_INSTALL_RULE
     DISABLE_TESTS ${__DISABLE_TESTS}
     )
@@ -95,33 +114,42 @@ endfunction()
 # =============================================================================
 # This CMakeLists.txt builds SYCL-based examples for CUTLASS.
 
-if(CUTLASS_ENABLE_SYCL)
+if (CUTLASS_ENABLE_SYCL)
   message(STATUS "Building CUTLASS SYCL Examples")
-  if(SYCL_INTEL_TARGET)
+  if (SYCL_INTEL_TARGET)
     message(STATUS "Building examples for Intel GPU targets")
-    foreach(EXAMPLE
+    # 06 dominates examples build time; listed first so ninja schedules it early.
+    set(XE_EXAMPLES
+      06_bmg_flash_attention
       00_bmg_gemm
-      00_bmg_gemm/legacy
       01_bmg_gemm_with_collective_builder
       02_bmg_gemm_mixed_dtype
-      02_bmg_gemm_mixed_dtype/legacy
       03_bmg_gemm_streamk
-      03_bmg_gemm_streamk/legacy
       04_bmg_grouped_gemm
-      04_bmg_grouped_gemm/legacy
       05_bmg_gemm_with_epilogues
-      05_bmg_gemm_with_epilogues/legacy
-      06_bmg_flash_attention
-      06_bmg_flash_attention/legacy
       07_bmg_dual_gemm
       08_bmg_gemm_f8
       09_bmg_grouped_gemm_f8
-      09_bmg_grouped_gemm_f8/legacy
       10_bmg_grouped_gemm_mixed_dtype
       11_xe20_cutlass_library
-      12_xe20_moe_gemm_cute_interface
+      12_bmg_moe_gemm_cute_interface
       13_bmg_gemm_bias
+      14_bmg_gemm_multi_payloads
+      50_xe35_block_scaled_gemm
+      51_xe35_block_scaled_grouped_gemm
+      53_xe35_cute_persistent_prefetch_pipeline
+      54_xe35_moe_grouped_gemm
+      58_xe35_gemm_evt
       )
+    # The GDN example that keeps CuTe / CUTLASS changes tested against the
+    # vendored GDN kernels (prefill and decode). CRI only. Prepended because
+    # the prefill TU is a long single compile, so it starts first.
+    if(SYCL_TARGET_INTEL_GPU_CRI)
+      list(PREPEND XE_EXAMPLES
+        57_xe35_gdn
+      )
+    endif()
+    foreach(EXAMPLE ${XE_EXAMPLES})
       add_subdirectory(${EXAMPLE})
     endforeach()
   endif()

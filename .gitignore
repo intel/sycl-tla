@@ -3,3 +3,14 @@ __pycache__/
 cutlass_library.egg-info/
 cutlass_sycl.egg-info/
 /build*
+
+# Local credential files
+.cred
+*.cred
+*.pem
+*.key
+.env
+.env.*
+
+# Intel GPU runtime (NEO) debug-key dump
+igdrcl_dumped.config

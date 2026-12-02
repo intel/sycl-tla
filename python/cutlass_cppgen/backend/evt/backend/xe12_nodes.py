@@ -99,7 +99,16 @@ using {self.name_camel} = cutlass::epilogue::fusion::XeSrcFetch<{DataTypeTag[sel
         return self._type_decl
 
 
+def _aux_block2d_args(impl):
+    """Extra XeAuxLoad/XeAuxStore template arguments selecting the Block2D copy path."""
+    if not impl.use_block2d_copy:
+        return ""
+    return f",\n    void, 128 / cutlass::sizeof_bits_v<{DataTypeTag[impl.element]}>, true, true"
+
+
 class xe12AuxLoadImpl(AuxLoadImpl):
+    # Opt-in; tests enable it to cover the Block2D callbacks. Generated kernels keep the scalar path.
+    use_block2d_copy = False
 
     @property
     def type_decl(self):
@@ -113,7 +122,7 @@ class xe12AuxLoadImpl(AuxLoadImpl):
         self._type_decl = f"""
 using {self.name_camel} = cutlass::epilogue::fusion::XeAuxLoad<
     {DataTypeTag[self.element]},
-    {self.stride_mnl}
+    {self.stride_mnl}{_aux_block2d_args(self)}
 >;
 """
         return self._type_decl
@@ -198,6 +207,8 @@ using {self.name_camel} = cutlass::epilogue::fusion::XeCompute<
 
 
 class xe12AuxStoreImpl(AuxStoreImpl):
+    # Opt-in; tests enable it to cover the Block2D callbacks. Generated kernels keep the scalar path.
+    use_block2d_copy = False
 
     @property
     def type_decl(self):
@@ -210,7 +221,7 @@ class xe12AuxStoreImpl(AuxStoreImpl):
         self._type_decl = f"""
 using {self.name_camel} = cutlass::epilogue::fusion::XeAuxStore<
     {DataTypeTag[self.element]},
-    {self.stride_mnl}
+    {self.stride_mnl}{_aux_block2d_args(self)}
 >;
 """
         return self._type_decl

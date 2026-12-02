@@ -29,8 +29,12 @@
 
 set(CUTLASS_APPLICATIONS_DIR ${CUTLASS_DIR}/applications)
 
+set(TEST_ARGS "")
+
 cutlass_example_add_executable(
-  07_bmg_dual_gemm
-  07_bmg_dual_gemm.cpp
-)
+    07_bmg_dual_gemm
+    07_bmg_dual_gemm.cpp
+    TEST_COMMAND_OPTIONS
+    TEST_ARGS
+  )
 

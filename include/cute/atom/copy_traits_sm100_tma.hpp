@@ -440,6 +440,7 @@ make_tma_atom_A_sm100(CopyOp                  const& copy_op,
     }
   }();
 
+
   // Prefer TmaInternalType if specified. Fallback to GEngine::value_type
   using TmaType = conditional_t<is_same<void, TmaInternalType>::value, typename GEngine::value_type, TmaInternalType>;
   return detail::make_tma_copy_atom<TmaType>(copy_op, gtensor, slayout, num_multicast, cta_v_tile);
@@ -490,6 +491,7 @@ make_tma_atom_B_sm100(CopyOp                  const& copy_op,
       static_assert(dependent_false<CopyOp>, "Unsupported TMA");
     }
   }();
+
 
   // Prefer TmaInternalType if specified. Fallback to GEngine::value_type
   using TmaType = conditional_t<is_same<void, TmaInternalType>::value, typename GEngine::value_type, TmaInternalType>;

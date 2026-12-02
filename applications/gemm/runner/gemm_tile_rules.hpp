@@ -1,0 +1,193 @@
+/***************************************************************************************************
+ * Copyright (C) 2026 Intel Corporation, All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ **************************************************************************************************/
+
+/*! \file
+    \brief The rules of the dense GEMM tile solver (gemm_tile_solver.hpp), in one place.
+
+    The solver predicts a relative cost of every compiled tile of a gemm type at a problem shape
+    and picks the lowest. This header holds everything that prediction depends on:
+
+      DeviceFacts       what the device reports at run time (XeCores, EUs, last-level cache);
+      architecture      structural facts of the Xe dense-GEMM kernel, each with its derivation;
+      coefficients      the balance ratios of the cost model, in DPAS issues: round values chosen
+                        against tile-level timings of the stock kernel; each says what it scales;
+      DRAM law          the fixed-overhead segment law of DRAM transfers and its constants;
+      dtype rules       one row per gemm type: element sizes and the few per-type coefficients.
+
+    Every fact, rule and coefficient the prediction reads is here; the tile lists
+    (gemm_tile_list.hpp) say which tiles are scored, and which tiles may be
+    listed. A rule that changes is changed here, not in the solver.
+*/
+
+#pragma once
+
+#include <cstdint>
+
+namespace cutlass::benchmark::tile_solver {
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// What the device reports at run time
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+/// Device facts the model reads, by API query (gemm_launch.hpp) or the host tool's flags. No part
+/// defaults: 0 = not reported. A missing XeCore or EU count skips the solver (the type's default
+/// tile runs); a missing cache size reads as "the operands never fit".
+struct DeviceFacts {
+  int xe_cores = 0;            // XeCores (gpu_slices * gpu_subslices_per_slice)
+  int eus_per_xe_core = 0;     // EUs per XeCore (max_compute_units / xe_cores)
+  double llc_bytes = 0.0;      // last-level cache bytes (global_mem_cache_size)
+
+  bool valid() const { return xe_cores > 0 && eus_per_xe_core > 0; }
+  bool operator==(DeviceFacts const& o) const {
+    return xe_cores == o.xe_cores && eus_per_xe_core == o.eus_per_xe_core && llc_bytes == o.llc_bytes;
+  }
+};
+
+namespace rules {
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// Architecture: structural facts of the kernel on Xe, not fitted
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+// The kernel runs in the large register-file mode, which leaves this many hardware threads per
+// EU. Sub-groups per XeCore = eus_per_xe_core * kThreadsPerEu.
+inline constexpr int kThreadsPerEu = 4;
+// Work-groups the kernel lets share one XeCore (it requests no more SLM or barriers than this).
+inline constexpr int kMaxWorkGroupsPerXeCore = 8;
+// One DPAS computes 8 rows (the systolic depth) x 16 columns (the sub-group width) and reads
+// 8 dwords = 32 bytes of K per lane, so K per DPAS = 32 / element bytes.
+inline constexpr double kDpasRows = 8.0;
+inline constexpr double kDpasColumns = 16.0;
+inline constexpr double kDpasKBytes = 32.0;
+// A 2D block load moves 64-byte lines; a B fragment is 16 columns wide, so 64 / (16 * element
+// bytes) fragments share one line.
+inline constexpr double kLineBytes = 64.0;
+// Block-scaled types: the A and B scale tiles add this many L1 line touches per K step.
+inline constexpr double kScaleTouchesPerKStep = 4.0;
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// Coefficients of the cost model
+/////////////////////////////////////////////////////////////////////////////////////////////////
+//
+// Round values (a line, a power of two, a simple fraction), each chosen near the least-regret fit
+// of the pick against tile-level timings of the stock kernel. They are balance ratios of the
+// model, not hardware specifications; a device whose balance differs moves the relative costs, and
+// the picks only as far as the balance between the terms moves.
+
+// Unit of the model: the time one EU takes to issue one DPAS (8x16 output, 32 bytes of K) = 1. The
+// model compares tiles, so only the balance between its terms matters; the result is a relative
+// cost, not a time.
+// One K step's load -> DPAS dependency chain of a sub-group, in DPAS issues.
+inline constexpr double kLoadToDpasChainDpas = 25.0;
+// L1 line touches one XeCore serves per DPAS issue.
+inline constexpr double kL1TouchesPerDpas = 64.0;
+// Extra touches per 64 bytes by which a fragment overruns the row-pitch alignment.
+inline constexpr double kMisalignedTouchCost = 4.0;
+// L2 -> L1 lines one XeCore moves per DPAS issue.
+inline constexpr double kL2LinesPerDpas = 8.0;
+// Lines of D one work-group's epilogue (the per-tile prologue and epilogue) stores per DPAS issue.
+inline constexpr double kEpilogueLinesPerDpas = 8.0;
+// DRAM lines one XeCore's share of the device's DRAM rate moves per DPAS issue, for segments of
+// kDramReferenceSegmentBytes. A coefficient like kL2LinesPerDpas: SYCL reports no DRAM rate, and
+// the solver runs nothing on the device to time one.
+inline constexpr double kDramLinesPerDpasPerXeCore = 2.0;
+// DRAM write rate relative to the read rate.
+inline constexpr double kDramWriteToReadRate = 1.0;
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// DRAM law: fixed overhead per contiguous segment
+/////////////////////////////////////////////////////////////////////////////////////////////////
+//
+// Hockney's (r_inf, n_1/2) transfer model (R. W. Hockney, "The communication challenge for MPP:
+// Intel Paragon and Meiko CS-2", Parallel Computing 20(3), 1994; R. W. Hockney and C. R. Jesshope,
+// "Parallel Computers 2", 1988): a contiguous segment of s bytes costs as much as
+// s + kDramSegmentOverheadBytes bytes at the peak rate, so its rate is peak / (1 + overhead / s)
+// (overhead = n_1/2, the segment length that reaches half the peak rate).
+// The rate coefficient above is the rate at kDramReferenceSegmentBytes; shorter segments (a narrow
+// K-contiguous fragment, a short B row) cost more per byte. The DRAM term counts A, B and D bytes;
+// the scale tensors of the block-scaled types are left out (a small fraction of A and B).
+
+// Fixed cost of one contiguous segment, in bytes at the peak rate.
+inline constexpr double kDramSegmentOverheadBytes = 16.0;
+// Segment length at which the rate coefficient holds.
+inline constexpr double kDramReferenceSegmentBytes = 1024.0;
+// Shortest segment the law is applied to (shorter ones are charged as this long).
+inline constexpr double kMinDramSegmentBytes = 16.0;
+
+/////////////////////////////////////////////////////////////////////////////////////////////////
+// Per-type rules
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+struct DtypeRules {
+  double element_bytes;        // bytes per A / B element
+  double output_bytes;         // bytes per D element
+  bool block_scaled;           // the MX types: scale tiles ride along with A and B
+  double scale_touch_factor;   // L1 touch scale of the block-scaled types (coefficient), 1 elsewhere
+  bool b_is_k_contiguous;      // B stored K-contiguous (the RCR mx fp4 types)
+  // Scalar-scale-A types only (coefficient, 0 elsewhere): the A scales are scalar loads, one per A row
+  // and K group, so a K step slows by this fraction per K group beyond kScalarScaleAFreeKGroups.
+  double scalar_scale_a_slowdown_per_k_group;
+
+  constexpr double k_per_dpas() const { return kDpasKBytes / element_bytes; }
+  constexpr int fragments_per_line() const { return int(kLineBytes / (kDpasColumns * element_bytes)); }
+};
+
+// Scale-touch factors (coefficients): an MX fp8 / fp4 scale tile costs a fraction of a data
+// tile's L1 touches.
+inline constexpr double kMxFp8ScaleTouchFactor = 2.0 / 3.0;
+inline constexpr double kMxFp4ScaleTouchFactor = 1.0 / 4.0;
+inline constexpr double kMxFp4ScalarScaleATouchFactor = 1.0 / 8.0;
+// Scalar-scale-A slowdown per K group beyond kScalarScaleAFreeKGroups (coefficient).
+inline constexpr double kScalarScaleASlowdownPerKGroup = 1.0 / 16.0;
+// The scalar-scale-A slowdown: K groups of a K step that are free (a 64-element step's two groups
+// of 32), and the busy fraction of the XeCores at which it starts (ramping in to all busy).
+inline constexpr double kScalarScaleAFreeKGroups = 2.0;
+inline constexpr double kScalarScaleABusyStart = 0.5;
+
+// Indexed by tile_solver::Dtype (gemm_tile_solver.hpp).
+inline constexpr DtypeRules kDtypeRules[] = {
+    // element output block  scale touch                     B K-contig  scalar-scale-A slowdown
+    {2.0,    2.0,   false, 1.0,                            false,      0.0},                             // bf16
+    {2.0,    2.0,   false, 1.0,                            false,      0.0},                             // fp16
+    {4.0,    4.0,   false, 1.0,                            false,      0.0},                             // fp32
+    {4.0,    4.0,   false, 1.0,                            false,      0.0},                             // tf32
+    {1.0,    2.0,   false, 1.0,                            false,      0.0},                             // fp8 e4m3
+    {1.0,    2.0,   true,  kMxFp8ScaleTouchFactor,         false,      0.0},                             // mx fp8 e4m3
+    {0.5,    2.0,   true,  kMxFp4ScaleTouchFactor,         true,       0.0},                             // mx fp4
+    {1.0,    2.0,   false, 1.0,                            false,      0.0},                             // fp8 e5m2
+    {1.0,    2.0,   true,  kMxFp8ScaleTouchFactor,         false,      0.0},                             // mx fp8 e5m2
+    {1.0,    2.0,   true,  kMxFp8ScaleTouchFactor,         false,      kScalarScaleASlowdownPerKGroup},  // mx fp8 e4m3, scalar scale A
+    {0.5,    2.0,   true,  kMxFp4ScalarScaleATouchFactor,  true,       0.0},                             // mx fp4, scalar scale A
+    {1.0,    2.0,   true,  kMxFp8ScaleTouchFactor,         false,      kScalarScaleASlowdownPerKGroup},  // mx fp8 e5m2, scalar scale A
+};
+
+}  // namespace rules
+}  // namespace cutlass::benchmark::tile_solver

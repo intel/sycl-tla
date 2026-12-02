@@ -102,4 +102,27 @@ struct Copy_Traits<XE_1D_STORE_GLOBAL<S, D>> {
     using RefLayout = SrcLayout;
 };
 
+template<class S, class D>
+struct Copy_Traits<XE_1D_LDSM_BLOCK<S, D>> {
+    static constexpr int SBits = sizeof_bits_v<S>;
+    using ThrID = Layout<intel::_SGSize>;
+    // (src-thr, src-val) -> bit: every work-item reads from the block base
+    using SrcLayout = Layout<Shape<intel::_SGSize, Int<SBits>>, Stride<_0, _1>>;
+    // (dst-thr, dst-val) -> bit: element v of work-item t is element v * sg_size + t
+    using DstLayout = Layout<Shape<intel::_SGSize, Shape<Int<sizeof_bits_v<D> / SBits>, Int<SBits>>>,
+                             Stride<Int<SBits>, Stride<Int<SBits * intel::sg_size>, _1>>>;
+    using RefLayout = DstLayout;
+};
+
+template<class S, class D>
+struct Copy_Traits<XE_1D_STSM_BLOCK<S, D>> {
+    static constexpr int DBits = sizeof_bits_v<D>;
+    using ThrID = Layout<intel::_SGSize>;
+    // (src-thr, src-val) -> bit: element v of work-item t is element v * sg_size + t
+    using SrcLayout = Layout<Shape<intel::_SGSize, Shape<Int<sizeof_bits_v<S> / DBits>, Int<DBits>>>,
+                             Stride<Int<DBits>, Stride<Int<DBits * intel::sg_size>, _1>>>;
+    // (dst-thr, dst-val) -> bit: every work-item writes from the block base
+    using DstLayout = Layout<Shape<intel::_SGSize, Int<DBits>>, Stride<_0, _1>>;
+    using RefLayout = SrcLayout;
+};
 } // end namespace cute
