@@ -28,13 +28,11 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 if (CUTLASS_ENABLE_SYCL)
+  # intel_xe first: it holds the slowest single object in this directory.
+  add_subdirectory(intel_xe)
   add_subdirectory(core)
   add_subdirectory(layout)
   add_subdirectory(msvc_compilation)
-  
-  if(SYCL_INTEL_TARGET)
-    add_subdirectory(intel_xe)
-  endif()
 
   if(SYCL_NVIDIA_TARGET)
     add_subdirectory(volta)
@@ -86,5 +84,10 @@ if (CUTLASS_ENABLE_SYCL)
       #Intel Tests
       test_unit_cute_intel_xe
       )
+
+    if(SYCL_TARGET_INTEL_GPU_CRI)
+      add_dependencies(cutlass_test_unit_cute cutlass_test_unit_cute_intel_xe_alu)
+      add_dependencies(test_unit_cute test_unit_cute_intel_xe_alu)
+    endif()
   endif()
 endif()

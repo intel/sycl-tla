@@ -105,7 +105,7 @@ template <class Engine,
           class SubgroupTVLayout,
           __CUTE_REQUIRES(is_layout<SubgroupTVLayout>::value)>
 CUTE_HOST_DEVICE
-constexpr decltype(auto)
+constexpr auto
 make_subgroup_tensor(Tensor<Engine,Layout>& tensor, SubgroupTVLayout const& tv_layout)
 {
   static_assert(is_static_v<SubgroupTVLayout>, "Subgroup TV layout must be static");
@@ -118,11 +118,17 @@ template <class Engine,
           class SubgroupTVLayout,
           __CUTE_REQUIRES(is_layout<SubgroupTVLayout>::value)>
 CUTE_HOST_DEVICE
-constexpr decltype(auto)
+constexpr auto
 make_subgroup_tensor(Tensor<Engine,Layout>&& tensor, SubgroupTVLayout const&)
 {
   static_assert(is_static_v<SubgroupTVLayout>, "Subgroup TV layout must be static");
   static_assert(is_rmem_v<Engine>, "Expected an rmem tensor");
+  // Return by value. With decltype(auto) this returned SubgroupTensor&&, i.e. a
+  // reference to the caller's argument. The lvalue overload above passes a
+  // temporary, so that reference dangled as soon as the temporary was destroyed
+  // at the end of its return statement; reading it afterwards is UB. Newer LLVM
+  // (DPC++ 2026.3 / 20260906) folds that read to undef and removes the dependent
+  // epilogue store, turning the block-scaled GEMM epilogue into an infinite loop.
   return static_cast<SubgroupTensor<Engine,Layout,SubgroupTVLayout>&&>(tensor);
 }
 

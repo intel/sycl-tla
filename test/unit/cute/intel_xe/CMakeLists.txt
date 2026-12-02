@@ -47,12 +47,70 @@ cutlass_test_unit_add_executable(
   copy_scatter.cpp
   mma.cpp
   tiled_mma.cpp
-  xe_copy_2d_test.cpp
+  xe_copy_2d.cpp
   reorder.cpp
   xe_copy_prefetch_2d.cpp
   # xe_vnni_2d.cpp # Disabled it due to driver unavailablility
   xe_transpose_2d.cpp
+  xe_block2d_subbyte.cpp
+  quantize_block_wise.cpp
+  dequantize.cpp
+  conv1d_dw.cpp
+  xe_named_barrier.cpp
 )
+# bfloat16_t <-> float on every encoding. Its own executable so the CRI hardware CI can run it
+# without the rest of the CuTe unit tests.
+cutlass_test_unit_add_executable(
+  cutlass_test_unit_cute_intel_xe_bfloat16_conversion
+  xe_bfloat16_conversion.cpp
+)
+# Named barrier SLM ordering race guard; its own executable so the CRI hardware CI can run it.
+cutlass_test_unit_add_executable(
+  cutlass_test_unit_cute_intel_xe_named_barrier_slm_ordering
+  xe_named_barrier_slm_ordering.cpp
+)
+if(SYCL_TARGET_INTEL_GPU_CRI)
+  # Keep the cache-policy variants in a separate device image and preserve the
+  # existing Xe copy kernels. Changing the large shared image's kernel shape
+  # triggers an IGC SIGSEGV for BMG and PVC with the 2026.2 toolchain.
+  cutlass_test_unit_add_executable(
+    cutlass_test_unit_cute_intel_xe_store_cache_policy
+    xe_store_cache_policy.cpp
+  )
+  # The element-wise arithmetic atoms' SIMD32 path is Xe3p only.
+  cutlass_test_unit_add_executable(
+    cutlass_test_unit_cute_intel_xe_alu
+    alu_xe.cpp
+  )
+  # XeVnniPack is Xe3 only.
+  cutlass_test_unit_add_executable(
+    cutlass_test_unit_cute_intel_xe_vnni_pack
+    xe_vnni_pack.cpp
+  )
+  # Raw block 2D payload messages and the NVFP4 inline-vISA primitives are Xe3 only. The bdpas
+  # helper is applications/common/xe_bdpas.hpp.
+  cutlass_test_unit_add_executable(
+    cutlass_test_unit_cute_intel_xe_2d_payload
+    xe_2d_payload.cpp
+    EXTRA_INCLUDE_DIRS
+    ${CUTLASS_DIR}/applications
+  )
+  # The same tests plus the K-tail cases (K not whole atom groups); not part of CI.
+  cutlass_test_unit_add_executable(
+    cutlass_test_unit_cute_intel_xe_vnni_pack_k_tail
+    xe_vnni_pack.cpp
+  )
+  target_compile_definitions(cutlass_test_unit_cute_intel_xe_vnni_pack_k_tail
+                             PRIVATE CUTE_TEST_XE_VNNI_PACK_K_TAIL)
+  cutlass_test_unit_add_executable(
+    cutlass_test_unit_cute_intel_xe_copy_at_coordinate
+    xe_copy_at_coordinate.cpp
+  )
+  cutlass_test_unit_add_executable(
+    cutlass_test_unit_cute_intel_xe_slm_block_copy
+    xe_slm_block_copy.cpp
+  )
+endif()
 else()
 cutlass_test_unit_add_executable(
   cutlass_test_unit_cute_intel_xe

@@ -45,12 +45,13 @@
 #include "cutlass/epilogue/fusion/sm90_callbacks_tma_warpspecialized.hpp"
 #include "cutlass/epilogue/fusion/sm90_visitor_tma_warpspecialized.hpp"
 #include "cutlass/epilogue/fusion/xe_visitor.hpp"
-#include "cutlass/epilogue/fusion/xe_visitor_legacy.hpp"
+#include "cutlass/epilogue/fusion/legacy/xe_visitor.hpp"
 #include "cutlass/epilogue/fusion/sm90_visitor_load_tma_warpspecialized.hpp"
 #include "cutlass/epilogue/fusion/sm90_visitor_store_tma_warpspecialized.hpp"
 #include "cutlass/epilogue/fusion/sm90_visitor_compute_tma_warpspecialized.hpp"
 #include "cutlass/epilogue/fusion/xe_visitor_softmax.hpp"
 #include "cutlass/epilogue/fusion/xe_visitor_splitk.hpp"
+#include "cutlass/epilogue/fusion/xe_visitor_topk_softmax.hpp"
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -107,6 +108,19 @@ struct FusionCallbacks<
         };   // end ternary op
     }
   };
+
+  // Check if the epilogue is an identity operation (D = acc).
+  // True when alpha == 1 and beta == 0.
+  CUTLASS_DEVICE bool is_identity() const {
+    using OuterVisitorImpl = typename Impl::Impl;
+    auto const& outer_ops = static_cast<OuterVisitorImpl const&>(*this).ops;
+    if (!get<0>(outer_ops).is_zero()) return false;
+    auto const& inner_tree = get<2>(outer_ops);
+    using InnerTreeType = cute::remove_cvref_t<decltype(inner_tree)>;
+    using InnerVisitorImpl = typename InnerTreeType::Impl;
+    auto const& alpha_op = get<0>(static_cast<InnerVisitorImpl const&>(inner_tree).ops);
+    return alpha_op.scalar == ElementScalar(1);
+  }
 
   // Ctor inheritance
   using Impl::Impl;
@@ -240,6 +254,84 @@ struct FusionCallbacks<
             {} // ternary args : multiply_add
           },   // end ternary op
           {output_ptr, output_ptr1, output_ptr2, NUM_HEAD, NOPE_DIM, ROPE_DIM} // unary args: activation
+        };   // end unary op
+    }
+  };
+
+  // Ctor inheritance
+  using Impl::Impl;
+};
+
+// D = splitk(alpha * acc + beta * C) for IntelXeGeneric
+template<
+  class CtaTileShapeMNK,
+  class EpilogueTile,
+  class ElementOutput,
+  class ElementCompute,
+  class ElementSource = ElementOutput,
+  class ElementScalar = ElementCompute,
+  FloatRoundStyle RoundStyle = FloatRoundStyle::round_to_nearest
+>
+using XeLinCombSplitKGeneric =
+  Sm90EVT<XeSplitKGeneric<CtaTileShapeMNK, EpilogueTile, ElementOutput, ElementCompute, RoundStyle>,
+    Sm90LinearCombination<ElementCompute, ElementCompute, ElementSource, ElementScalar, RoundStyle>
+  >;
+
+template <
+  class ElementOutput_,
+  class ElementCompute_,
+  class ElementSource_,
+  class ElementScalar_,
+  class CopyOpR2G_,
+  FloatRoundStyle RoundStyle,
+  class CtaTileShapeMNK,
+  class EpilogueTile
+>
+struct FusionCallbacks<
+    epilogue::IntelXeGeneric,
+    fusion::LinCombSplitK<ElementOutput_, ElementCompute_, CopyOpR2G_, ElementSource_, ElementScalar_, RoundStyle>,
+    CtaTileShapeMNK,
+    EpilogueTile
+> : XeLinCombSplitKGeneric<CtaTileShapeMNK, EpilogueTile, ElementOutput_, ElementCompute_, ElementSource_, ElementScalar_, RoundStyle> {
+
+  using ElementOutput = ElementOutput_;
+  using ElementCompute = ElementCompute_;
+  using ElementSource = ElementSource_;
+  using ElementScalar = ElementScalar_;
+  using Impl = XeLinCombSplitKGeneric<CtaTileShapeMNK, EpilogueTile, typename cutlass::detail::get_unpacked_element_type<ElementOutput>::type, ElementCompute, ElementSource, ElementScalar, RoundStyle>;
+  using Operation = fusion::LinCombSplitK<ElementOutput_, ElementCompute, CopyOpR2G_, ElementSource, ElementScalar, RoundStyle>;
+
+  struct Arguments {
+    ElementScalar alpha = ElementScalar(1);
+    ElementScalar beta = ElementScalar(0);
+    ElementScalar const* alpha_ptr = nullptr;
+    ElementScalar const* beta_ptr = nullptr;
+    ElementOutput* output_ptr = nullptr;
+    ElementOutput *output_ptr1 = nullptr;
+    ElementOutput *output_ptr2 = nullptr;
+    size_t NUM_HEAD = 0;
+    size_t NOPE_DIM = 0;
+    size_t ROPE_DIM = 0;
+
+    using StrideAlpha = Stride<_0,_0,int64_t>;
+    using StrideBeta  = Stride<_0,_0,int64_t>;
+    StrideAlpha dAlpha = {_0{}, _0{}, 0};
+    StrideBeta  dBeta  = {_0{}, _0{}, 0};
+
+    operator typename Impl::Arguments() const {
+      return
+        {    // unary op: splitk(beta * C + (alpha * acc))
+          {    // ternary op : beta * C + (alpha * acc)
+            {{beta}, {beta_ptr}, {dBeta}}, // leaf args : beta
+            {},                   // leaf args : C
+            {                     // binary op : alpha * acc
+              {{alpha}, {alpha_ptr}, {dAlpha}}, // leaf args : alpha
+              {},                     // leaf args : acc
+              {}                  // binary args : multiplies
+            },                    // end binary op
+            {} // ternary args : multiply_add
+          },   // end ternary op
+          {output_ptr, output_ptr1, output_ptr2, NUM_HEAD, NOPE_DIM, ROPE_DIM} // unary args: splitk
         };   // end unary op
     }
   };
@@ -715,11 +807,28 @@ struct FusionCallbacks<
   using Impl::Impl;
 };
 
-// TODO: move to new epilogue
+// XE-native TopK + Column Softmax: visitor does its own output store
+template <
+  class CtaTileShapeMNK,
+  class EpilogueTile,
+  class ElementOutput,
+  class ElementCompute,
+  class CopyOpR2G,
+  int TopK,
+  class ElementSource = ElementOutput,
+  class ElementScalar = ElementCompute,
+  FloatRoundStyle RoundStyle = FloatRoundStyle::round_to_nearest
+>
+using XeLinCombTopKSoftmaxColImpl =
+  Sm90EVT<XeTopKSoftmaxColReduction<TopK, CtaTileShapeMNK, EpilogueTile, ElementOutput, ElementCompute, CopyOpR2G, RoundStyle>,
+    Sm90LinearCombination<ElementCompute, ElementCompute, ElementSource, ElementScalar, RoundStyle>
+  >;
+
 template <
   int TopK,
   class ElementOutput_,
   class ElementCompute_,
+  class CopyOpR2G_,
   class ElementSource_,
   class ElementScalar_,
   FloatRoundStyle RoundStyle,
@@ -728,30 +837,30 @@ template <
 >
 struct FusionCallbacks<
   epilogue::IntelXeXMX16,
-  fusion::LinCombTopKSoftmaxCol<TopK, ElementOutput_, ElementCompute_, ElementSource_, ElementScalar_, RoundStyle>,
+  fusion::XeLinCombTopKSoftmaxCol<TopK, ElementOutput_, ElementCompute_, CopyOpR2G_, ElementSource_, ElementScalar_, RoundStyle>,
   CtaTileShapeMNK,
   EpilogueTile
-> : Sm90LinCombTopKSoftmaxCol<TopK, 8 /*FragmentSize*/, CtaTileShapeMNK, EpilogueTile, ElementOutput_, ElementCompute_, ElementSource_, ElementScalar_, RoundStyle> {
+> : XeLinCombTopKSoftmaxColImpl<CtaTileShapeMNK, EpilogueTile, ElementOutput_, ElementCompute_, CopyOpR2G_, TopK, ElementSource_, ElementScalar_, RoundStyle> {
 
-  static constexpr int FragmentSize = 8;
   using ElementOutput = ElementOutput_;
   using ElementCompute = ElementCompute_;
   using ElementSource = ElementSource_;
   using ElementScalar = ElementScalar_;
-  using Impl = Sm90LinCombTopKSoftmaxCol<TopK, FragmentSize, CtaTileShapeMNK, EpilogueTile,
-                                        typename cutlass::detail::get_unpacked_element_type<ElementOutput>::type,
-                                        ElementCompute, ElementSource, ElementScalar, RoundStyle>;
-  using Operation = fusion::LinCombTopKSoftmaxCol<TopK, ElementOutput, ElementCompute, ElementSource, ElementScalar, RoundStyle>;
+  using Impl = XeLinCombTopKSoftmaxColImpl<CtaTileShapeMNK, EpilogueTile,
+                                           typename cutlass::detail::get_unpacked_element_type<ElementOutput>::type,
+                                           ElementCompute, CopyOpR2G_, TopK, ElementSource, ElementScalar, RoundStyle>;
+  using Operation = fusion::XeLinCombTopKSoftmaxCol<TopK, ElementOutput, ElementCompute, CopyOpR2G_, ElementSource, ElementScalar, RoundStyle>;
 
   struct Arguments {
     ElementScalar alpha = ElementScalar(1);
     ElementScalar beta = ElementScalar(0);
     ElementScalar const* alpha_ptr = nullptr;
     ElementScalar const* beta_ptr = nullptr;
+    ElementOutput* ptr_D = nullptr;
 
     operator typename Impl::Arguments() const {
       return
-        {    // unary op: activation(beta * C + (alpha * acc))
+        {    // child op_0: Sm90LinearCombination args
           {    // ternary op : beta * C + (alpha * acc)
             {{beta}, {beta_ptr}}, // leaf args : beta
             {},                   // leaf args : C
@@ -762,8 +871,8 @@ struct FusionCallbacks<
             },                    // end binary op
             {} // ternary args : multiply_add
           },   // end ternary op
-          {} // unary args: activation
-        };   // end unary op
+          {ptr_D} // node op_1: XeTopKSoftmaxColReduction args
+        };
     }
   };
 

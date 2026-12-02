@@ -40,6 +40,8 @@
 
 #include "cute/tensor.hpp"
 #include "cute/arch/copy_xe_2d.hpp"
+#include "cutlass/epilogue/dispatch_policy.hpp"
+#include "cute/algorithm/subgroup_algorithms.hpp"
 
 
 namespace cutlass::epilogue::fusion {
@@ -127,6 +129,50 @@ xe_signal_final_reduction(
   sync_fn();
   return do_final;
 }
+
+// Mode-I component of an identity-coordinate stride; strides along other modes map to 0 (broadcast).
+template <int I, class T, int... Ns>
+CUTLASS_HOST_DEVICE constexpr auto
+xe_basis_stride(ScaledBasis<T,Ns...> const& s) {
+  static_assert(sizeof...(Ns) == 1, "tCcD strides must be single-mode ScaledBasis (E<0> or E<1>)");
+  if constexpr (((Ns == I) && ...)) { return s.value(); }
+  else { return _0{}; }
+}
+
+template <int I, class S>
+CUTLASS_HOST_DEVICE constexpr auto
+xe_basis_stride(S const&) {
+  static_assert(is_constant<0, S>::value, "tCcD strides must be ScaledBasis or static zero");
+  return _0{};
+}
+
+// Same sign-split int max / uint min as atomic_maximum<float>, relaxed like CUDA's atomicMax/atomicMin.
+// For reduction accumulation only: no ordering and no return value, so never use it to synchronize.
+struct XeAtomicMaximumFloat {
+  CUTLASS_DEVICE void
+  operator()(float* ptr, float value) const {
+#if defined(SYCL_INTEL_TARGET)
+    if (! ::signbit(value)) {
+      sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                       sycl::access::address_space::global_space> ref(*reinterpret_cast<int*>(ptr));
+      ref.fetch_max(sycl::bit_cast<int>(value));
+    }
+    else {
+      sycl::atomic_ref<unsigned int, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                       sycl::access::address_space::global_space> ref(*reinterpret_cast<unsigned int*>(ptr));
+      ref.fetch_min(sycl::bit_cast<unsigned int>(value));
+    }
+#else
+    atomic_maximum<float>{}(ptr, value);
+#endif
+  }
+};
+
+template <class ReduceFn>
+struct XeAtomicReduce { using type = ReduceFn; };
+
+template <>
+struct XeAtomicReduce<atomic_maximum<float>> { using type = XeAtomicMaximumFloat; };
 
 } // namespace detail
 
@@ -319,26 +365,37 @@ struct XeAuxStore {
   };
 
   // Block 2D path callback
-  template <class CTensor, class RTensor, class AuxCopy>
+  template <class CTensor, class RTensor, class CopyOp>
   struct ConsumerStoreCallbacksBlock2D : EmptyConsumerStoreCallbacks {
     CTensor rw_coord;
-    AuxCopy xe_copy_aux;
     RTensor tC_rAux;
     Params const* params_ptr;
+    int l_coord;
     
     CUTLASS_DEVICE
-    ConsumerStoreCallbacksBlock2D(CTensor rw_coord_, AuxCopy xe_copy_aux_, 
-                                  RTensor&& tC_rAux_, Params const* params_ptr_)
-      : rw_coord(rw_coord_), xe_copy_aux(xe_copy_aux_), tC_rAux(cute::move(tC_rAux_)), params_ptr(params_ptr_) { }
+    ConsumerStoreCallbacksBlock2D(CTensor rw_coord_, RTensor&& tC_rAux_, Params const* params_ptr_, int l_coord_)
+      : rw_coord(rw_coord_), tC_rAux(cute::move(tC_rAux_)), params_ptr(params_ptr_), l_coord(l_coord_) { }
+
+    // Build the copy at its use: a 2D payload reloaded from a spilled callback struct fails IGC's rw.u uniformity check.
+    CUTLASS_DEVICE Params const*
+    uniform_params() const {
+      return reinterpret_cast<Params const*>(cute::assert_uniform(reinterpret_cast<uintptr_t>(params_ptr)));
+    }
+
+    CUTLASS_DEVICE auto
+    make_aux_copy(Params const* params) const {
+      return make_block_2d_copy(CopyOp{}, params->mAux(_,_,cute::assert_uniform(l_coord)));
+    }
     
     CUTLASS_DEVICE void
     end_loop(int epi_m, int epi_n) {
+      Params const* params = uniform_params();
       if constexpr (EnableNullptr) {
-        if (params_ptr->use_default) {
+        if (params->use_default) {
           return;
         }
       }
-      copy(xe_copy_aux, tC_rAux, rw_coord(_, _, _, epi_m, epi_n));
+      copy(make_aux_copy(params), tC_rAux, rw_coord(_, _, _, epi_m, epi_n));
     }
     
     template <typename ElementAccumulator, typename ElementInput, int FragmentSize>
@@ -392,8 +449,8 @@ struct XeAuxStore {
       auto tCgAux = thr_copy_aux.partition_D(gAux_epi);  // (atom_v,atom_m,atom_n,epi_m,epi_n)
       auto trAux = thr_copy_aux.partition_sg_fragment_S(gAux_epi(_,_,0,0));  // (atom_v,atom_m,atom_n)
       
-      return ConsumerStoreCallbacksBlock2D<decltype(tCgAux), decltype(trAux), decltype(xe_copy_aux)>(
-        tCgAux, xe_copy_aux, cute::move(trAux), params_ptr);
+      return ConsumerStoreCallbacksBlock2D<decltype(tCgAux), decltype(trAux), ActualCopyOpR2G>(
+        tCgAux, cute::move(trAux), params_ptr, int(l_coord));
     } else {
       // Scalar/vectorized copy path (default)
       auto tCDgCD = thr_mma.partition_C(args.cD);
@@ -614,27 +671,38 @@ struct XeAuxLoad {
   };
 
   // Block 2D path callback
-  template <class CTensor, class RTensor, class AuxCopy>
+  template <class CTensor, class RTensor, class CopyOp>
   struct ConsumerStoreCallbacksBlock2D : EmptyConsumerStoreCallbacks {
     CTensor rw_coord;
-    AuxCopy xe_copy_aux;
     RTensor tC_rAux;
     Params const* params_ptr;
+    int l_coord;
     
     CUTLASS_DEVICE
-    ConsumerStoreCallbacksBlock2D(CTensor rw_coord_, AuxCopy xe_copy_aux_, 
-                                  RTensor&& tC_rAux_, Params const* params_ptr_)
-      : rw_coord(rw_coord_), xe_copy_aux(xe_copy_aux_), tC_rAux(cute::move(tC_rAux_)), params_ptr(params_ptr_) { }
+    ConsumerStoreCallbacksBlock2D(CTensor rw_coord_, RTensor&& tC_rAux_, Params const* params_ptr_, int l_coord_)
+      : rw_coord(rw_coord_), tC_rAux(cute::move(tC_rAux_)), params_ptr(params_ptr_), l_coord(l_coord_) { }
+
+    // Build the copy at its use: a 2D payload reloaded from a spilled callback struct fails IGC's rw.u uniformity check.
+    CUTLASS_DEVICE Params const*
+    uniform_params() const {
+      return reinterpret_cast<Params const*>(cute::assert_uniform(reinterpret_cast<uintptr_t>(params_ptr)));
+    }
+
+    CUTLASS_DEVICE auto
+    make_aux_copy(Params const* params) const {
+      return make_block_2d_copy(CopyOp{}, params->mAux(_,_,cute::assert_uniform(l_coord)));
+    }
     
     CUTLASS_DEVICE void
     previsit(int epi_m, int epi_n, int load_iteration, bool is_producer_load_needed) {
+      Params const* params = uniform_params();
       if constexpr (EnableNullptr) {
-        if (params_ptr->use_default) {
-          fill(tC_rAux, params_ptr->null_default);
+        if (params->use_default) {
+          fill(tC_rAux, params->null_default);
           return;
         }
       }
-      copy(xe_copy_aux, rw_coord(_,_,_,epi_m,epi_n), tC_rAux);
+      copy(make_aux_copy(params), rw_coord(_,_,_,epi_m,epi_n), tC_rAux);
     }
     
     template <typename ElementAccumulator, int FragmentSize>
@@ -685,8 +753,8 @@ struct XeAuxLoad {
       auto tCgAux = thr_copy_aux.partition_S(gAux_epi);  // (atom_v,atom_m,atom_n,epi_m,epi_n)
       auto trAux = thr_copy_aux.partition_sg_fragment_D(gAux_epi(_,_,0,0));  // (atom_v,atom_m,atom_n)
       
-      return ConsumerStoreCallbacksBlock2D<decltype(tCgAux), decltype(trAux), decltype(xe_copy_aux)>(
-        tCgAux, xe_copy_aux, cute::move(trAux), params_ptr);
+      return ConsumerStoreCallbacksBlock2D<decltype(tCgAux), decltype(trAux), ActualCopyOpG2R>(
+        tCgAux, cute::move(trAux), params_ptr, int(l_coord));
     } else {
       // Scalar/vectorized copy path (default)
       auto tCDgCD = thr_mma.partition_C(args.cD);
@@ -822,38 +890,14 @@ struct XeRowBroadcast {
     ConsumerStoreCallbacks(MRow mRow_, CTensor tCcRow_, Params const& params_)
       : mRow(mRow_),
         tCcRow(tCcRow_),
-        params(params_),
-        tCrRow(make_fragment_like<ElementCompute>(tCcRow)) {  // Allocate register storage matching coordinate layout
-      if (EnableNullptr && params.ptr_row == nullptr) {
-        fill(tCrRow, params.null_default);
-      }
-    }
+        params(params_) { }
 
-    MRow mRow;                                                                         // Global bias tensor (M, N) - pointer already offset to correct batch
-    CTensor tCcRow;                                                                    // Global output coordinates per thread
-    decltype(make_fragment_like<ElementCompute>(tCcRow)) tCrRow;                     // Register cache: bias values pre-loaded in begin(), indexed same as tCcRow
+    MRow mRow;
+    CTensor tCcRow;
     Params const& params;
 
     CUTLASS_DEVICE void
-    begin() {
-      if (EnableNullptr && params.ptr_row == nullptr) {
-        return;
-      }
-      
-      // Load all bias values from global memory into registers once per epilogue tile.
-      // Subsequent visit() calls read from tCrRow
-      // Uses scalar loads indexed by global N coordinates from tCcRow
-      CUTLASS_PRAGMA_UNROLL
-      for (int i = 0; i < size(tCcRow); ++i) {
-        auto coord = tCcRow(i);
-        int n_coord = get<1>(coord);  // Extract global column index
-        if (n_coord < get<1>(shape(mRow))) {
-          tCrRow(i) = ElementCompute(mRow(_0{}, n_coord));  // mRow: stride_M=0 (broadcast), stride_N=1
-        } else {
-          tCrRow(i) = ElementCompute(0);  // Zero-pad out-of-bounds (for non-tile-aligned N)
-        }
-      }
-    }
+    begin() { }
 
     template <typename ElementAccumulator, int FragmentSize>
     CUTLASS_DEVICE Array<ElementCompute, FragmentSize>
@@ -868,14 +912,18 @@ struct XeRowBroadcast {
         return frg_row;
       }
 
-      // Read from pre-loaded register cache
-      // Slice tCrRow by epilogue iteration (epi_m, epi_n)
-      Tensor tCrRow_mn = tCrRow(_,_,_,epi_m,epi_n);
-      
+      Tensor tCcRow_mn = tCcRow(_,_,_,epi_m,epi_n);
+
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < FragmentSize; ++i) {
         int idx = epi_v * FragmentSize + i;
-        frg_row[i] = tCrRow_mn(idx);
+        auto coord = tCcRow_mn(idx);
+        int n_coord = get<1>(coord);
+        if (n_coord < get<1>(shape(mRow))) {
+          frg_row[i] = ElementCompute(mRow(_0{}, n_coord));
+        } else {
+          frg_row[i] = ElementCompute(0);
+        }
       }
 
       return frg_row;
@@ -1043,38 +1091,14 @@ struct XeColBroadcast {
     ConsumerStoreCallbacks(MCol mCol_, CTensor tCcCol_, Params const& params_)
       : mCol(mCol_),
         tCcCol(tCcCol_),
-        params(params_),
-        tCrCol(make_fragment_like<ElementCompute>(tCcCol)) {  // Allocate register storage matching coordinate layout
-      if (EnableNullptr && params.ptr_col == nullptr) {
-        fill(tCrCol, params.null_default);
-      }
-    }
+        params(params_) { }
 
-    MCol mCol;                                                                         // Global bias tensor (M, N) - pointer already offset to correct batch
-    CTensor tCcCol;                                                                    // Global output coordinates per thread
-    decltype(make_fragment_like<ElementCompute>(tCcCol)) tCrCol;                     // Register cache: bias values pre-loaded in begin(), indexed same as tCcCol
+    MCol mCol;
+    CTensor tCcCol;
     Params const& params;
 
     CUTLASS_DEVICE void
-    begin() {
-      if (EnableNullptr && params.ptr_col == nullptr) {
-        return;
-      }
-      
-      // Load all bias values from global memory into registers once per epilogue tile.
-      // Subsequent visit() calls read from tCrCol
-      // Uses scalar loads indexed by global M coordinates from tCcCol
-      CUTLASS_PRAGMA_UNROLL
-      for (int i = 0; i < size(tCcCol); ++i) {
-        auto coord = tCcCol(i);
-        int m_coord = get<0>(coord);  // Extract global row index
-        if (m_coord < get<0>(shape(mCol))) {
-          tCrCol(i) = ElementCompute(mCol(m_coord, _0{}));  // mCol: stride_M=1, stride_N=0 (broadcast)
-        } else {
-          tCrCol(i) = ElementCompute(0);  // Zero-pad out-of-bounds (for non-tile-aligned M)
-        }
-      }
-    }
+    begin() { }
 
     template <typename ElementAccumulator, int FragmentSize>
     CUTLASS_DEVICE Array<ElementCompute, FragmentSize>
@@ -1089,14 +1113,18 @@ struct XeColBroadcast {
         return frg_col;
       }
 
-      // Read from pre-loaded register cache
-      // Slice tCrCol by epilogue iteration (epi_m, epi_n)
-      Tensor tCrCol_mn = tCrCol(_,_,_,epi_m,epi_n);
-      
+      Tensor tCcCol_mn = tCcCol(_,_,_,epi_m,epi_n);
+
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < FragmentSize; ++i) {
         int idx = epi_v * FragmentSize + i;
-        frg_col[i] = tCrCol_mn(idx);
+        auto coord = tCcCol_mn(idx);
+        int m_coord = get<0>(coord);
+        if (m_coord < get<0>(shape(mCol))) {
+          frg_col[i] = ElementCompute(mCol(m_coord, _0{}));
+        } else {
+          frg_col[i] = ElementCompute(0);
+        }
       }
 
       return frg_col;
@@ -1294,7 +1322,7 @@ public:
       }
 
       using ConvertI = NumericConverter<ElementOutput, ElementCompute, RoundStyle>;
-      using ReduceInput = GmemReduceFn<ElementOutput>;
+      using ReduceInput = typename detail::XeAtomicReduce<GmemReduceFn<ElementOutput>>::type;
 
       ConvertI convert_I{};
       ReduceInput reduce_input{};
@@ -1348,6 +1376,8 @@ private:
   static_assert(take<0,2>(StrideMNL{}) == Stride<_1,_0>{});
   static constexpr bool IsAtomic = is_atomic<GmemReduceFn<ElementCompute>>::value;
   static_assert(not (IsAtomic && not FinalReduction), "atomic reduction must be final");
+  // The Xe epilogues pass no SLM to reduce(), which the workspace (non-atomic) path requires.
+  static_assert(IsAtomic, "XeColReduction on Xe supports only atomic GmemReduceFn (e.g. atomic_add, atomic_maximum)");
   using WorkspaceHelper = detail::XeReductionWorkspaceHelper<detail::XeReductionAxis::Column, CtaTileShapeMNK>;
 
 public:
@@ -1567,7 +1597,7 @@ public:
 
         // NOTE: atomic reduction is performed in the output type
         using ConvertOutput = NumericConverter<ElementOutput, ElementCompute, RoundStyle>;
-        using ReduceOutput = GmemReduceFn<ElementOutput>;
+        using ReduceOutput = typename detail::XeAtomicReduce<GmemReduceFn<ElementOutput>>::type;
         ConvertOutput convert_output{};
         ReduceOutput reduce_output{};
 
@@ -1747,8 +1777,9 @@ public:
     }();                                                                                         // tile_mn -> tv_idx
 
     // Get the MN layout + coord of lanes to determine shuffle reduction iterations
-    using _W = Int<decltype(args.tiled_copy)::TiledNumThr::value / NumThreadsPerWarp>;
-    Layout tv2lane = Layout<Shape<Int<NumThreadsPerWarp>,_W,_1>,Stride<_1,_0,_0>>{};            //   tv_idx -> lane_idx
+    // Lanes are per 16-wide Xe sub-group, not a 32-lane warp: shuffles past the sub-group are undefined (0 on BMG).
+    using _W = Int<decltype(args.tiled_copy)::TiledNumThr::value / IntelXeGeneric::SubgroupSize>;
+    Layout tv2lane = Layout<Shape<Int<IntelXeGeneric::SubgroupSize>,_W,_1>,Stride<_1,_0,_0>>{};            //   tv_idx -> lane_idx
     Layout ref2lane = composition(tv2lane, ref_layout_MN);                                      //  tile_mn -> lane_idx
     Layout lane_layout_MN = make_layout(filter(get<0>(ref2lane)), filter(get<1>(ref2lane)));    //  lane_mn -> lane_idx
     Layout inv_lane_layout_MN = right_inverse(lane_layout_MN);                                  // lane_idx -> lane_mn
@@ -1756,11 +1787,11 @@ public:
     auto lane_mn = idx2crd(inv_lane_layout_MN(lane_idx), shape(lane_layout_MN));
 
     // Get the MN layout + coord of warps to determine smem reduction iterations
-    Layout tv2warp = Layout<Shape<Int<NumThreadsPerWarp>,_W,_1>,Stride<_0,_1,_0>>{};            //   tv_idx -> warp_idx
+    Layout tv2warp = Layout<Shape<Int<IntelXeGeneric::SubgroupSize>,_W,_1>,Stride<_0,_1,_0>>{};            //   tv_idx -> warp_idx
     Layout ref2warp = composition(tv2warp, ref_layout_MN);                                      //  tile_mn -> warp_idx
     Layout warp_layout_MN = make_layout(filter(get<0>(ref2warp)), filter(get<1>(ref2warp)));    //  warp_mn -> warp_idx
     Layout inv_warp_layout_MN = right_inverse(warp_layout_MN);                                  // warp_idx -> warp_mn
-    int warp_idx = args.thread_idx / NumThreadsPerWarp;
+    int warp_idx = args.thread_idx / IntelXeGeneric::SubgroupSize;
     auto warp_mn = idx2crd(inv_warp_layout_MN(warp_idx), shape(warp_layout_MN));
 
     // Partition output gmem and register tensors
@@ -1770,9 +1801,10 @@ public:
 
     Tensor mCol = make_tensor(make_gmem_ptr<ElementOutput>(params.ptr_col), make_shape(M,N,L), params.dCol); // (M,N,L)
     Tensor gCol_l = local_tile(mCol, take<0,2>(args.tile_shape_mnk), make_coord(m,n,_));             // (CTA_M,CTA_N,L)
-    Tensor tCgCol = sm90_partition_for_epilogue<ReferenceSrc>(                         // (CPY,CPY_M,CPY_N,EPI_M,EPI_N)
-                      gCol_l(_,_,l), args.epi_tile, args.tiled_copy, args.thread_idx);
-    Tensor tCrCol = make_tensor_like<ElementCompute>(tCgCol);                          // (CPY,CPY_M,CPY_N,EPI_M,EPI_N)
+    // One register per row of this subgroup's tile (tCcD), not of the whole CTA tile.
+    // Assumes tCcD is per subgroup with ScaledBasis strides; tested with IntelXeGeneric only, not legacy IntelXeXMX16.
+    auto m_stride = transform_leaf(args.tCcD.stride(), [] (auto const& s) { return detail::xe_basis_stride<0>(s); });
+    Tensor tCrCol = make_tensor<ElementCompute>(make_layout_like(make_layout(shape(args.tCcD), m_stride)));  // (CPY,CPY_M,CPY_N,EPI_M,EPI_N)
     fill(tCrCol, params.reduction_identity);
 
     // Partition gmem+smem reduction buffer tensors
@@ -1824,6 +1856,8 @@ private:
   static_assert(take<0,2>(StrideMNL{}) == Stride<_0,_1>{}); // Tensor column major
   static constexpr bool IsAtomic = is_atomic<GmemReduceFn<ElementCompute>>::value;
   static_assert(not (IsAtomic && not FinalReduction), "atomic reduction must be final");
+  // The Xe epilogues pass no SLM to reduce(), which the workspace (non-atomic) path requires.
+  static_assert(IsAtomic, "XeRowReduction on Xe supports only atomic GmemReduceFn (e.g. atomic_add, atomic_maximum)");
   using WorkspaceHelper = detail::XeReductionWorkspaceHelper<detail::XeReductionAxis::Row, CtaTileShapeMNK>;
 
 public:
@@ -2122,7 +2156,7 @@ public:
         int tile_l = int(l);
         // NOTE: atomic reduction is performed in the output type
         using ConvertOutput = NumericConverter<ElementOutput, ElementCompute, RoundStyle>;
-        using ReduceOutput = GmemReduceFn<ElementOutput>;
+        using ReduceOutput = typename detail::XeAtomicReduce<GmemReduceFn<ElementOutput>>::type;
         ConvertOutput convert_output{};
         ReduceOutput reduce_output{};
 
@@ -2339,8 +2373,9 @@ public:
     }();                                                                                         // tile_mn -> tv_idx
 
     // Get the MN layout + coord of lanes to determine shuffle reduction iterations
-    using _W = Int<decltype(args.tiled_copy)::TiledNumThr::value / NumThreadsPerWarp>;
-    Layout tv2lane = Layout<Shape<Int<NumThreadsPerWarp>,_W,_1>,Stride<_1,_0,_0>>{};            //   tv_idx -> lane_idx
+    // Lanes are per 16-wide Xe sub-group, not a 32-lane warp: shuffles past the sub-group are undefined (0 on BMG).
+    using _W = Int<decltype(args.tiled_copy)::TiledNumThr::value / IntelXeGeneric::SubgroupSize>;
+    Layout tv2lane = Layout<Shape<Int<IntelXeGeneric::SubgroupSize>,_W,_1>,Stride<_1,_0,_0>>{};            //   tv_idx -> lane_idx
     Layout ref2lane = composition(tv2lane, ref_layout_MN);                                      //  tile_mn -> lane_idx
     Layout lane_layout_MN = make_layout(filter(get<0>(ref2lane)), filter(get<1>(ref2lane)));    //  lane_mn -> lane_idx
     Layout inv_lane_layout_MN = right_inverse(lane_layout_MN);                                  // lane_idx -> lane_mn
@@ -2348,12 +2383,12 @@ public:
     auto lane_mn = idx2crd(inv_lane_layout_MN(lane_idx), shape(lane_layout_MN));
 
     // Get the MN layout + coord of warps to determine smem reduction iterations
-    Layout tv2warp = Layout<Shape<Int<NumThreadsPerWarp>,_W,_1>,Stride<_0,_1,_0>>{};            //   tv_idx -> warp_idx
+    Layout tv2warp = Layout<Shape<Int<IntelXeGeneric::SubgroupSize>,_W,_1>,Stride<_0,_1,_0>>{};            //   tv_idx -> warp_idx
     Layout ref2warp = composition(tv2warp, ref_layout_MN);                                      //  tile_mn -> warp_idx
     Layout warp_layout_MN = make_layout(filter(get<0>(ref2warp)), filter(get<1>(ref2warp)));    //  warp_mn -> warp_idx
     Layout inv_warp_layout_MN = right_inverse(warp_layout_MN);                                  // warp_idx -> warp_mn
 
-    int warp_idx = args.thread_idx / NumThreadsPerWarp;
+    int warp_idx = args.thread_idx / IntelXeGeneric::SubgroupSize;
     auto warp_mn = idx2crd(inv_warp_layout_MN(warp_idx), shape(warp_layout_MN));
 
     // Partition output gmem and register tensors
@@ -2363,9 +2398,10 @@ public:
 
     Tensor mRow = make_tensor(make_gmem_ptr<ElementOutput>(params.ptr_row), make_shape(M,N,L), params.dRow); // (M,N,L)
     Tensor gRow_l = local_tile(mRow, take<0,2>(args.tile_shape_mnk), make_coord(m,n,_));             // (CTA_M,CTA_N,L)
-    Tensor tCgRow = sm90_partition_for_epilogue<ReferenceSrc>(                         // (CPY,CPY_M,CPY_N,EPI_M,EPI_N)
-      gRow_l(_,_,l), args.epi_tile, args.tiled_copy, args.thread_idx);
-    Tensor tCrRow = make_tensor_like<ElementCompute>(tCgRow);                          // (CPY,CPY_M,CPY_N,EPI_M,EPI_N)
+    // One register per column of this subgroup's tile (tCcD), not of the whole CTA tile.
+    // Assumes tCcD is per subgroup with ScaledBasis strides; tested with IntelXeGeneric only, not legacy IntelXeXMX16.
+    auto n_stride = transform_leaf(args.tCcD.stride(), [] (auto const& s) { return detail::xe_basis_stride<1>(s); });
+    Tensor tCrRow = make_tensor<ElementCompute>(make_layout_like(make_layout(shape(args.tCcD), n_stride)));  // (CPY,CPY_M,CPY_N,EPI_M,EPI_N)
 
     fill(tCrRow, params.reduction_identity);
 

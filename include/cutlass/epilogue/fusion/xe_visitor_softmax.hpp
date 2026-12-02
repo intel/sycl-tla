@@ -1,6 +1,6 @@
 /***************************************************************************************************
  * Copyright (c) 2024 - 2024 Codeplay Software Ltd. All rights reserved.
- * Copyright (C) 2025 Intel Corporation, All rights reserved.
+ * Copyright (C) 2025 - 2026 Intel Corporation, All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Redistribution and use in source and binary forms, with or without
@@ -62,10 +62,10 @@ void group_reduce_sum_partial(STensor &stensor, RTensor &vec, OutTensor &out) {
   auto sg_local_id = sg.get_local_id()[0];
 
   auto slm_base = stensor(_, _, sg_group_id / SgN);
-  static constexpr auto step = SgN / IntelXeXMX16::SubgroupSize;
+  static constexpr auto step = SgN / IntelXeGeneric::SubgroupSize;
   static constexpr auto n_step = row / SgN;
 
-  if constexpr (row < IntelXeXMX16::SubgroupSize) {
+  if constexpr (row < IntelXeGeneric::SubgroupSize) {
     if (sg_local_id < row) {
       slm_base(sg_local_id, sg_group_id_n) = vec(sg_local_id);
     }
@@ -80,7 +80,7 @@ void group_reduce_sum_partial(STensor &stensor, RTensor &vec, OutTensor &out) {
   sycl::group_barrier(group);
 
   Tensor s_slice = make_tensor(static_cast<decltype(slm_base) &&>(slm_base).data(), 
-                        make_shape(Int<n_step>{}, Int<SgN>{}, Int<step>{}, Int<IntelXeXMX16::SubgroupSize>{}));
+                        make_shape(Int<n_step>{}, Int<SgN>{}, Int<step>{}, Int<IntelXeGeneric::SubgroupSize>{}));
   
   if constexpr (SgN <= row) {
     auto local_vec = s_slice(_, sg_group_id_n, _, sg_local_id);
@@ -140,10 +140,10 @@ void group_reduce_max_partial(STensor &stensor, RTensor &vec, OutTensor &out) {
   auto sg_local_id = sg.get_local_id()[0];
 
   auto slm_base = stensor(_, _, sg_group_id / SgN);
-  static constexpr auto step = SgN / IntelXeXMX16::SubgroupSize;
+  static constexpr auto step = SgN / IntelXeGeneric::SubgroupSize;
   static constexpr auto n_step = row / SgN;
 
-  if constexpr (row < IntelXeXMX16::SubgroupSize) {
+  if constexpr (row < IntelXeGeneric::SubgroupSize) {
     if (sg_local_id < row) {
       slm_base(sg_local_id, sg_group_id_n) = vec(sg_local_id);
     }
@@ -158,7 +158,7 @@ void group_reduce_max_partial(STensor &stensor, RTensor &vec, OutTensor &out) {
   sycl::group_barrier(group);
 
   Tensor s_slice = make_tensor(static_cast<decltype(slm_base) &&>(slm_base).data(), 
-                        make_shape(Int<n_step>{}, Int<SgN>{}, Int<step>{}, Int<IntelXeXMX16::SubgroupSize>{}));
+                        make_shape(Int<n_step>{}, Int<SgN>{}, Int<step>{}, Int<IntelXeGeneric::SubgroupSize>{}));
 
   if constexpr (SgN <= row) {
     auto local_vec = s_slice(_, sg_group_id_n, _, sg_local_id);
@@ -278,9 +278,9 @@ public:
   using Trait_Output = Copy_Traits<CopyOpR2G>;
   using XE_Copy_output = decltype(make_tiled_copy(Copy_Atom<Trait_Output, ElementOutput>{}
                                              .with(static_cast<ElementOutput const*>(nullptr),int32_t(0), int32_t(0)),
-                                             Layout<Shape<_1, Int<IntelXeXMX16::SubgroupSize>>>{},
+                                             Layout<Shape<_1, Int<IntelXeGeneric::SubgroupSize>>>{},
                                              make_layout(make_shape(get<0>(typename Trait_Output::BlockShape{}),
-                                                                    get<1>(typename Trait_Output::BlockShape{}) / Int<IntelXeXMX16::SubgroupSize>{}))));
+                                                                    get<1>(typename Trait_Output::BlockShape{}) / Int<IntelXeGeneric::SubgroupSize>{}))));
 
   struct SharedStorage { };
 
@@ -298,11 +298,17 @@ public:
   to_underlying_arguments(ProblemShape const& problem_shape, Arguments const& args, void* workspace) {
     auto problem_shape_MNKL = append<4>(problem_shape, 1);
     auto [M, N, K, L] = problem_shape_MNKL;
-    XE_Copy_output output = make_tiled_copy(Copy_Atom<Copy_Traits<CopyOpR2G>, ElementOutput>{}.with(
-                            args.ptr_output, M, N),
-                            Layout<Shape<_1, Int<IntelXeXMX16::SubgroupSize>>>{},
+    // Build the output as a 3D tensor so that the copy traits extract the
+    // correct batch stride (stride_l = M * N).  The 2D block store offsets
+    // each batch's base address by l * stride_l, then uses (n, m) within a
+    // per-batch surface of height M and width N.
+    auto mOutput = make_tensor(make_gmem_ptr(args.ptr_output),
+                               make_layout(make_shape(M, N, L),
+                                           make_stride(int64_t(N), Int<1>{}, int64_t(M) * int64_t(N))));
+    XE_Copy_output output = make_tiled_copy(Copy_Atom<Copy_Traits<CopyOpR2G>, ElementOutput>{}.with(mOutput),
+                            Layout<Shape<_1, Int<IntelXeGeneric::SubgroupSize>>>{},
                             make_layout(make_shape(get<0>(typename XE_Copy_output::BlockShape{}),
-                                                   get<1>(typename XE_Copy_output::BlockShape{}) / Int<IntelXeXMX16::SubgroupSize>{})));
+                                                   get<1>(typename XE_Copy_output::BlockShape{}) / Int<IntelXeGeneric::SubgroupSize>{})));
     
     return {output};
   }
@@ -312,12 +318,12 @@ public:
   can_implement(ProblemShape const& problem_shape, Arguments const& args) {
     auto [M, N, K, L] = problem_shape;
     auto [tile_M, tile_N, tile_K] = CtaTileShapeMNK{};
-    // Cross CTA reduction is not possible because there is no guarantee that all CTAs run
-    // concurrently.
-    // Cross epilogue tile reduction is possible, but re-visiting and applying reduction
-    // to accumulators is only possible for the current epilogue tile.
+    // Softmax requires a full row reduction within a single workgroup.
+    // Cross-CTA reduction is not possible (no concurrent-CTA guarantee), and
+    // the current implementation does not mask out padding lanes, so partial
+    // tiles (N < tile_N) produce incorrect results.
     auto [epi_M, epi_N] = EpilogueTile{};
-    return N <= tile_N;
+    return N == tile_N;
   }
 
   template <class ProblemShape>
@@ -375,7 +381,7 @@ public:
     visit(Array<ElementAccumulator, FragmentSize> const& frg_acc, int epi_v, int epi_m, int epi_n,
           Array<ElementInput, FragmentSize> const& frg_input) {
       
-      return frg_acc;
+      return frg_input;
     }
 
     template<class STensor, class SyncFn, class VTensor>
@@ -394,7 +400,7 @@ public:
 
       Tensor res =
           make_tensor(static_cast<decltype(res_tensor) &&>(res_tensor).data(),
-                      make_shape(Int<vec_size>{}, Int<vec_folds>{}, Int<Epi_N / IntelXeXMX16::SubgroupSize>{}));
+                      make_shape(Int<vec_size>{}, Int<vec_folds>{}, Int<Epi_N / IntelXeGeneric::SubgroupSize>{}));
 
       CUTLASS_PRAGMA_UNROLL
       for (int loop = 0; loop < vec_folds; loop++) {
@@ -402,7 +408,7 @@ public:
         Tensor group_max = make_tensor<float>(make_shape(Int<vec_size>{}));
         group_reduce_max<Sg_N>(stensor, loop_t, group_max);
         CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < Epi_N / IntelXeXMX16::SubgroupSize; i++) {
+        for (int i = 0; i < Epi_N / IntelXeGeneric::SubgroupSize; i++) {
           auto element_vec = loop_t(_, i);
           CUTLASS_PRAGMA_UNROLL
           for (int j = 0; j < vec_size; j++) {
@@ -414,7 +420,7 @@ public:
       for (int loop = 0; loop < vec_folds; loop++) {
         auto loop_t = res(_, loop, _);
         CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < Epi_N / IntelXeXMX16::SubgroupSize; i++) {
+        for (int i = 0; i < Epi_N / IntelXeGeneric::SubgroupSize; i++) {
           auto exp_vec = loop_t(_, i);
           CUTLASS_PRAGMA_UNROLL
           for (int j = 0; j < vec_size; j++) {
@@ -430,7 +436,7 @@ public:
         group_reduce_sum<Sg_N>(stensor, loop_t, group_sum);
       
         CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < Epi_N / IntelXeXMX16::SubgroupSize; i++) {
+        for (int i = 0; i < Epi_N / IntelXeGeneric::SubgroupSize; i++) {
           auto softmax_vec = loop_t(_, i);
           CUTLASS_PRAGMA_UNROLL
           for (int j = 0; j < vec_size; j++) {

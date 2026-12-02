@@ -207,8 +207,12 @@ public:
 
     status = TileScheduler::template initialize_workspace<ProblemShape, ElementAccumulator>(
       args.scheduler, workspace_ptr, stream, args.problem_shape, args.hw_info, 1);
+    if (status != Status::kSuccess) {
+      return status;
+    }
 
-    return status;
+    // Same pointer as to_underlying_arguments() gives the epilogue; it reserves no workspace.
+    return CollectiveEpilogue::initialize_workspace(args.problem_shape, args.epilogue, workspace_ptr, stream, cuda_adapter);
   }
 
   // Computes the kernel launch grid shape based on runtime parameters
@@ -238,6 +242,10 @@ public:
 
     // Kernel level shared memory storage
     SharedStorage& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
+
+    if constexpr (cute::is_same_v<TileSchedulerTag, cutlass::gemm::StreamKScheduler>) {
+      TileScheduler::init_barrier();
+    }
 
     // Optionally append 1s until problem shape is rank-4 in case it is only rank-3 (MNK)
     auto problem_shape_MNKL = append<4>(params.problem_shape, Int<1>{});

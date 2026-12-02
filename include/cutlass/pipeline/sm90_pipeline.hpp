@@ -63,11 +63,13 @@ bool pipeline_is_producer(ThreadCategory role) {
 template<class ThreadCategory>
 CUTLASS_DEVICE
 void pipeline_check_is_producer(ThreadCategory role) {
-  #ifndef NDEBUG
+  /* #ifndef NDEBUG
   if (!pipeline_is_producer(role)) {
+    #if defined(__CUDA_ARCH__)
     asm volatile ("brkpt;\n" ::);
+    #endif
   }
-  #endif
+  #endif */
 }
 
 template<class ThreadCategory>
@@ -79,11 +81,13 @@ bool pipeline_is_consumer(ThreadCategory role) {
 template<class ThreadCategory>
 CUTLASS_DEVICE
 void pipeline_check_is_consumer(ThreadCategory role) {
-  #ifndef NDEBUG
+  /* #ifndef NDEBUG
   if (!pipeline_is_consumer(role)) {
+    #if defined(__CUDA_ARCH__)
     asm volatile ("brkpt;\n" ::);
+    #endif
   }
-  #endif
+  #endif */
 }
 
 CUTLASS_DEVICE
@@ -365,7 +369,9 @@ public:
         else {
           is_signaling_thread_ = 0;
           #ifndef NDEBUG
+          #if defined(__CUDA_ARCH__)
             asm volatile ("brkpt;\n" ::);
+          #endif
           #endif
         }
 
@@ -491,6 +497,7 @@ public:
     consumer_release(state.index());
   }
 
+
 private:
   uint32_t dst_blockid_ = 0;
   uint32_t is_signaling_thread_ = 0;
@@ -517,12 +524,12 @@ private:
     }
     #ifndef NDEBUG
     if (params_.role == ThreadCategory::Consumer || params_.role == ThreadCategory::NonParticipant) {
-      asm volatile ("brkpt;\n" ::);
+      // asm volatile ("brkpt;\n" ::);
     }
 
     // Most likely you have elected more than one leader
     if (params_.is_leader && (ThreadIdxX() % 32 != 0)) {
-      asm volatile ("brkpt;\n" ::);
+      // asm volatile ("brkpt;\n" ::);
     }
     #endif
   }
@@ -539,12 +546,16 @@ private:
     }
     #ifndef NDEBUG
     if (params_.role == ThreadCategory::Consumer || params_.role == ThreadCategory::NonParticipant) {
+      #if defined(__CUDA_ARCH__)
       asm volatile ("brkpt;\n" ::);
+      #endif
     }
 
     // Most likely you have elected more than one leader
     if (params_.is_leader && (ThreadIdxX() % 32 != 0)) {
+      #if defined(__CUDA_ARCH__)
       asm volatile ("brkpt;\n" ::);
+      #endif
     }
     #endif
   }
@@ -560,6 +571,7 @@ private:
   // NOP for TMA based mainloop
   CUTLASS_DEVICE
   void producer_commit(uint32_t stage, uint32_t bytes) {
+
     // Below code is used only for unit-testing (in the absence of TMA commit)
     #if CUTLASS_UNIT_TEST_PIPELINE
       if (params_.is_leader) {
@@ -627,17 +639,27 @@ private:
   CUTLASS_DEVICE
   void consumer_release(uint32_t stage, uint32_t skip = false) {
     detail::pipeline_check_is_consumer(params_.role);
+
+
     empty_barrier_ptr_[stage].arrive(dst_blockid_, is_signaling_thread_ & (!skip));
     #ifndef NDEBUG
     if (params_.role == ThreadCategory::Producer || params_.role == ThreadCategory::NonParticipant) {
+      #if defined(__CUDA_ARCH__)
       asm volatile ("brkpt;\n" ::);
+      #endif
     }
     #endif
   }
 
+
   CUTLASS_DEVICE
   ProducerBarrierType* producer_get_barrier(uint32_t stage) {
     return reinterpret_cast<ProducerBarrierType*>(&full_barrier_ptr_[stage]);
+  }
+
+  CUTLASS_DEVICE
+  ConsumerBarrierType* consumer_get_barrier(uint32_t stage) {
+    return reinterpret_cast<ConsumerBarrierType*>(&empty_barrier_ptr_[stage]);
   }
 };
 

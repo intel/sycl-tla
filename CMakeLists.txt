@@ -126,7 +126,10 @@ if (CUTLASS_ENABLE_SYCL)
   set(CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 
   string(REPLACE "," ";" DPCPP_SYCL_TARGET_LIST "${DPCPP_SYCL_TARGET}")
-  message(STATUS "DPCPP_SYCL_TARGET as list ${DPCPP_SYCL_TARGET_LIST}")
+  list(LENGTH DPCPP_SYCL_TARGET_LIST DPCPP_SYCL_TARGET_LIST_LENGTH)
+  if(DPCPP_HOST_COMPILER AND NOT DPCPP_SYCL_TARGET_LIST_LENGTH EQUAL 1)
+    message(FATAL_ERROR "DPCPP_SYCL_TARGET_LIST_LENGTH should be 1 if g++ is specified.")
+  endif()
 
   if("nvptx64-nvidia-cuda" IN_LIST DPCPP_SYCL_TARGET_LIST)
     set(SYCL_NVIDIA_TARGET ON)
@@ -135,12 +138,14 @@ if (CUTLASS_ENABLE_SYCL)
   endif()
 
   set(INTEL_SYCL_TARGETS
-    intel_gpu_pvc
     spir64
+    intel_gpu_pvc
+    pvc
     intel_gpu_bmg_g21
     intel_gpu_bmg_g31
     bmg
-    pvc
+    intel_gpu_cri
+    cri
   )
 
   foreach(ITEM IN LISTS DPCPP_SYCL_TARGET_LIST)
@@ -157,10 +162,37 @@ if (CUTLASS_ENABLE_SYCL)
     message(FATAL_ERROR "Both SYCL_NVIDIA_TARGET and SYCL_INTEL_TARGET are unset.")
   endif()
 
+  if(CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 2026.0)
+    message(STATUS "IntelLLVM version greater than or equal to 2026.x")
+    set(COMPILER_VERSION_2026_ONWARDS ON)
+  else()
+    message(STATUS "IntelLLVM version less than 2026.x")
+    set(COMPILER_VERSION_2026_ONWARDS OFF)
+  endif()
+
   if(SYCL_INTEL_TARGET)
-      add_compile_definitions(SYCL_INTEL_TARGET)
+    add_compile_definitions(SYCL_INTEL_TARGET)
+    if(("intel_gpu_cri" IN_LIST DPCPP_SYCL_TARGET_LIST) OR ("cri" IN_LIST DPCPP_SYCL_TARGET_LIST))
+      if((NOT COMPILER_VERSION_2026_ONWARDS) AND (NOT DPCPP_SYCL_TARGET_LIST_LENGTH EQUAL 1))
+        message(FATAL_ERROR "CRI Target with multi-target build is supported only with compiler version 2026 onwards")
+      endif()
+      set(SYCL_TARGET_INTEL_GPU_CRI ON)
+    endif()
+
+
+    # BMG (Xe20) is the default Intel baseline, so features are supported there
+    # unless explicitly excluded; only special tiers (CRI, PVC) get a positive
+    # flag. This flag lets gates opt PVC out without inverting the BMG default.
+    if(("intel_gpu_pvc" IN_LIST DPCPP_SYCL_TARGET_LIST) OR
+       ("pvc" IN_LIST DPCPP_SYCL_TARGET_LIST))
+      set(SYCL_TARGET_INTEL_GPU_PVC ON)
+    endif()
+  endif()
+
+  if(SYCL_INTEL_TARGET)
       add_compile_options(
         -Wall
+        -Werror=c++20-extensions
         -Wno-unused-variable
         -Wno-unused-local-typedef
         -Wno-unused-but-set-variable
@@ -171,7 +203,6 @@ if (CUTLASS_ENABLE_SYCL)
         -Wno-unknown-pragmas
       )
   endif()
-
   add_compile_definitions(CUTLASS_ENABLE_SYCL)
   find_package(DPCPP)
   include(${CMAKE_CURRENT_SOURCE_DIR}/SYCL.cmake)
@@ -339,6 +370,11 @@ if (NOT (CMAKE_BUILD_TYPE OR CONFIGURATION_TYPES))
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose build level" FORCE)
   set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS "Debug" "RelWithDebInfo" "Release")
 endif()
+
+# Explicitly define NDEBUG for Release so asserts are always compiled out, even if
+# a toolchain's CMAKE_CXX_FLAGS_RELEASE doesn't carry -DNDEBUG or it fails to reach
+# the SYCL device pass. Applies to every target's host+device compile in Release.
+add_compile_definitions($<$<CONFIG:Release>:NDEBUG>)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 if (DEFINED CMAKE_DEBUG_POSTFIX)
@@ -834,6 +870,7 @@ set(CUTLASS_GENERATOR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/tools/library CACHE INTERN
 set(CUTLASS_TOOLS_UTIL_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/tools/util/include CACHE INTERNAL "")
 
 include_directories(${CUTLASS_INCLUDE_DIR})
+include_directories(${CUTLASS_TOOLS_UTIL_INCLUDE_DIR})
 
 target_compile_features(CUTLASS INTERFACE cxx_std_11)
 
@@ -1156,6 +1193,13 @@ function(cutlass_add_executable_tests NAME TARGET)
 
 endfunction()
 
+# ctest -j starts higher-COST tests first; pass measured seconds so long tests don't form the tail.
+function(cutlass_set_test_cost TEST_NAME COST)
+  if(TEST ${TEST_NAME})
+    set_tests_properties(${TEST_NAME} PROPERTIES COST ${COST})
+  endif()
+endfunction()
+
 
 
 function(cutlass_generate_profiler_tests NAME)
@@ -1257,11 +1301,6 @@ if (CUTLASS_ENABLE_TOOLS)
   endif()
 endif()
 
-if (CUTLASS_ENABLE_EXAMPLES)
-  add_subdirectory(examples)
-  add_dependencies(test_all test_examples)
-endif()
-
 if (CUTLASS_ENABLE_TESTS)
   add_subdirectory(test)
   if (CUTLASS_ENABLE_GTEST_UNIT_TESTS)
@@ -1277,9 +1316,59 @@ if (CUTLASS_ENABLE_TESTS)
 
 endif()
 
+# applications/ is header-only apart from this one: the Xe GEMM launch API needs
+# its kernels compiled into a library, so it carries a target. EXCLUDE_FROM_ALL
+# inside, hence adding it unconditionally costs nothing until it is asked for.
+# Added before the benchmarks, which link it from cutlass_benchmarks_gemm_sycl.
+if (CUTLASS_ENABLE_SYCL AND SYCL_INTEL_TARGET AND TARGET cutlass_tools_util_includes)
+  add_subdirectory(applications/gemm)
+endif()
+
 if (CUTLASS_ENABLE_BENCHMARKS)
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/googlebenchmark.cmake)
-  add_subdirectory(benchmarks)
+  # Use binary dir "benchmarks" so the Ninja aggregate target is "benchmarks/all"
+  # while keeping the source layout under benchmarks/applications/.
+  add_subdirectory(benchmarks/applications benchmarks)
+endif()
+
+# Added after tests/benchmarks: Ninja releases cutlass_heavy pool jobs in
+# declaration order, so their few long jobs should queue ahead of the many examples.
+if (CUTLASS_ENABLE_EXAMPLES)
+  add_subdirectory(examples)
+  add_dependencies(test_all test_examples)
+endif()
+
+if (CUTLASS_ENABLE_SYCL)
+  cutlass_finalize_build_partitions("${CMAKE_CURRENT_SOURCE_DIR}")
+
+  set(CUTLASS_HEAVY_JOB_POOL_SIZE 0 CACHE STRING
+    "Max concurrent compile/link jobs for memory-heavy targets under Ninja (0 = no limit)")
+  set(CUTLASS_DEFAULT_JOB_POOL_SIZE 0 CACHE STRING
+    "Max concurrent compile/link jobs for targets neither heavy nor light under Ninja (0 = no limit)")
+  # Matched against the lowercased "<source dir relative to repo>/<target name>".
+  # Not cached so edits to the default take effect; -DCUTLASS_HEAVY_TARGET_REGEX=... still overrides.
+  # Of the examples only 06 (fmha) and 57 (gdn) are heavy; the rest fit the LOCAL_NINJA_GB_PER_JOB budget.
+  if (NOT DEFINED CUTLASS_HEAVY_TARGET_REGEX)
+    set(CUTLASS_HEAVY_TARGET_REGEX
+      "flash_attention|fmha|gdn|_gemm_kernel_obj|cutlass_benchmarks_gemm_sycl|cutlass_test_unit_cute_intel_xe$")
+  endif()
+  # Light targets join no pool, so only the overall job limit bounds them; list only targets whose
+  # compile RSS fits the LOCAL_LIGHT_GB_PER_JOB budget.
+  if (NOT DEFINED CUTLASS_LIGHT_TARGET_REGEX)
+    set(CUTLASS_LIGHT_TARGET_REGEX
+      "^examples/06_bmg_flash_attention/06_xe_fmha_fwd_(prefill_|decode_hdim[0-9]+_varlen_)")
+  endif()
+  if (CUTLASS_HEAVY_JOB_POOL_SIZE GREATER 0)
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS cutlass_heavy=${CUTLASS_HEAVY_JOB_POOL_SIZE})
+    cutlass_assign_job_pools("${CMAKE_CURRENT_SOURCE_DIR}" cutlass_heavy "${CUTLASS_HEAVY_TARGET_REGEX}"
+      "${CUTLASS_LIGHT_TARGET_REGEX}")
+  endif()
+  # Runs after the heavy pool: targets that already have a pool keep it.
+  if (CUTLASS_DEFAULT_JOB_POOL_SIZE GREATER 0)
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS cutlass_default=${CUTLASS_DEFAULT_JOB_POOL_SIZE})
+    cutlass_assign_job_pools("${CMAKE_CURRENT_SOURCE_DIR}" cutlass_default ".*"
+      "${CUTLASS_LIGHT_TARGET_REGEX}")
+  endif()
 endif()
 
 if (CUTLASS_INSTALL_TESTS)

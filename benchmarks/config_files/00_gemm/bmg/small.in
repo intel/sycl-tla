@@ -1,0 +1,13 @@
+#############################################################################
+### Benchmarks for a small scope ###
+#############################################################################
+
+gemm --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=1024 --n=1024 --k=1024 --tile=512x256x32x64x64
+gemm --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=2048 --n=2048 --k=2048 --tile=512x256x32x64x64
+gemm --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096 --tile=512x256x32x64x64
+gemm --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=512 --n=256 --k=1024 --tile=512x256x32x64x64
+gemm --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=512 --n=256 --k=2048 --tile=512x256x32x64x64
+gemm --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=512 --n=256 --k=4096 --tile=512x256x32x64x64
+gemm --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=512 --n=256 --k=8192 --tile=512x256x32x64x64
+# === StreamK GEMM (synced from example 03_bmg_gemm_streamk) ===
+gemm_streamk --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=5120 --n=4096 --k=4096 --tile=256x256x32x32x64

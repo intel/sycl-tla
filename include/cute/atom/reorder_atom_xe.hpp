@@ -32,6 +32,7 @@
 #pragma once
 
 #include <cute/util/sycl_vec.hpp>
+#include <cutlass/numeric_conversion.h>   // FloatRoundStyle
 
 namespace cute
 {
@@ -42,20 +43,25 @@ namespace cute
 // e.g. UV means "unit to VNNI"
 enum class ReorderKind : int { UU_Universal, UU, UV, VU, VV, Generic };
 
-template <ReorderKind kind, typename SrcType, typename DstType>
+// Round: rounding of the type conversion. reorder(src, dst) uses round_to_nearest; other styles
+// are reached through reorder<Round>(src, dst) and exist only where specialized.
+template <ReorderKind kind, typename SrcType, typename DstType,
+          cutlass::FloatRoundStyle Round = cutlass::FloatRoundStyle::round_to_nearest>
 struct Xe_Reorder {
   using Unimplemented = void;
 };
 
 // Check for the existence of an optimized reorder sequence.
-template <ReorderKind kind, typename SrcType, typename DstType>
+template <ReorderKind kind, typename SrcType, typename DstType, cutlass::FloatRoundStyle Round>
 constexpr bool has_xe_optimized_reorder_impl(char) { return true; }
-template <ReorderKind kind, typename SrcType, typename DstType, typename V = typename Xe_Reorder<kind, SrcType, DstType>::Unimplemented>
+template <ReorderKind kind, typename SrcType, typename DstType, cutlass::FloatRoundStyle Round,
+          typename V = typename Xe_Reorder<kind, SrcType, DstType, Round>::Unimplemented>
 constexpr bool has_xe_optimized_reorder_impl(int) { return false; }
 
-template <ReorderKind kind, typename SrcType, typename DstType>
+template <ReorderKind kind, typename SrcType, typename DstType,
+          cutlass::FloatRoundStyle Round = cutlass::FloatRoundStyle::round_to_nearest>
 constexpr bool has_xe_optimized_reorder() {
-  return has_xe_optimized_reorder_impl<kind, SrcType, DstType>(0);
+  return has_xe_optimized_reorder_impl<kind, SrcType, DstType, Round>(0);
 }
 
 // Classify a subgroup-scope reorder.
@@ -113,7 +119,10 @@ constexpr ReorderKind classify_xe_reorder()
   return ReorderKind::Generic;
 }
 
+// Round: rounding of the type conversion. round_to_nearest falls back to the generic dispatch
+// when no Xe_Reorder atom matches; any other style needs an Xe_Reorder specialization for it.
 template <class SType, class DType,
+          cutlass::FloatRoundStyle Round = cutlass::FloatRoundStyle::round_to_nearest,
           class SLayout, class DLayout>
 auto choose_xe_reorder_impl(SLayout const& slayout,   // (src thr, src val) -> coord
                             DLayout const& dlayout) { // (dst thr, dst val) -> coord
@@ -126,7 +135,12 @@ auto choose_xe_reorder_impl(SLayout const& slayout,   // (src thr, src val) -> c
   constexpr auto DV = 32 / sizeof_bits_v<DType>;  // dst elements per 32-bit channel
   constexpr auto rclass = classify_xe_reorder<SV, DV, decltype(rlayout)>();
 
-  if constexpr (has_xe_optimized_reorder<rclass, SType, DType>())
+  if constexpr (Round != cutlass::FloatRoundStyle::round_to_nearest) {
+    static_assert(has_xe_optimized_reorder<rclass, SType, DType, Round>(),
+                  "this rounding style has no Xe_Reorder atom for these types and layouts");
+    return Xe_Reorder<rclass, SType, DType, Round>{};
+  }
+  else if constexpr (has_xe_optimized_reorder<rclass, SType, DType>())
     return Xe_Reorder<rclass, SType, DType>{};
   else if constexpr (rclass == ReorderKind::UU_Universal)
     return Universal_Reorder_UU<SType, DType>{};

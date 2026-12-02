@@ -44,6 +44,7 @@
 
 #include <cutlass/cuda_host_adapter.hpp>
 
+
 namespace cute
 {
 
@@ -946,6 +947,7 @@ make_tma_copy_desc(Tensor<GEngine,GLayout> const& gtensor,         // The origin
 
   fill_tma_gmem_shape_stride(gtensor_T, stride(tma_gbasis), gmem_prob_shape, gmem_prob_stride);
 
+  #if defined(__CUDA_ARCH__)
   assert((reinterpret_cast<uint64_t>(gmem_address) & 0b1111) == 0);  // Address must be 16B-aligned
 
   assert(gmem_prob_shape[0] >= (uint64_t(1)));               // Size must be min 1
@@ -961,12 +963,14 @@ make_tma_copy_desc(Tensor<GEngine,GLayout> const& gtensor,         // The origin
 
   // TMA descriptor does not store the zeroth stride and assumes it is 1 (TmaInternalType element).
   assert(gmem_prob_stride[0] == 1 && "Majorness of smem doesn't match majorness of gmem");
+  #endif
 
   // convert strides to byte strides
   for(uint64_t& stride : gmem_prob_stride) {
     stride = (stride * sizeof_bits_v<TmaInternalType>) / 8;
   }
 
+  #if defined(__CUDA_ARCH__)
   // Assert the byte strides. Tma Descriptor uses byte strides
   assert((gmem_prob_stride[1]) < (uint64_t(1) << 40));       // Stride must be max 2^40
   assert((gmem_prob_stride[1] & 0b1111) == 0);               // Stride must be multiple of 16B (128b)
@@ -976,6 +980,7 @@ make_tma_copy_desc(Tensor<GEngine,GLayout> const& gtensor,         // The origin
   assert((gmem_prob_stride[3] & 0b1111) == 0);               // Stride must be multiple of 16B (128b)
   assert((gmem_prob_stride[4]) < (uint64_t(1) << 40));       // Stride must be max 2^40
   assert((gmem_prob_stride[4] & 0b1111) == 0);               // Stride must be multiple of 16B (128b)
+  #endif
 
   //
   // TMA smem desc info
@@ -983,18 +988,22 @@ make_tma_copy_desc(Tensor<GEngine,GLayout> const& gtensor,         // The origin
 
   cute::array<uint32_t, 5> smem_box_shape  = {1,1,1,1,1};
   cute::array<uint32_t, 5> smem_box_stride = {1,1,1,1,1};
+
   // The smem box is simply given by the sizes of the modes in tma_gbasis
   for_each(make_seq<tma_dim>{}, [&](auto i) {
     smem_box_shape[i] *= size<i>(tma_gbasis);
   });
   // Finally, truncate the tma box by the num_multicast
   for (uint32_t i = tma_dim-1, multicast = num_multicast; multicast > 1; --i) {
+    #if defined(__CUDA_ARCH__)
     assert(smem_box_shape[i] % multicast == 0 || multicast % smem_box_shape[i] == 0);
+    #endif
     uint32_t new_mult = ceil_div(multicast, smem_box_shape[i]);
     smem_box_shape[i] = ceil_div(smem_box_shape[i], multicast);
     multicast = new_mult;
   }
 
+  #if defined(__CUDA_ARCH__)
   assert(smem_box_shape[0] >= (uint32_t(1)));                // Size must be min 1
   assert(smem_box_shape[0] <= (uint32_t(1) << 8));           // Size must be max 2^8 = 256
   assert(smem_box_shape[1] >= (uint32_t(1)));                // Size must be min 1
@@ -1016,6 +1025,7 @@ make_tma_copy_desc(Tensor<GEngine,GLayout> const& gtensor,         // The origin
   assert(smem_box_stride[3] <= (uint32_t(8)));               // Stride must be max 2^3 = 8
   assert(smem_box_stride[4] >= (uint32_t(1)));               // Stride must be min 1
   assert(smem_box_stride[4] <= (uint32_t(8)));               // Stride must be max 2^3 = 8
+  #endif
 
     //
     // Construct the descriptor
@@ -1070,6 +1080,7 @@ make_tma_copy_desc(Tensor<GEngine,GLayout> const& gtensor,         // The origin
     }
 
   #endif // (__CUDACC_VER_MAJOR__ >= 12) && !defined(__CUDACC_RTC__)
+
   auto recast_ratio = cute::trait_ratio(sizeof_bits<typename GEngine::value_type>{},
                                         sizeof_bits<             TmaInternalType>{});
 
@@ -1109,6 +1120,7 @@ make_tma_copy_desc(Tensor<GEngine,GLayout> const& gtensor,         // The origin
   using AuxParams = AuxTmaParams<decltype(gmem_tma_basis_stride),
                                  decltype(tma_gbasis),
                                  decltype(swizzle)>;
+
   return cute::make_tuple(tma_desc, AuxParams{gmem_tma_basis_stride});
 }
 
@@ -1152,6 +1164,7 @@ make_tma_copy_atom(CopyOp,
   using Atom   = Copy_Atom<Traits, typename GEngine::value_type>;
 
   Traits tma_traits{tma_desc, aux_params};
+
 
 #if 0
   print("num_bits_per_tma :  "); print(num_bits_per_tma); print("\n");

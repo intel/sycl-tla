@@ -51,11 +51,19 @@ import cutlass_cppgen
 from cutlass_cppgen import CACHE_FILE, CUTLASS_PATH, cuda_install_path, logger
 from cutlass_cppgen.backend.gemm_operation import GemmOperationUniversal
 from cutlass_cppgen.backend.library import ApiVersion
-from cutlass_cppgen.backend.utils.device import device_cc
+from cutlass_cppgen.backend.utils.device import device_cc, sycl_target_is_cri
 from cutlass_library.arch_constants import ( INTEL_XE12, INTEL_XE20)
 
 IncludeTemplate = r"""#include "${include}"
 """
+
+
+def create_kernel_bundle_from_spirv(queue, spirv_image):
+    # dpctl.compiler replaced dpctl.program in dpctl 0.23.0dev1, which needs a
+    # newer DPC++ than 2025.3; fall back to dpctl.program on older dpctl.
+    if hasattr(dpctl, "compiler"):
+        return dpctl.compiler.create_kernel_bundle_from_spirv(queue, spirv_image)
+    return dpctl.program.create_program_from_spirv(queue, spirv_image)
 
 
 def compile_with_nvcc(cmd, source, error_file):
@@ -83,12 +91,13 @@ class CompilationOptions:
     Compilation options.
     """
 
-    def __init__(self, flags, arch, include_paths=[], for_sycl=False):
+    def __init__(self, flags, arch, include_paths=[], for_sycl=False, device_flag=None):
         self.includes = []
         self.include_paths = include_paths
         self.flags = flags
         self.arch = arch
         self.for_sycl = for_sycl
+        self.device_flag = device_flag
 
     def _encode(self):
         opts = []
@@ -109,6 +118,10 @@ class CompilationOptions:
                arch_flag += "a"
 
         opts.append(arch_flag)
+        if self.device_flag:
+            if self.for_sycl:
+                opts.append("-Xs")
+            opts.append(self.device_flag)
 
         return opts
 
@@ -164,15 +177,13 @@ class ArtifactManager:
             "--expt-relaxed-constexpr",
             "-Xcudafe --diag_suppress=esa_on_defaulted_function_ignored",
         ]
-        # TODO(Codeplay): remove CUTLASS_SYCL_BUILTIN_ENABLE when the spirv functions are available for PVC
         self._dpcpp_compile_options = ["-fsycl", "-std=c++17",
                                        "-DCUTLASS_ENABLE_SYCL",
                                        "-fsycl-rtc-mode",
                                        "-DSYCL_INTEL_TARGET",
-                                       "-DCUTLASS_SYCL_BUILTIN_ENABLE",
                                        "-shared", "-fPIC",
                                        "-fno-sycl-dead-args-optimization",
-                                       "-Xspirv-translator -spirv-ext=+SPV_INTEL_split_barrier",
+                                       "-Xspirv-translator", "-spirv-ext=+SPV_INTEL_split_barrier",
                                        "-fno-sycl-instrument-device-code",
                                        "-fsycl-range-rounding=disable"]
         try:
@@ -230,7 +241,7 @@ class ArtifactManager:
             op_attr = json.loads(op_attr)
             if self._is_sycl():
                 q = dpctl.SyclQueue(cutlass_cppgen.sycl_device())
-                module = dpctl.program.create_program_from_spirv(
+                module = create_kernel_bundle_from_spirv(
                     q, cubin_image)
                 kernel = module.get_sycl_kernel(f"__sycl_kernel_{operation_name}")
             else:
@@ -370,15 +381,11 @@ class ArtifactManager:
                     file.write(source_buffer_device)
 
                 # Compile with DPC++
-                cmd_template = "icpx ${options} ${srcfile} -o ${outfile} -fsycl-dump-device-code=${tmpdir}"
-                values = {
-                    "options": compilation_options.get_str(),
-                    "srcfile": temp_cpp.name,
-                    "outfile": ignore_out.name,
-                    "tmpdir": temp_dump_dir
-                }
-                cmd = SubstituteTemplate(cmd_template, values)
-                compile_with_nvcc(cmd.split(" "), source_buffer_device,
+                cmd = ["icpx"]
+                cmd.extend(compilation_options._encode())
+                cmd.extend([temp_cpp.name, "-o", ignore_out.name,
+                            f"-fsycl-dump-device-code={temp_dump_dir}"])
+                compile_with_nvcc(cmd, source_buffer_device,
                                   "./cutlass_python_compilation_device_error.txt")
 
                 # Find SPIR-V device code in temporary directory
@@ -395,7 +402,7 @@ class ArtifactManager:
                 for f in spv_files:
                     with open(f, "rb") as spirv_file:
                         spirv_image = spirv_file.read()
-                        program = dpctl.program.create_program_from_spirv(
+                        program = create_kernel_bundle_from_spirv(
                             q, spirv_image)
                         if not program.has_sycl_kernel(op_name):
                             continue
@@ -455,7 +462,7 @@ class ArtifactManager:
             cmd.append("icpx")
             # Clang does not support "-fpermissive"
             cmd.extend(["-fsycl", "-w", "-fPIC"])
-            cmd.extend(host_compilation_options.get_str().split(" "))
+            cmd.extend(host_compilation_options._encode())
             cmd.extend(["-shared", "-o", temp_dst.name, temp_src.name])
 
         # Comile and load the library
@@ -475,6 +482,8 @@ class ArtifactManager:
             CUTLASS_PATH + "/python/cutlass/cpp/include",
         ]
 
+        device_flag = None
+        target_flags = []
         if not self._is_sycl():
             include_paths.append(cuda_install_path() + "/include")
 
@@ -488,22 +497,33 @@ class ArtifactManager:
             if cc == 12:
                 arch = "intel_gpu_pvc"
             elif cc == 20:
-                arch = "intel_gpu_bmg_g21,intel_gpu_bmg_g31"
+                # Multi target case i.e G21, G31
+                arch = "spir64_gen"
+                device_flag = "-device bmg-g21,bmg-g31"
             else:
-                arch = "intel_gpu_bmg_g21"  
+                arch = "intel_gpu_bmg_g21"
+
+            flags = ["-std=c++17", "-DCUTLASS_ENABLE_SYCL", "-DSYCL_INTEL_TARGET"]
+            if cc == 20 and sycl_target_is_cri():
+                arch = "spir64_gen"
+                device_flag = "-device cri"
+                target_flags = ["-D__SYCL_TARGET_INTEL_GPU_CRI__"]
             host_compile_options = CompilationOptions(
-                ["-std=c++17", "-DCUTLASS_ENABLE_SYCL", "-DSYCL_INTEL_TARGET"],
-                arch, include_paths, True)
+                flags + target_flags,
+                arch, include_paths, True, device_flag)
 
         if compile_options is None:
             compile_options = CompilationOptions(
-                self.default_compile_options, arch, include_paths, self._is_sycl())
+                self.default_compile_options + target_flags,
+                arch, include_paths, self._is_sycl(), device_flag)
+        # BMG and CRI share cc 20, so the target-specific options must be part of the key.
+        options_key = compile_options.get_str() + host_compile_options.get_str()
         # save the cubin
         operation_key = []
         operation_list = []
         for operation in operations:
             # step 1: get kernel string as key
-            key = operation.rt_module.emit() + operation.procedural_name() + self.backend
+            key = operation.rt_module.emit() + operation.procedural_name() + self.backend + options_key
             # step 1: check if the operation is in cache
             compiled_kernel = self.compiled_cache_device.get(key)
 
@@ -531,7 +551,7 @@ class ArtifactManager:
                 if cubin_image is None:
                     raise RuntimeError("SYCL compilation failed, see debug log")
                 q = dpctl.SyclQueue(cutlass_cppgen.sycl_device())
-                program = dpctl.program.create_program_from_spirv(
+                program = create_kernel_bundle_from_spirv(
                     q, cubin_image)
             else:
                 err, module = cuda.cuModuleLoadData(cubin_image)
