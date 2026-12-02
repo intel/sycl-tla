@@ -76,7 +76,7 @@ endif()
 # Use the SYCL target passed via -DDPCPP_SYCL_TARGET as the default benchmark
 # name, so benchmark output is tagged with the target without needing --bm_name.
 target_compile_definitions(cutlass_benchmarks_gemm_sycl
-    PRIVATE CUTLASS_BENCHMARK_SYCL_TARGET="${DPCPP_SYCL_TARGET}")
+    PRIVATE CUTLASS_BENCHMARK_SYCL_TARGET=${DPCPP_SYCL_TARGET})
 # Keep the API target name used by benchmark configs and external runners while
 # retaining the suite's existing SYCL target name internally.
 add_custom_target(cutlass_benchmarks_gemm_api
