@@ -36,6 +36,7 @@
 #include "flash_attention_v2/utils/mha_varlen.hpp"
 #include "flash_attention_v2/kernel/mha_fwd_kernel.hpp"
 #include "flash_attention_v2/kernel/mha_fwd_tile_scheduler.hpp"
+#include "flash_attention_v2/device/mha_fwd_dispatch.hpp"
 #include "cutlass/util/GPU_Clock.hpp"
 #include "cutlass/util/sycl_event_manager.hpp"
 #include <cute/tensor.hpp>
@@ -952,14 +953,14 @@ template <class FMHAConfiguration> struct BenchmarkRunnerFMHA {
   }
 
   template <class Kernel>
-  static void launch_kernel(typename Kernel::Params params) {
+  static void launch_kernel(typename Kernel::Params params, int min_smem_size = 0) {
     namespace syclex = sycl::ext::oneapi::experimental;
     namespace intelex = sycl::ext::intel::experimental;
     dim3 const block = Kernel::get_block_shape();
     dim3 const grid = Kernel::get_grid_shape(params);
 
     // configure smem size and carveout
-    int smem_size = Kernel::SharedStorageSize;
+    int smem_size = std::max<int>(Kernel::SharedStorageSize, min_smem_size);
 
     const auto sycl_block = compat::dim3(block.x, block.y, block.z);
     const auto sycl_grid = compat::dim3(grid.x, grid.y, grid.z);
@@ -986,10 +987,10 @@ template <class FMHAConfiguration> struct BenchmarkRunnerFMHA {
   }
 
   static void run(typename FMHAKernel::Params params) {
-    launch_kernel<FMHAKernel>(params);
+    launch_kernel<FMHAKernel>(params, params.kernel.smem_size);
     if constexpr (!is_same_v<ReductionKernel, void>) {
       if (ReductionKernel::requires_reduction(params)) {
-        compat::wait();
+        // The in-order queue orders the reduction after the attention kernel.
         auto reduce_params = ReductionKernel::to_underlying_arguments(params);
         launch_kernel<typename ReductionKernel::Kernel>(reduce_params);
       }
@@ -1029,7 +1030,7 @@ template <class FMHAConfiguration> struct BenchmarkRunnerFMHA {
     block_descale.copy_from_host(descales, 3);
 
     auto make_arguments = [&]() {
-      return typename FMHAKernel::Arguments{
+      typename FMHAKernel::Arguments args{
         {
           problem_size,
           block_Q.get(), stride_Q,
@@ -1051,6 +1052,30 @@ template <class FMHAConfiguration> struct BenchmarkRunnerFMHA {
         {},
         hw_info
       };
+      // Match the library launcher: shape-based split count, and one work-group per XeCore for long-cache GQA decode.
+      if constexpr (Persistent && !isVarLen) {
+        args.saturation_cores_hint = MHA_NAMESPACE::kernel::estimate_saturation_cores_for_shape(
+            options.batch, options.num_heads_kv, options.seq_len_qo, options.seq_len_kv,
+            options.seq_len_kv_cache, int(get<1>(typename CollectiveMainloop::TileShapeQK{})),
+            options.num_heads_q);
+      }
+#if (SYCL_INTEL_TARGET == 35)
+      if constexpr (!isVarLen && PacksGqa && CollectiveMainloop::BLK_Q <= 16) {
+        bool const step_32kb = CollectiveMainloop::BLK_K * options.head_size_qk * sizeof_bits_v<ElementK> / 8 >= 32 * 1024;
+        int const kv_len_total = options.seq_len_kv + options.seq_len_kv_cache;
+        bool const long_enough_for_cap = (sizeof_bits_v<ElementK> == 8 && !BlockScale)
+            ? (kv_len_total > 4096)
+            : true;
+        bool const one_wg_grid =
+            MHA_NAMESPACE::device::detail::fmha_decode_one_wg_per_xecore(
+                options.batch, options.num_heads_kv, kv_len_total) ||
+            (kv_len_total > 4096 && options.batch * options.num_heads_kv >= 64);
+        if (options.head_size_qk == 128 && step_32kb && long_enough_for_cap && one_wg_grid) {
+          args.kernel.smem_size = 256 * 1024;
+        }
+      }
+#endif
+      return args;
     };
 
     typename FMHAKernel::Arguments arguments = make_arguments();
