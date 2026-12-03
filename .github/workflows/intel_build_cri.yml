@@ -31,32 +31,39 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@a5ac7e51b41094c92402da3b24376905380afc29 # v4.1.6
 
-      - name: Install oneAPI DPC++/C++ compiler and Intel GPU offline compiler
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gpg-agent wget software-properties-common cmake ninja-build
-          wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
-            | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg > /dev/null
-          echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
-            | sudo tee /etc/apt/sources.list.d/oneAPI.list
-          # ocloc (used by icpx for ahead-of-time GPU compilation) from the same PPA as the other Intel workflows
-          sudo add-apt-repository -y ppa:kobuk-team/intel-graphics
-          sudo apt-get update
-          sudo apt-get install -y intel-oneapi-compiler-dpcpp-cpp intel-ocloc
+      # Same installation as the BMG job in intel_test_reusable.yml; this workflow only builds.
+      - name: Install Intel graphics drivers
+        uses: ./.github/actions/install-intel-graphics
+        with:
+          GPU: BMG
+          IGC: ROLLING
 
-      - name: Show toolchain
+      - name: Install DPC++
+        uses: ./.github/actions/install-dpcpp
+        with:
+          DPCPP_RELEASE: RELEASE
+          GPU: BMG
+          IGC: ROLLING
+
+      - name: Setup environment
         shell: bash
         run: |
-          source /opt/intel/oneapi/setvars.sh
-          which icpx ocloc
-          icpx --version
+          if ! command -v cmake &> /dev/null || ! command -v ninja &> /dev/null; then
+            echo "Installing cmake and/or ninja..."
+            sudo apt update
+            sudo apt install -y cmake ninja-build
+          else
+            echo "cmake and ninja already available"
+          fi
+          . setvars.sh
+          env >> $GITHUB_ENV
+          which $CXX ocloc
+          $CXX --version
           dpkg -l intel-ocloc | tail -1
 
       - name: Configure
         shell: bash
         run: |
-          source /opt/intel/oneapi/setvars.sh
           cmake -S . -B build -G Ninja \
             -DCUTLASS_ENABLE_SYCL=ON \
             -DCUTLASS_ENABLE_BENCHMARKS=ON \
@@ -72,10 +79,11 @@ jobs:
       - name: Build 00_bmg_gemm
         shell: bash
         run: |
-          source /opt/intel/oneapi/setvars.sh
           cmake --build build --target 00_bmg_gemm
 
       - name: Cleanup
         if: always()
         shell: bash
-        run: rm -rf build
+        run: |
+          rm -f setvars.sh
+          rm -rf build
