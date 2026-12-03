@@ -1,0 +1,81 @@
+name: "SYCL Intel CRI Build"
+
+# Compile-only check that SYCL*TLA still builds for the CRI target
+# (DPCPP_SYCL_TARGET=intel_gpu_cri) with the public oneAPI DPC++/C++ compiler.
+# Ahead-of-time compilation needs no GPU, so this runs on a GitHub-hosted runner.
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  merge_group:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-cri:
+    name: Build 00_bmg_gemm for CRI (intel_gpu_cri, compile only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@a5ac7e51b41094c92402da3b24376905380afc29 # v4.1.6
+
+      - name: Install oneAPI DPC++/C++ compiler and Intel GPU offline compiler
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gpg-agent wget software-properties-common cmake ninja-build
+          wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+            | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg > /dev/null
+          echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
+            | sudo tee /etc/apt/sources.list.d/oneAPI.list
+          # ocloc (used by icpx for ahead-of-time GPU compilation) from the same PPA as the other Intel workflows
+          sudo add-apt-repository -y ppa:kobuk-team/intel-graphics
+          sudo apt-get update
+          sudo apt-get install -y intel-oneapi-compiler-dpcpp-cpp intel-ocloc
+
+      - name: Show toolchain
+        shell: bash
+        run: |
+          source /opt/intel/oneapi/setvars.sh
+          which icpx ocloc
+          icpx --version
+          dpkg -l intel-ocloc | tail -1
+
+      - name: Configure
+        shell: bash
+        run: |
+          source /opt/intel/oneapi/setvars.sh
+          cmake -S . -B build -G Ninja \
+            -DCUTLASS_ENABLE_SYCL=ON \
+            -DCUTLASS_ENABLE_BENCHMARKS=ON \
+            -DCUTLASS_ENABLE_GTEST_UNIT_TESTS=ON \
+            -DDPCPP_SYCL_TARGET=intel_gpu_cri \
+            -DCMAKE_CXX_COMPILER=icpx \
+            -DCMAKE_C_COMPILER=icx \
+            -DCUTLASS_LIBRARY_XE20=OFF \
+            -DCUTLASS_SYCL_PROFILING_ENABLED=ON \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+
+      - name: Build 00_bmg_gemm
+        shell: bash
+        run: |
+          source /opt/intel/oneapi/setvars.sh
+          cmake --build build --target 00_bmg_gemm
+
+      - name: Cleanup
+        if: always()
+        shell: bash
+        run: rm -rf build
