@@ -32,7 +32,10 @@ jobs:
         uses: actions/checkout@a5ac7e51b41094c92402da3b24376905380afc29 # v4.1.6
 
       # Same installation as the BMG job in intel_test_reusable.yml; this workflow only builds.
+      # Driver installation is skipped for now: the BMG runner already has the drivers and ocloc.
+      # To enable it later, remove the `if: false` line below.
       - name: Install Intel graphics drivers
+        if: false
         uses: ./.github/actions/install-intel-graphics
         with:
           GPU: BMG
