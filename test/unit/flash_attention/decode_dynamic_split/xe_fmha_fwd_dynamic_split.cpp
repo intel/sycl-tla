@@ -131,6 +131,10 @@ TEST(XE_FMHA_Fwd_DynamicPartitions, SchedulerUsesDynamicPartitionCount) {
   EXPECT_EQ(partition, num_partitions - 1);
 }
 
+// Explicit kernel name at namespace scope: a host compiler other than clang
+// (-fsycl-host-compiler) needs kernel names forward declarable at namespace scope.
+template <int TileCols> class ReductionKernelName;
+
 namespace {
 
 template <int TileCols>
@@ -248,7 +252,7 @@ void check_reduction(int num_partitions) {
   ASSERT_TRUE(Reduction::requires_reduction(fmha_params));
 
   auto params = Reduction::to_underlying_arguments(fmha_params);
-  launch<reduction_kernel<Reduction>>(
+  launch<reduction_kernel<Reduction>, ReductionKernelName<TileCols>>(
       launch_policy{Reduction::get_grid_shape(params), Reduction::get_block_shape(),
                     kernel_properties{sycl::ext::oneapi::experimental::sub_group_size<cute::intel::sg_size>}},
       params);

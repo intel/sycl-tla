@@ -75,15 +75,16 @@ void gemm_packed(int M, int N, int K, int L, float alpha, float beta,
                 is_row_or_column_major_v<LayoutC> && is_row_or_column_major_v<LayoutD>,
                 "gemm_packed handles RowMajor and ColumnMajor operands");
 
-  constexpr int TILE = 64;   // output tile per work-group
-  constexpr int BK   = 16;   // K slice staged through SLM per step
-  constexpr int WG   = 16;   // work-group is WG x WG, each work-item owns a (TILE/WG)^2 block
-  constexpr int RT   = TILE / WG;
+  // static: never captured, so a g++ host pass and the device pass agree on the kernel lambda layout.
+  static constexpr int TILE = 64;   // output tile per work-group
+  static constexpr int BK   = 16;   // K slice staged through SLM per step
+  static constexpr int WG   = 16;   // work-group is WG x WG, each work-item owns a (TILE/WG)^2 block
+  static constexpr int RT   = TILE / WG;
 
-  constexpr bool a_row = std::is_same_v<LayoutA, cutlass::layout::RowMajor>;
-  constexpr bool b_row = std::is_same_v<LayoutB, cutlass::layout::RowMajor>;
-  constexpr bool c_row = std::is_same_v<LayoutC, cutlass::layout::RowMajor>;
-  constexpr bool d_row = std::is_same_v<LayoutD, cutlass::layout::RowMajor>;
+  static constexpr bool a_row = std::is_same_v<LayoutA, cutlass::layout::RowMajor>;
+  static constexpr bool b_row = std::is_same_v<LayoutB, cutlass::layout::RowMajor>;
+  static constexpr bool c_row = std::is_same_v<LayoutC, cutlass::layout::RowMajor>;
+  static constexpr bool d_row = std::is_same_v<LayoutD, cutlass::layout::RowMajor>;
 
   // LayoutX::packed({rows, cols}) leading dimensions, spelled out for the two layouts handled.
   std::size_t const lda = a_row ? K : M;
@@ -137,7 +138,7 @@ void gemm_packed(int M, int N, int K, int L, float alpha, float beta,
               ? static_cast<float>(Bl[b_row ? std::size_t(gk) * ldb + gn_ : std::size_t(gn_) * ldb + gk])
               : 0.f;
         }
-        it.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(it.get_group());
 
         for (int kk = 0; kk < BK; ++kk) {
           float a[RT], b[RT];
@@ -153,7 +154,7 @@ void gemm_packed(int M, int N, int K, int L, float alpha, float beta,
             }
           }
         }
-        it.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(it.get_group());
       }
 
       for (int i = 0; i < RT; ++i) {

@@ -45,6 +45,16 @@
 // Kernel launch property requesting N GRF registers per work-item (256 or 512).
 #define MHA_GRF_SIZE(N)  sycl::ext::intel::experimental::grf_size<N>
 
+// Optimizer hint that `cond` holds; a no-op on host compilers without __builtin_assume (e.g. g++).
+#if defined(__has_builtin)
+#  if __has_builtin(__builtin_assume)
+#    define MHA_ASSUME(cond) __builtin_assume(cond)
+#  endif
+#endif
+#ifndef MHA_ASSUME
+#  define MHA_ASSUME(cond) ((void)0)
+#endif
+
 #include <cstddef>
 #include <new>
 #include <optional>

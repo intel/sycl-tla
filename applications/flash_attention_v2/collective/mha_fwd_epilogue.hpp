@@ -592,7 +592,7 @@ public:
     } else {
       /* Identify A tile ID and k block for this subgroup. */
       int sg_thr_id = assert_uniform(thr_id);
-      __builtin_assume(sg_thr_id >= 0);
+      MHA_ASSUME(sg_thr_id >= 0);
       auto thr_vak = group<1,3>(TiledMMAPV{}.get_thr_layout_vmnk()).get_flat_coord(sg_thr_id);
       auto a_tile = get<1>(thr_vak);
       auto k_blk = get<2>(thr_vak);

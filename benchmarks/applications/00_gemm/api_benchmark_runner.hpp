@@ -99,14 +99,17 @@ using namespace cute;
 
 // The default benchmark name is the SYCL target passed to CMake via
 // -DDPCPP_SYCL_TARGET. Falls back to "GEMM" when unset/empty.
+// Passed unquoted: the quotes of a string define do not survive -fsycl-host-compiler-options.
 #ifndef CUTLASS_BENCHMARK_SYCL_TARGET
-#define CUTLASS_BENCHMARK_SYCL_TARGET ""
+#define CUTLASS_BENCHMARK_SYCL_TARGET
 #endif
+#define CUTLASS_BENCHMARK_STRINGIFY_(...) #__VA_ARGS__
+#define CUTLASS_BENCHMARK_STRINGIFY(...) CUTLASS_BENCHMARK_STRINGIFY_(__VA_ARGS__)
 
 namespace cutlass::benchmark {
 
 static inline std::string default_bm_name() {
-  std::string const target = CUTLASS_BENCHMARK_SYCL_TARGET;
+  std::string const target = CUTLASS_BENCHMARK_STRINGIFY(CUTLASS_BENCHMARK_SYCL_TARGET);
   return target.empty() ? std::string("GEMM") : target;
 }
 
