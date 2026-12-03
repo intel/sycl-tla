@@ -2,7 +2,7 @@ name: "SYCL Intel CRI Build"
 
 # Compile-only check that SYCL*TLA still builds for the CRI target
 # (DPCPP_SYCL_TARGET=intel_gpu_cri) with the public oneAPI DPC++/C++ compiler.
-# Ahead-of-time compilation needs no GPU, so this runs on a GitHub-hosted runner.
+# Build only: the binaries are compiled ahead of time for CRI and are not run.
 
 on:
   push:
@@ -22,7 +22,7 @@ concurrency:
 jobs:
   build-cri:
     name: Build 00_bmg_gemm for CRI (intel_gpu_cri, compile only)
-    runs-on: ubuntu-latest
+    runs-on: bmg
     timeout-minutes: 90
     permissions:
       contents: read
@@ -81,9 +81,21 @@ jobs:
         run: |
           cmake --build build --target 00_bmg_gemm
 
-      - name: Cleanup
+      # Same cleanup as intel_test_reusable.yml (RELEASE compiler), so the self-hosted runner is left clean.
+      - name: Cleanup DPC++
         if: always()
         shell: bash
         run: |
+          echo "Cleaning up DPC++ installation..."
+          DPCPP_PATH=$(eval echo ~/dpcpp)
+          if [ -d "$DPCPP_PATH" ]; then
+            echo "Removing DPCPP directory: $DPCPP_PATH"
+            sudo rm -rf "$DPCPP_PATH"
+          fi
+          echo "Removing OneAPI packages..."
+          sudo apt remove -y intel-oneapi-runtime-libs intel-oneapi-compiler-dpcpp-cpp || true
+          sudo rm -f /etc/apt/sources.list.d/oneAPI.list
+          sudo rm -f /usr/share/keyrings/oneapi-archive-keyring.gpg
           rm -f setvars.sh
-          rm -rf build
+          rm -rf build/ || true
+          echo "DPC++ cleanup completed"
