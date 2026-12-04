@@ -40,7 +40,8 @@
     This example makes use of BMGs subgroup cooperative 2d-block copy operations and DPAS instructions.
     To support more input shapes using these instructions, rows of the input/output matrices are padded
     to a multiple of 16 and each matrix in batch is padded to a multiple of 64, as required by these
-    instructions.
+    instructions. Padding cannot change a row's width, which these instructions need to be a multiple
+    of 4 bytes: K for A and N for B (an even K and N for bfloat16).
 
     The shapes of the A and B matrix are defined at runtime by `options.m`, `.n` and `.k`, and the
     batch size is defined by `options.l`. The tile shape, which defines how much work is executed by
@@ -297,6 +298,15 @@ struct ExampleRunner {
 
     size_t workspace_size = Gemm::get_workspace_size(arguments);
     cutlass::device_memory::allocation<uint8_t> workspace(workspace_size);
+
+    // A block 2D copy reads a row narrower than a multiple of 4 bytes as zeros on PVC, and padding
+    // cannot widen a row (A and B are row-major: A's rows hold K elements, B's hold N).
+    if ((options.k * sizeof(ElementA)) % 4 != 0 || (options.n * sizeof(ElementB)) % 4 != 0) {
+      std::cout << "Error: unsupported problem size " << options.m << 'x' << options.n << 'x' << options.k << 'x'
+                << options.l << ": the rows of A (k) and B (n) must be a multiple of 4 bytes for block 2D copies."
+                << std::endl;
+      return cutlass::Status::kErrorInvalidProblem;
+    }
 
     if (gemm_op.can_implement(arguments) != cutlass::Status::kSuccess) {
       std::cout << "Warning: Invalid problem size: "

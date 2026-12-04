@@ -15,7 +15,7 @@
 
 ## Goals
 
-The large-scale goal of this re-architecture is to improve CUTLASS performance and flexibility on pre-Xe4 GPUs. In more detail, we want to:
+The large-scale goal of this re-architecture is to improve CUTLASS performance and flexibility on Intel Xe GPUs. In more detail, we want to:
 
 * Rewrite MMA/copy atoms to accurately expose HW capabilities
   - Expose VNNI layouts for MMA B matrix and VNNI block 2D copies

@@ -78,16 +78,24 @@
 #include "cutlass/gemm/collective/sm120_mma_array_tma_blockwise_scaling.hpp"
 #endif // !defined(__CUDACC_RTC__)
 
-#if defined(SYCL_INTEL_TARGET)
+#if defined (SYCL_INTEL_TARGET)
 #include "cutlass/gemm/collective/xe_mma.hpp"
-#include "cutlass/gemm/collective/xe_mma_legacy.hpp"
+#include "cutlass/gemm/collective/legacy/xe_mma.hpp"
 #include "cutlass/gemm/collective/xe_array_mma.hpp"
-#include "cutlass/gemm/collective/xe_array_mma_legacy.hpp"
-#include "cutlass/gemm/collective/xe_array_mma_fp8_legacy.hpp"
+#include "cutlass/gemm/collective/legacy/xe_array_mma.hpp"
+#include "cutlass/gemm/collective/legacy/xe_array_mma_fp8.hpp"
+#include "cutlass/gemm/collective/legacy/xe_mma_mixed_input.hpp"
 #include "cutlass/gemm/collective/xe_mma_mixed_input.hpp"
+#include "cutlass/gemm/collective/legacy/xe_array_mma_mixed_input.hpp"
 #include "cutlass/gemm/collective/xe_array_mma_mixed_input.hpp"
+#include "cutlass/gemm/collective/legacy/xe_mma_w8a8.hpp"
 #include "cutlass/gemm/collective/xe_mma_w8a8.hpp"
-#include "cutlass/gemm/collective/xe_mma_fp8_scaling.hpp"
+#include "cutlass/gemm/collective/legacy/xe_mma_scaling_fp8.hpp"
+#include "cutlass/gemm/collective/xe_mma_scaling_fp8.hpp"
+#include "cutlass/gemm/collective/xe_mma_blockscaled_native.hpp"
+#include "cutlass/gemm/collective/xe_mma_blockscaled_fallback.hpp"
+#include "cutlass/gemm/collective/xe_array_mma_blockscaled_native.hpp"
+#include "cutlass/gemm/collective/xe_array_mma_blockscaled_fallback.hpp"
 #endif
 
 #if defined(CUTLASS_ENABLE_SYCL)

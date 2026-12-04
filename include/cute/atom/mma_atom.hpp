@@ -42,6 +42,19 @@ namespace cute {
 template <class... Args>
 struct MMA_Atom;
 
+namespace detail {
+
+// Detect whether an MMA_Traits carries the "without accumulation" (null-src0)
+// marker: an explicit trailing bool_constant<b> traits argument (added by the Xe
+// traits' without_acc()). Defaults to false for every other MMA.
+template <class Traits>
+struct mma_without_acc : cute::false_type {};
+
+template <class MMAOp, bool WithoutAcc>
+struct mma_without_acc<MMA_Traits<MMAOp, cute::bool_constant<WithoutAcc>>> : cute::bool_constant<WithoutAcc> {};
+
+} // end namespace detail
+
 template <class MMAOperation>
 struct MMA_Atom<MMAOperation> : MMA_Atom<MMA_Traits<MMAOperation>>
 {};
@@ -52,6 +65,12 @@ struct MMA_Atom<MMA_Traits<MMAOperation, Args...>>
 {
   using MMA_Op = MMAOperation;
   using Traits = MMA_Traits<MMAOperation, Args...>;
+
+  // "Without accumulation" (null-src0) property: elide the accumulator read for
+  // the first MMA in an accumulation chain. Available on every atom (false unless
+  // the traits opt in via a bool_constant<true> marker), so generic gemm can
+  // query it.
+  static constexpr bool kWithoutAcc = detail::mma_without_acc<Traits>::value;
 
   // Element value types from the MMA_Traits
   using ValTypeD = typename Traits::ValTypeD;
@@ -135,12 +154,19 @@ struct MMA_Atom<MMA_Traits<MMAOperation, Args...>>
     // Check that this tensor is likely already partitioned
     CUTE_STATIC_ASSERT_V(rank(ctensor) >= Int<3>{});  // VMN
     CUTE_STATIC_ASSERT_V(size<0>(ctensor) == size<1>(LayoutC_TV{}));
-    // C is a bit special because we are after accumulators here
-    // The input/output type doesn't have to match the accumulator type
-    //static_assert(std::is_same<ValTypeC, typename remove_cvref_t<CTensor>::value_type>::value, "Expecting ValTypeC type");
 
-    // We'll never base the accumulator layout on the input tensor layout, so just return a FrgTypeC tensor
-    return make_tensor<FrgTypeC>(shape(ctensor));
+    if constexpr (has_dereference<FrgTypeC>::value) {
+      // If the intended FrgTypeC is a view (of the current tensor), forward the whole
+      return make_tensor<FrgTypeC>(static_cast<CTensor&&>(ctensor));
+    } else {
+      // C is a bit special because we are after accumulators here
+      // The input/output type doesn't have to match the accumulator type
+      //static_assert(std::is_same<ValTypeC, typename remove_cvref_t<CTensor>::value_type>::value, "Expecting ValTypeC type");
+
+      // We'll never base the accumulator layout on the input tensor layout, so just return a FrgTypeC tensor
+      return make_tensor<FrgTypeC>(shape(ctensor));
+    }
+    CUTE_GCC_UNREACHABLE;
   }
 
   template <class ATensor>
@@ -850,6 +876,6 @@ print(ThrMMA<TiledMMA, ThrVMNK> const& thr_mma)
 
 #if defined(CUTLASS_ENABLE_SYCL)
 #include <cute/atom/mma_traits_xe.hpp>
-#include <cute/atom/mma_traits_xe_legacy.hpp>
+#include <cute/atom/legacy/mma_traits_xe.hpp>
 #endif
 ////////////////////////////////////////////////////////////////////////////////////////////////////

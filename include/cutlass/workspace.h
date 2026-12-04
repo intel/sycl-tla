@@ -99,7 +99,7 @@ zero_workspace(
 #if !defined(__CUDACC_RTC__)
 template <typename T>
 Status
-fill_workspace(void* workspace, T fill_value, size_t fill_count, cudaStream_t stream = nullptr, CudaHostAdapter *cuda_adapter = nullptr) {
+fill_workspace(void* workspace, T fill_value, size_t fill_count, cudaStream_t stream = nullptr, [[maybe_unused]] CudaHostAdapter *cuda_adapter = nullptr) {
   static_assert(sizeof(T) == 4 || sizeof(T) == 2 || sizeof(T) == 1, "Unsupported fill type");
   if (fill_count > 0) {
     if (workspace == nullptr) {
@@ -109,7 +109,10 @@ fill_workspace(void* workspace, T fill_value, size_t fill_count, cudaStream_t st
 
     CUTLASS_TRACE_HOST("  filling workspace");
 
-#if defined(CUTLASS_ENABLE_CUDA_HOST_ADAPTER) && CUTLASS_ENABLE_CUDA_HOST_ADAPTER
+#if defined (CUTLASS_ENABLE_SYCL)
+    auto q = stream ? *stream : compat::get_default_queue();
+    compat::fill_async(workspace, fill_value, fill_count, q);
+#elif defined(CUTLASS_ENABLE_CUDA_HOST_ADAPTER) && CUTLASS_ENABLE_CUDA_HOST_ADAPTER
     //
     // Use the cuda host adapter
     //

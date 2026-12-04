@@ -126,7 +126,6 @@ def valid_stage_count(
                 "result in compilation errors if the combination of tile shape, "
                 "stage count, and shared memory requirement of the epilogue exceeds "
                 "the available shared memory per SM.")
-    print(f"KernelCC: {kernel_cc}")
     if is_intel_xe_arch(kernel_cc):
         if (td.stages is None or td.stages == 0):
             # Support for Intel Xe GPUs currently does not allow explicit

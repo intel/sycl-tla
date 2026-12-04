@@ -27,4 +27,47 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-add_subdirectory(legacy)
+add_custom_target(cutlass_test_unit_flash_attention)
+add_custom_target(test_unit_flash_attention)
+
+add_subdirectory(decode_dynamic_split)
+add_subdirectory(api_dispatch)
+
+add_dependencies(
+  cutlass_test_unit_flash_attention
+  cutlass_test_unit_flash_attention_decode_dynamic_split_xe
+  cutlass_test_unit_flash_attention_api_dispatch_xe
+)
+add_dependencies(
+  test_unit_flash_attention
+  test_unit_flash_attention_decode_dynamic_split_xe
+  test_unit_flash_attention_api_dispatch_xe
+)
+
+# The decode varlen entry point and its data formats are Xe3p (CRI) only.
+if(SYCL_TARGET_INTEL_GPU_CRI)
+  add_subdirectory(decode_varlen)
+  add_dependencies(
+    cutlass_test_unit_flash_attention
+    cutlass_test_unit_flash_attention_decode_varlen_xe
+    cutlass_test_unit_flash_attention_decode_varlen_d256_xe
+    cutlass_test_unit_flash_attention_decode_varlen_mixed_xe
+  )
+  add_dependencies(
+    test_unit_flash_attention
+    test_unit_flash_attention_decode_varlen_xe
+    test_unit_flash_attention_decode_varlen_d256_xe
+    test_unit_flash_attention_decode_varlen_mixed_xe
+  )
+
+  # Full-FP8 prefill fast_exp check (fp8 e4m3 and e5m2).
+  add_subdirectory(fast_exp)
+  add_dependencies(
+    cutlass_test_unit_flash_attention
+    cutlass_test_unit_flash_attention_fast_exp_xe
+  )
+  add_dependencies(
+    test_unit_flash_attention
+    test_unit_flash_attention_fast_exp_xe
+  )
+endif()

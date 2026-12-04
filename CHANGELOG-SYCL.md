@@ -1,5 +1,30 @@
 # SYCL*TLA (previously referred to as cutlass-sycl) Changelog
 
+## [SYCL*TLA 0.9.5](https://github.com/intel/sycl-tla/releases/tag/v0.9.5) (2026-12-xx)
+### Enhancements
+- **Support CRI Platform**
+- **Use the latest dpctl release ([#853](https://github.com/intel/sycl-tla/pull/853))**
+- **Update dpctl.program namespace to dpctl.compiler ([#861](https://github.com/intel/sycl-tla/pull/861))**
+- **Allocate BMG CI jobs by memory ([#844](https://github.com/intel/sycl-tla/pull/844))**
+- **Remove duplicate CI jobs and assign build jobs ([#845](https://github.com/intel/sycl-tla/pull/845))**
+- **Increase CI timeout ([#843](https://github.com/intel/sycl-tla/pull/843))**
+- **Fix register spills in XeRowBroadcast/XeColBroadcast ([#815](https://github.com/intel/sycl-tla/pull/815))**
+- **Fix identity fast path double-rounding and add EpilogueTile divisibility guard ([#832](https://github.com/intel/sycl-tla/pull/832))**
+
+### Bug Fixes
+- **Fail the benchmark job when benchmarks fail ([#842](https://github.com/intel/sycl-tla/pull/842))**
+- **Fix EVT workflow on Ubuntu 26.04 runner ([#860](https://github.com/intel/sycl-tla/pull/860))**
+- **Fix Python Interface CI: pin dpctl and torch to match the 2025.3 SYCL runtime ([#862](https://github.com/intel/sycl-tla/pull/862))**
+- **Pin pytest for Inductor UTs and fix the dpctl.compiler failure in Python tests ([#863](https://github.com/intel/sycl-tla/pull/863))**
+- **Fix NumericConverter for SYCL device code (float→int32/int8/uint8) ([#817](https://github.com/intel/sycl-tla/pull/817))**
+- **Fix inductor UTs workflow ([#823](https://github.com/intel/sycl-tla/pull/823))**
+- **Fix BMG EVT workflow to run on any BMG runner ([#831](https://github.com/intel/sycl-tla/pull/831))**
+- **Fix bare ushort in host-context templates on Windows ([#835](https://github.com/intel/sycl-tla/pull/835))**
+- **Fix -Werror and g++ host build errors ([#865](https://github.com/intel/sycl-tla/pull/865))**
+
+### Documentation
+- **Clean up NV references, make public repo Intel-first ([#821](https://github.com/intel/sycl-tla/pull/821))**
+
 ## [SYCL*TLA 0.9.1](https://github.com/intel/sycl-tla/releases/tag/v0.9.1) (2026-06-11)
 ### Enhancements
 - **Support Stream-K GEMM ops in Python API ([#800](https://github.com/intel/sycl-tla/pull/800))**

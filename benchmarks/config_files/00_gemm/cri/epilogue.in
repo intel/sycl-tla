@@ -1,0 +1,39 @@
+#############################################################################
+### Activation-fused epilogue GEMM benchmarks (CRI)                       ###
+#############################################################################
+#
+# Sync from example 05_bmg_gemm_with_epilogues:
+#   05_bmg_gemm_with_epilogue_relu
+#   05_bmg_gemm_with_epilogue_silu
+#   05_bmg_gemm_with_epilogue_gelu
+#
+# These compute D = Act(alpha * (A * B) + beta * C) on a BF16 RowMajor GEMM,
+# using MainloopXeL1Staged + IntelXeGeneric epilogue, TileShape <256,256,32>.
+#
+# IMPORTANT: the generic benchmark verify() compares against a plain GEMM
+# reference and does NOT apply the activation function, so verify() would
+# (correctly) report a mismatch for these cases. Do NOT add them to any CI
+# input file.
+#
+# Compare against the upstream examples with matching problem sizes, e.g.:
+#   ./examples/sycl/05_bmg_gemm_with_epilogues/05_bmg_gemm_with_epilogue_relu --m=1024 --n=1024 --k=1024
+#   ./examples/sycl/05_bmg_gemm_with_epilogues/05_bmg_gemm_with_epilogue_silu --m=1024 --n=1024 --k=1024
+#   ./examples/sycl/05_bmg_gemm_with_epilogues/05_bmg_gemm_with_epilogue_gelu --m=1024 --n=1024 --k=1024
+
+# --- ReLU ---
+#GemmReLUBF16_RRR_WG256x256x32_SG32x64x32 --m=1024 --n=1024 --k=1024
+gemm_relu --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=512 --n=256 --k=1024
+#GemmReLUBF16_RRR_WG256x256x32_SG32x64x32 --m=512 --n=256 --k=2048
+#GemmReLUBF16_RRR_WG256x256x32_SG32x64x32 --m=512 --n=256 --k=4096
+
+# --- SiLU ---
+#GemmSiLUBF16_RRR_WG256x256x32_SG32x64x32 --m=1024 --n=1024 --k=1024
+gemm_silu --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=512 --n=256 --k=1024
+#GemmSiLUBF16_RRR_WG256x256x32_SG32x64x32 --m=512 --n=256 --k=2048
+#GemmSiLUBF16_RRR_WG256x256x32_SG32x64x32 --m=512 --n=256 --k=4096
+
+# --- GELU ---
+#GemmGELUBF16_RRR_WG256x256x32_SG32x64x32 --m=1024 --n=1024 --k=1024
+gemm_gelu --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=512 --n=256 --k=1024
+#GemmGELUBF16_RRR_WG256x256x32_SG32x64x32 --m=512 --n=256 --k=2048
+#GemmGELUBF16_RRR_WG256x256x32_SG32x64x32 --m=512 --n=256 --k=4096

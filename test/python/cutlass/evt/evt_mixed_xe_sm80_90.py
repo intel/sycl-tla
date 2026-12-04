@@ -36,15 +36,31 @@ Unittest for mixed types of nodes in SM90
 
 import logging
 import unittest
+from contextlib import contextmanager
 
 import cutlass_cppgen
 from cutlass_cppgen.backend import *
+from cutlass_cppgen.backend.evt.backend import xe12_nodes, xe20_nodes
 from cutlass_cppgen.epilogue import *
 from cutlass_cppgen.swizzle import ThreadblockSwizzleStreamK
 
 from utils.evt_testbed import EVTTestBed, EVTTestCaseBase
 
 cutlass_cppgen.set_log_level(logging.WARNING)
+
+
+@contextmanager
+def aux_block2d_copy():
+    """Generate XeAuxLoad/XeAuxStore with UseBlock2DCopy=true instead of the default scalar path."""
+    impls = (xe12_nodes.xe12AuxLoadImpl, xe12_nodes.xe12AuxStoreImpl,
+             xe20_nodes.xe20AuxLoadImpl, xe20_nodes.xe20AuxStoreImpl)
+    for impl in impls:
+        impl.use_block2d_copy = True
+    try:
+        yield
+    finally:
+        for impl in impls:
+            impl.use_block2d_copy = False
 
 
 @unittest.skipIf(device_cc() not in [12, 20, 80, 86, 89, 90], "This unittest is only supported on CC [12, 20, 80, 86, 89, 90]")
@@ -287,6 +303,18 @@ class TestEVTMixed(EVTTestCaseBase):
                 launcher.verify((m, n, k), input_keys, result_keys, l)
 
     def test_mixed_dag_no_batch(self):
+        self._check_mixed_dag_no_batch()
+
+    @unittest.skipIf(device_cc() not in [12, 20], "Block2D aux copies are Xe only")
+    def test_mixed_dag_no_batch_block2d(self):
+        """
+        Same DAG with Block2D aux load and store. Large EVT trees used to fail the IGC build with
+        "Constraints for inline assembly cannot be validated".
+        """
+        with aux_block2d_copy():
+            self._check_mixed_dag_no_batch()
+
+    def _check_mixed_dag_no_batch(self):
         def evt_mixed_dag_no_batch(accum, alpha, C, beta, aux, cbias, rbias):
             F = alpha * accum + (beta * C + aux)
             F_row_max = max(F, dim=[0, 1])

@@ -30,18 +30,26 @@
 if (CUTLASS_ENABLE_SYCL)
   message(STATUS "Building CuTE tutorial examples with SYCL")
 
+  set(SGEMM_ARGS "")
+  set(BMG_ARGS "")
+
   # Include quickstart examples subdirectory
   add_subdirectory(quickstart)
   # Include layout tutorial examples subdirectory
   add_subdirectory(layout)
+
   cutlass_example_add_executable(
     cute_tutorial_sgemm_1
     sgemm_1_sycl.cpp
+    TEST_COMMAND_OPTIONS
+    SGEMM_ARGS
   )
 
   cutlass_example_add_executable(
     cute_tutorial_sgemm_2
     sgemm_2_sycl.cpp
+    TEST_COMMAND_OPTIONS
+    SGEMM_ARGS
   )
 
   cutlass_example_add_executable(
@@ -56,32 +64,49 @@ if (CUTLASS_ENABLE_SYCL)
 
   if (SYCL_INTEL_TARGET)
     message(STATUS "Building CuTE examples for Intel GPU targets")
-    cutlass_example_add_executable(
-      cute_tutorial_bmg
-      bgemm_bmg_legacy.cpp
-    )
 
     cutlass_example_add_executable(
       cute_tutorial_xe_gemm
       xe_gemm.cpp
+      xe_gemm_cases_native.cpp
+      xe_gemm_cases_lowp.cpp
+      xe_gemm_cases_upconversion.cpp
+      TEST_COMMAND_OPTIONS
+      BMG_ARGS
     )
 
     cutlass_example_add_executable(
       cute_tutorial_xe_gemm_slm
       xe_gemm_slm.cpp
+      TEST_COMMAND_OPTIONS
+      BMG_ARGS
+    )
+
+    cutlass_example_add_executable(
+      cute_tutorial_xe_gemm_quantization
+      xe_gemm_quantization.cpp
+      TEST_COMMAND_OPTIONS
+      BMG_ARGS
     )
 
     cutlass_example_add_executable(
       cute_tutorial_xe_gemm_subgroup_specialization_slm
       xe_gemm_subgroup_specialization_slm.cpp
+      TEST_COMMAND_OPTIONS
+      BMG_ARGS
     )
 
     cutlass_example_add_executable(
       cute_tutorial_xe_two_gemm_fusion
       xe_two_gemm_fusion.cpp
+      TEST_COMMAND_OPTIONS
+      BMG_ARGS
     )
-  endif()
 
+    cutlass_set_test_cost(ctest_examples_cute_tutorial_xe_gemm 88)
+    cutlass_set_test_cost(ctest_examples_cute_tutorial_xe_gemm_subgroup_specialization_slm 42)
+    cutlass_set_test_cost(ctest_examples_cute_tutorial_xe_gemm_slm 40)
+  endif()
   if (SYCL_NVIDIA_TARGET)
     message(STATUS "Building CuTE examples for NVIDIA GPU targets with SYCL")
 
@@ -95,7 +120,6 @@ if (CUTLASS_ENABLE_SYCL)
       sgemm_sm80_sycl.cpp
     )
   endif()
-
 else()
   message(STATUS "CUTLASS_ENABLE_SYCL is OFF - CuTE tutorial examples will not be built")
   message(STATUS "Enable SYCL support to build CuTE tutorial examples")

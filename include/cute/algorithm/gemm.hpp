@@ -408,10 +408,20 @@ gemm(MMA_Atom<MMA>       const& mma,
   CUTE_STATIC_ASSERT_V(size<2>(A) == size<2>(B));  // AK == BK
   CUTE_STATIC_ASSERT_V(size<0>(C) == size<0>(D) && size<1>(C) == size<1>(D) && size<2>(C) == size<2>(D));
   auto K = size<2>(A);
-
-  CUTE_UNROLL
-  for (int k = 0; k < K; ++k) {
-    gemm(mma, D, A(_,_,k), B(_,_,k), C);
+  // When the MMA is "without accumulation", only the first inner-K uses null-src0
+  // so that D = A[0]*B[0]; subsequent iterations must accumulate (D += A[k]*B[k]).
+  if constexpr (MMA_Atom<MMA>::kWithoutAcc) {
+    gemm(mma, D, A(_,_,0), B(_,_,0), C);
+    auto acc_mma = mma.with_acc();
+    CUTE_UNROLL
+    for (int k = 1; k < K; ++k) {
+      gemm(acc_mma, D, A(_,_,k), B(_,_,k), C);
+    }
+  } else {
+    CUTE_UNROLL
+    for (int k = 0; k < K; ++k) {
+      gemm(mma, D, A(_,_,k), B(_,_,k), C);
+    }
   }
 }
 
@@ -487,13 +497,26 @@ gemm(MMA_Atom<MMA>       const& mma,
 
   auto K = size<2>(A);
 
-  CUTE_UNROLL
-  for (int k = 0; k < K; ++k)
-  {
-    copy(A(_,_,k), rA(_,_,k));
-    copy(B(_,_,k), rB(_,_,k));
-    // Thread-level register gemm for k
-    gemm(mma, D, rA(_,_,k), rB(_,_,k), C);
+  // When the MMA is "without accumulation", only the first inner-K uses null-src0
+  // so that D = A[0]*B[0]; subsequent iterations must accumulate (D += A[k]*B[k]).
+  if constexpr (MMA_Atom<MMA>::kWithoutAcc) {
+    copy(A(_,_,0), rA(_,_,0));
+    copy(B(_,_,0), rB(_,_,0));
+    gemm(mma, D, rA(_,_,0), rB(_,_,0), C);
+    auto acc_mma = mma.with_acc();
+    CUTE_UNROLL
+    for (int k = 1; k < K; ++k) {
+      copy(A(_,_,k), rA(_,_,k));
+      copy(B(_,_,k), rB(_,_,k));
+      gemm(acc_mma, D, rA(_,_,k), rB(_,_,k), C);
+    }
+  } else {
+    CUTE_UNROLL
+    for (int k = 0; k < K; ++k) {
+      copy(A(_,_,k), rA(_,_,k));
+      copy(B(_,_,k), rB(_,_,k));
+      gemm(mma, D, rA(_,_,k), rB(_,_,k), C);
+    }
   }
 }
 

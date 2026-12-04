@@ -213,9 +213,8 @@ struct TiledCopy : Copy_Atom
   CUTE_HOST_DEVICE
   auto
   with(TraitsArgs&&... args) const {
-    TiledCopy result;
-    static_cast<Copy_Atom&>(result) = Copy_Atom::with(static_cast<TraitsArgs&&>(args)...);
-    return result;
+    auto new_atom = Copy_Atom::with(static_cast<TraitsArgs&&>(args)...);
+    return TiledCopy<decltype(new_atom), LayoutCopy_TV, ShapeTiler_MN>{new_atom};
   }
 
   // Tile a tensor or a layout from shape
@@ -772,7 +771,7 @@ print(ThrCopy<TiledCopy, ThrIdx> const& thr_copy)
 #if defined(SYCL_INTEL_TARGET)
 #include <cute/atom/copy_traits_xe.hpp>
 #include <cute/atom/copy_traits_xe_2d.hpp>
-#include <cute/atom/copy_traits_xe_legacy.hpp>
+#include <cute/atom/legacy/copy_traits_xe.hpp>
 #endif
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

@@ -1,0 +1,66 @@
+# Every gemm type the Xe GEMM launch API exposes, one shape each (38 lines).
+#
+# all_types.in's lines plus the four GemmBias* types, which only the API has — for the
+# launch-API benchmark: the GEMM runs through
+# cutlass::apps::gemm::gemm_launch(<type>, ...), which picks the tile for the shape itself.
+# The tile it picked is reported in each row's label as config=<full config name>.
+#
+# Each line names a gemm family (e.g. "gemm", "gemm_mx") plus --A=/--B=/--C=/--D=/--ACC=
+# operand dtype[:layout] flags, CUTLASS-profile style (see
+# benchmarks/applications/00_gemm/api_gemm_type_resolver.hpp); the two together resolve to
+# the exact gemm type gemm_launch() registers. The long type name itself also still works
+# directly on a line, with no flags. --list_gemm_types prints every type's family and
+# operand signature.
+#
+#   ninja cutlass_benchmarks_gemm_api
+#   ./benchmarks/00_gemm/cutlass_benchmarks_gemm_api \
+#       --config_file=../benchmarks/config_files/00_gemm/cri/api_all_types.in
+#
+# A type the binary does not have aborts the run, so this file is CRI-only: 23 of the 38
+# types are FP8/FP4/MX types guarded by SYCL_TARGET_INTEL_GPU_CRI, absent on BMG and PVC.
+# --list_gemm_types reports the types and tiles the binary actually has.
+#
+# One canonical shape per type: 4096x4096x4096, or 1x10240x5120 for the types whose only
+# compiled tiles are small-M.
+#
+# The GemmBias* rows get a randomly-filled bias vector, and the reference the run is verified
+# against folds in that bias and the fused activation, so these rows check the whole epilogue.
+#
+gemm --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm --A=bf16:row --B=bf16:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_streamk --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_relu --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_silu --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_gelu --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_bias --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_bias_relu --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_bias_silu --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_bias_gelu --A=bf16:row --B=bf16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm --A=e2m1:row --B=e2m1:column --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm --A=e2m1:row --B=e2m1:column --C=bf16:row --D=bf16:row --ACC=bf16 --m=4096 --n=4096 --k=4096
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_mx --A=e2m1:row --B=e2m1:column --C=bf16:row --D=bf16:row --ACC=bf16 --m=4096 --n=4096 --k=4096
+gemm_mx --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=10240 --k=5120
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_w8a8 --A=e4m3:row --B=e4m3:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=bf16:row --D=bf16:row --ACC=bf16 --m=4096 --n=4096 --k=4096
+gemm --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_mx --A=e4m3:row --B=e4m3:row --C=bf16:row --D=bf16:row --ACC=bf16 --m=4096 --n=4096 --k=4096
+gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_mx_scalar_a --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=10240 --k=5120
+gemm --A=e5m2:row --B=e5m2:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_w8a8 --A=e5m2:row --B=e5m2:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm --A=e5m2:row --B=e5m2:row --C=bf16:row --D=bf16:row --ACC=bf16 --m=4096 --n=4096 --k=4096
+gemm --A=e5m2:row --B=e5m2:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_mx --A=e5m2:row --B=e5m2:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_mx --A=e5m2:row --B=e5m2:row --C=bf16:row --D=bf16:row --ACC=bf16 --m=4096 --n=4096 --k=4096
+gemm_mx --A=e5m2:row --B=e5m2:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm_mx_scalar_a --A=e5m2:row --B=e5m2:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=1 --n=10240 --k=5120
+gemm_mx_scalar_a --A=e5m2:row --B=e5m2:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm --A=fp16:row --B=fp16:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm --A=fp16:row --B=fp16:row --C=fp32:row --D=fp16:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm --A=fp32:row --B=fp32:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm --A=tf32:row --B=tf32:row --C=fp32:row --D=fp32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
+gemm --A=tf32:row --B=tf32:row --C=fp32:row --D=tf32:row --ACC=fp32 --m=4096 --n=4096 --k=4096
