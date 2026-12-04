@@ -219,7 +219,7 @@ sycl::event xe_moe_greedy_launch(sycl::queue &queue, MoeGemmArguments const &arg
     const sycl::range<3> local(1, 1, static_cast<std::size_t>(block.x));
     cgh.parallel_for(sycl::nd_range<3>(global, local), [=](sycl::nd_item<3>) {
       Kernel kernel{};
-      kernel(params, reinterpret_cast<char *>(smem.get_pointer().get()));
+      kernel(params, reinterpret_cast<char *>(smem.get_multi_ptr<sycl::access::decorated::no>().get()));
     });
   });
 }

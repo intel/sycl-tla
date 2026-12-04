@@ -352,7 +352,12 @@ public:
     auto ev = queue_->submit([&](sycl::handler& h) {
       sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(kSlmKDwords + kSlmVDwords), h);
       auto props = syclex::properties{syclex::sub_group_size<16>, intelex::grf_size<512>};
+      // Deprecated parallel_for(range, props, kernel). A functor with get(properties_tag) replaces it but changes
+      // how kernel arguments are passed, so switch only after a strict performance comparison.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
       h.parallel_for(sycl::nd_range<1>(size_t(nwg) * 256, 256), props, [=](sycl::nd_item<1> it) {
+#pragma GCC diagnostic pop
         auto sg = it.get_sub_group();
         int const sgi = int(sg.get_group_linear_id());
         int const lane = int(sg.get_local_linear_id());
@@ -776,7 +781,12 @@ public:
       auto ev2 = queue_->submit([&](sycl::handler& h) {
         h.depends_on(ev);
         auto props = syclex::properties{syclex::sub_group_size<16>};
+        // Deprecated parallel_for(range, props, kernel). A functor with get(properties_tag) replaces it but changes
+        // how kernel arguments are passed, so switch only after a strict performance comparison.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
         h.parallel_for(sycl::nd_range<1>(size_t(nwg_red) * 64, 64), props, [=](sycl::nd_item<1> it) {
+#pragma GCC diagnostic pop
           auto sg = it.get_sub_group();
           int const row = int(it.get_group_linear_id()) * 4 + int(sg.get_group_linear_id());
           if (row >= nrows) return;
