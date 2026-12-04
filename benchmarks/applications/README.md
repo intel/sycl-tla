@@ -103,6 +103,17 @@ gap is host work — single-digit microseconds, visible only on shapes small eno
 matter — except on the `GemmStreamK_` rows, where `initialize()` zeroes the StreamK barrier
 workspace and that device memset is now inside the timer.
 
+### Unaligned M, N and K
+
+The launch API accepts any M and N, and a K that is a whole number of 4 bytes where K is an operand's
+unit-stride mode (K a multiple of 2 for 16-bit, 4 for 8-bit, 8 for fp4 elements; 32-bit elements take
+any K). A K that is not is refused by `can_implement`. Where M, N or K is an operand's unit-stride mode,
+the operand's row pitch is that extent rounded up to 16 bytes, and the benchmark runner allocates its
+A, B, C and D buffers with that pitch (`padded_packed_stride`, `gemm_traits.hpp`). The runner zero-fills
+the padding of A, B and C (D keeps its all-ones "written" check pattern), but the kernels do not depend on it: the unit tests fill the padding with NaN and the
+result is unchanged. The full contract is in the comment of
+[`gemm_api.hpp`](../../applications/gemm/runner/gemm_api.hpp).
+
 ## Compiling and Running GEMM benchmarks with default configurations with Intel Xe backend
 ```
 # Choose DPCPP_SYCL_TARGET from 

@@ -57,9 +57,12 @@
     than silently ignoring it, so a caller never gets a numerically wrong result from a
     dropped scale or bias.
 
-    Strides are derived from M/N/K/L exactly as the 00_gemm benchmark derives them
-    (cutlass::make_cute_packed_stride over the layouts baked into the Config), so a shape
-    launched here runs the same kernel arguments the benchmark runs.
+    Strides are derived from M/N/K/L as the 00_gemm benchmark derives them: the packed stride
+    (cutlass::make_cute_packed_stride over the layouts baked into the Config) of the shape with the
+    unit-stride mode's extent rounded up to 16 bytes (padded_packed_stride, gemm_traits.hpp). For a
+    shape whose unit-stride extents are already a whole 16 bytes this is the tight packed stride;
+    for any other shape the caller's buffers must have the padded pitch (see gemm_api.hpp), so a
+    shape launched here runs the same kernel arguments the benchmark runs.
 
     Memory is the caller's: A/B/C/D and the scale tensors are device pointers, and
     `workspace` is used as-is when non-null. Pass workspace == nullptr to have the call
@@ -173,10 +176,14 @@ struct GemmArgumentBuilder {
 
     int const l = options.l;
 
-    auto stride_A = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, k, l));
-    auto stride_B = cutlass::make_cute_packed_stride(StrideB{}, cute::make_shape(n, k, l));
-    auto stride_C = cutlass::make_cute_packed_stride(StrideC{}, cute::make_shape(m, n, l));
-    auto stride_D = cutlass::make_cute_packed_stride(StrideD{}, cute::make_shape(m, n, l));
+    // Whichever mode of an operand is the unit-stride one (M, N or K), its row pitch is rounded up
+    // to 16 bytes and the caller allocates that pitch (see gemm_api.hpp); the logical M, N and K
+    // stay unconstrained.
+    auto stride_A = padded_packed_stride<ElementA>(StrideA{}, m, k, l);
+    auto stride_B = padded_packed_stride<ElementB>(StrideB{}, n, k, l);
+    // A configuration without a source has a void ElementC; C then shares D's pitch.
+    auto stride_C = padded_packed_stride<cute::replace_void_t<ElementC, ElementD>>(StrideC{}, m, n, l);
+    auto stride_D = padded_packed_stride<ElementD>(StrideD{}, m, n, l);
 
     arguments = Config::defaultArguments();
     arguments.mode = ::cutlass::gemm::GemmUniversalMode::kGemm;
@@ -210,8 +217,10 @@ struct GemmArgumentBuilder {
       fusion.bias_ptr = static_cast<decltype(fusion.bias_ptr)>(bias);
     }
 
+    // The runner pads the pitch of C and D (padded_stride), so the epilogue may widen their
+    // unit-stride extent to a whole surface width (pitch_padded_by_caller).
     arguments.epilogue = {fusion, static_cast<ElementC const *>(options.c), stride_C,
-                          static_cast<ElementD *>(d), stride_D};
+                          static_cast<ElementD *>(d), stride_D, /*pitch_padded_by_caller=*/true};
     arguments.hw_info.device_id = options.device_id;
     arguments.hw_info.sm_count =
         options.sm_count > 0

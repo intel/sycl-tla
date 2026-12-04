@@ -82,6 +82,7 @@
 // Relative rather than <gemm/runner/gemm_api.hpp>: this header is included by targets
 // whose include directories we do not control, the same reason gemm_solver.hpp is.
 #include "gemm/runner/gemm_api.hpp"
+#include "gemm/runner/gemm_traits.hpp"
 
 #include <benchmark/benchmark.h>
 #include <algorithm>
@@ -419,6 +420,22 @@ struct BenchmarkRunnerGemm {
   CacheFlushHelper<ElementA, ElementB, ElementC, ElementScaleA, ElementScaleB,
                    is_blocked_scaled<CollectiveMainloop>> cache_flush_;
 
+  /// Set by ApiBenchmarkRunnerGemm. The API launch strides A, B, C and D with row pitches
+  /// rounded up to 16 bytes (padded_packed_stride), so an unaligned shape needs allocations with
+  /// that pitch. Off, every buffer is the tight M*N*L-style allocation the tile-named runners use.
+  bool pad_pitch = false;
+
+  /// With pad_pitch and an operand whose padded pitch differs from the tight one: the buffer the
+  /// launch reads (written), holding the operand's values at the padded offsets and zero bytes
+  /// in the padding (make_padded_operand). Empty when the operand is aligned. The tight
+  /// block_A/B/C/D stay what verification reads and compares. D's padded buffer is the one
+  /// exception to zero fill: it is poisoned with 0xFF bytes before the launch (make_padded_operands),
+  /// so a launch that does not write an element leaves it visibly wrong.
+  DeviceAllocation<ElementA> block_A_pad;
+  DeviceAllocation<ElementB> block_B_pad;
+  DeviceAllocation<ElementC> block_C_pad;
+  DeviceAllocation<ElementOutput> block_D_pad;
+
   BenchmarkRunnerGemm() : seed(0) {};
 
   //
@@ -682,6 +699,117 @@ struct BenchmarkRunnerGemm {
   }
 
 
+  /// Copies the (X, Y, L) operand at `src` with strides `src_stride` to `dst` with strides
+  /// `dst_stride`, element by element. One work-item per row of the unit-stride mode, so two
+  /// work-items never write the same byte of a sub-byte type when the destination rows are
+  /// byte-aligned (padded rows are; a tight sub-byte destination is not, see gather_output).
+  template <class Element, class Stride>
+  static void repack_pitch(Element const* src, Stride const& src_stride,
+                           Element* dst, Stride const& dst_stride, int X, int Y, int L) {
+    using S0 = cute::remove_cvref_t<decltype(cute::get<0>(Stride{}))>;
+    using S1 = cute::remove_cvref_t<decltype(cute::get<1>(Stride{}))>;
+    constexpr bool unit0 = cute::is_constant<1, S0>::value;
+    static_assert(unit0 || cute::is_constant<1, S1>::value, "an operand has a unit-stride mode");
+
+    auto const shape = cute::make_shape(X, Y, L);
+    auto const src_layout = cute::make_layout(shape, src_stride);
+    auto const dst_layout = cute::make_layout(shape, dst_stride);
+    auto src_tensor = [&]() {
+      if constexpr (sizeof_bits_v<Element> < 8) {
+        return cute::make_tensor(cute::subbyte_iterator<const Element>(src), src_layout);
+      } else {
+        return cute::make_tensor(cute::make_gmem_ptr(src), src_layout);
+      }
+    }();
+    auto dst_tensor = [&]() {
+      if constexpr (sizeof_bits_v<Element> < 8) {
+        return cute::make_tensor(cute::subbyte_iterator<Element>(dst), dst_layout);
+      } else {
+        return cute::make_tensor(cute::make_gmem_ptr(dst), dst_layout);
+      }
+    }();
+
+    std::size_t const extent = unit0 ? X : Y;  // along the unit-stride mode
+    std::size_t const rows = (unit0 ? std::size_t(Y) : std::size_t(X)) * L;
+    int const other = unit0 ? Y : X;
+    compat::get_default_queue().parallel_for<cutlass::benchmark::repack_pitch_name<
+        Element, Stride, cute::bool_constant<unit0>, BenchmarkRunnerGemm>>(
+        sycl::range<1>(rows), [=](sycl::id<1> id) {
+      int const o = static_cast<int>(id[0] % other);
+      int const l = static_cast<int>(id[0] / other);
+      for (std::size_t e = 0; e < extent; ++e) {
+        auto const coord = unit0 ? cute::make_coord(int(e), o, l) : cute::make_coord(o, int(e), l);
+        if constexpr (sizeof_bits_v<Element> >= 8) {
+          dst_tensor(coord) = src_tensor(coord);
+        } else {
+          dst_tensor(coord) = src_tensor(coord).get();
+        }
+      }
+    }).wait();
+  }
+
+  /// Allocates `padded` with the padded row pitch of an (X, Y, L) operand of `tight_stride`'s
+  /// kind, zero-fills all of it (the padding bytes read as 0), then writes the operand's values
+  /// into it. Leaves `padded` empty when the padded stride is the tight one (an aligned shape), so those shapes
+  /// run exactly the buffers they always did.
+  template <class StrideElement, class Element, class Stride>
+  static void make_padded_operand(DeviceAllocation<Element>& padded,
+                                  DeviceAllocation<Element> const& tight,
+                                  Stride const& tight_stride, int X, int Y, int L) {
+    auto const padded_stride =
+        cutlass::apps::gemm::padded_packed_stride<StrideElement>(Stride{}, X, Y, L);
+    if (padded_stride == tight_stride) {
+      return;
+    }
+    padded.reset(static_cast<std::size_t>(
+        cute::cosize(cute::make_layout(cute::make_shape(X, Y, L), padded_stride))));
+    compat::memset(padded.get(), 0x00, (padded.size() * sizeof_bits_v<Element> + 7) / 8);
+    compat::wait();
+    repack_pitch(tight.get(), tight_stride, padded.get(), padded_stride, X, Y, L);
+  }
+
+  /// Builds the padded A, B, C and D allocations for `problem_size` (no-op unless pad_pitch).
+  void make_padded_operands(const ProblemShapeType& problem_size) {
+    if (!pad_pitch) {
+      return;
+    }
+    auto [M, N, K, L] = cute::append<4>(problem_size, 1);
+    make_padded_operand<ElementA>(block_A_pad, block_A, stride_A, M, K, L);
+    make_padded_operand<ElementB>(block_B_pad, block_B, stride_B, N, K, L);
+    make_padded_operand<cute::replace_void_t<ElementC, ElementD>>(block_C_pad, block_C, stride_C, M, N, L);
+    // D is only written by the launch; the tight block_D is filled from it (gather_output).
+    auto const stride_D_pad = cutlass::apps::gemm::padded_packed_stride<ElementD>(StrideD{}, M, N, L);
+    if (!(stride_D_pad == stride_D)) {
+      block_D_pad.reset(static_cast<std::size_t>(
+          cute::cosize(cute::make_layout(cute::make_shape(M, N, L), stride_D_pad))));
+      compat::memset(block_D_pad.get(), 0xFF, (block_D_pad.size() * sizeof_bits_v<ElementOutput> + 7) / 8);
+      compat::wait();
+    }
+  }
+
+  /// What the launch is handed, and how many elements it holds when that is more than the tight
+  /// count (0: the tight count). The padded allocation where the operand has one.
+  ElementA const* operand_A() const { return block_A_pad.size() ? block_A_pad.get() : block_A.get(); }
+  ElementB const* operand_B() const { return block_B_pad.size() ? block_B_pad.get() : block_B.get(); }
+  ElementC const* operand_C() const { return block_C_pad.size() ? block_C_pad.get() : block_C.get(); }
+  ElementOutput* output_D() { return block_D_pad.size() ? block_D_pad.get() : block_D.get(); }
+
+  /// Copies what a launch wrote into the padded D (if there is one) to the tight block_D that
+  /// verification and the written-check read. Run after the launch has finished.
+  void gather_output(const ProblemShapeType& problem_size) {
+    if (!block_D_pad.size()) {
+      return;
+    }
+    auto [M, N, K, L] = cute::append<4>(problem_size, 1);
+    if constexpr (sizeof_bits_v<ElementOutput> >= 8) {
+      repack_pitch(static_cast<ElementOutput const*>(block_D_pad.get()),
+                   cutlass::apps::gemm::padded_packed_stride<ElementD>(StrideD{}, M, N, L),
+                   block_D.get(), stride_D, M, N, L);
+    } else {
+      throw std::runtime_error("an unaligned shape with a sub-byte D is not supported by the benchmark");
+    }
+  }
+
   /// Applies whatever the epilogue fuses on top of alpha * A*B + beta * C to a host copy of
   /// the reference output, in place. Both reference implementations compute the unfused
   /// expression only, so without this the fused types are compared against the wrong answer.
@@ -801,6 +929,8 @@ struct BenchmarkRunnerGemm {
       initialize_scale(block_scaleA);
       initialize_scale(block_scaleB);
     }
+    // The tight blocks above are what verification reads; the launch gets padded copies of them.
+    make_padded_operands(problem_size);
     if (not verify) {
       return;
     }
@@ -933,7 +1063,11 @@ struct ApiBenchmarkRunnerGemm : BenchmarkRunnerGemm<GemmConfiguration> {
   /// cutlass::apps::gemm::gemm_types().
   std::string gemm_type;
 
-  explicit ApiBenchmarkRunnerGemm(std::string type) : gemm_type(std::move(type)) {}
+  explicit ApiBenchmarkRunnerGemm(std::string type) : gemm_type(std::move(type)) {
+    // gemm_launch() strides every operand with a 16-byte-rounded row pitch (gemm_api.hpp), so
+    // the buffers it is handed must have that pitch whatever the shape.
+    this->pad_pitch = true;
+  }
 
   void run(::benchmark::State& state, const GEMMOptions& options, const KernelHardwareInfo& hw_info) {
     auto wall_start = std::chrono::steady_clock::now();
@@ -960,9 +1094,10 @@ struct ApiBenchmarkRunnerGemm : BenchmarkRunnerGemm<GemmConfiguration> {
           options.cache_flush_mode, options.iterations,
           M_cf, N_cf, K_cf, L_cf, scale_k_cf,
           scale_ext_cf.m, scale_ext_cf.n,
-          this->block_A.get(), this->block_B.get(),
-          options.beta != 0.f ? this->block_C.get() : nullptr,
-          this->block_scaleA.get(), this->block_scaleB.get());
+          this->operand_A(), this->operand_B(),
+          options.beta != 0.f ? this->operand_C() : nullptr,
+          this->block_scaleA.get(), this->block_scaleB.get(),
+          this->block_A_pad.size(), this->block_B_pad.size(), this->block_C_pad.size());
     }
 
     apps::gemm::GemmLaunchOptions launch_options;
@@ -1015,6 +1150,12 @@ struct ApiBenchmarkRunnerGemm : BenchmarkRunnerGemm<GemmConfiguration> {
       return;
     }
     compat::wait();
+    try {
+      this->gather_output(problem_size);
+    } catch (std::exception const& e) {
+      report_error(state, options, std::string("cannot gather D: ") + e.what());
+      return;
+    }
     if (std::string const unwritten = unwritten_output(); !unwritten.empty()) {
       report_error(state, options,
                    "launch of config " + chosen_config +
@@ -1123,8 +1264,10 @@ private:
 
   void poison_output() {
     if constexpr (kCheckOutputWritten) {
-      compat::memset(this->block_D.get(), 0xFF,
-                     this->block_D.size() * sizeof(typename Base::ElementOutput));
+      // What the launch writes: the padded D where the shape has one.
+      std::size_t const count = this->block_D_pad.size() ? this->block_D_pad.size()
+                                                         : this->block_D.size();
+      compat::memset(this->output_D(), 0xFF, count * sizeof(typename Base::ElementOutput));
     }
   }
 
@@ -1174,7 +1317,7 @@ private:
 
     return apps::gemm::gemm_launch(gemm_type.c_str(), this->cache_flush_.ptr_A(),
                                 this->cache_flush_.ptr_B(),
-                                this->block_D.get(), options.m, options.n, options.k,
+                                this->output_D(), options.m, options.n, options.k,
                                 scale_a, scale_b, this->bias_ptr(), workspace.get(),
                                 launch_options, chosen_config);
   }

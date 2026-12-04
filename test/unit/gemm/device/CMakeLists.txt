@@ -196,6 +196,15 @@ if(CUTLASS_ENABLE_SYCL)
       ${CUTLASS_DIR}/applications
     )
 
+    # The 00_gemm runner with an unaligned M, N or K (pitch padded to 16 B, NaN in the padding),
+    # compiled here like the test above.
+    cutlass_test_unit_add_executable(
+      cutlass_test_unit_gemm_device_unaligned_pitch_xe
+      xe_gemm_unaligned_pitch.cpp
+      EXTRA_INCLUDE_DIRS
+      ${CUTLASS_DIR}/applications
+    )
+
     add_custom_target(
       cutlass_test_unit_gemm_device
       DEPENDS
@@ -218,6 +227,7 @@ if(CUTLASS_ENABLE_SYCL)
       cutlass_test_unit_gemm_device_fp_scaling_xe
       cutlass_test_unit_gemm_device_benchmark_verify_xe
       cutlass_test_unit_gemm_device_lincomb_sg4x16_xe
+      cutlass_test_unit_gemm_device_unaligned_pitch_xe
     )
 
     # Conditional on CRI (the executable above only exists there); add_dependencies rather
@@ -245,6 +255,7 @@ if(CUTLASS_ENABLE_SYCL)
     test_unit_gemm_device_mixed_dtype_tensorop_group_gemm_xe
     test_unit_gemm_device_benchmark_verify_xe
     test_unit_gemm_device_lincomb_sg4x16_xe
+    test_unit_gemm_device_unaligned_pitch_xe
   )
 
   # Conditional on CRI (the executables above only exist there); add_dependencies rather than
