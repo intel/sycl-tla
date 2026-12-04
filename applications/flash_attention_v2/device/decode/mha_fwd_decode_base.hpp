@@ -50,16 +50,18 @@ using namespace cute;
 // `visit(Config{}, Schedule{})` with the result.
 template <class ElementQ, class ElementK, class ElementV, int PipelineStages,
           class ShapeQK, class ShapePV, class ShapeOut, class SubgroupLayoutQK,
-          bool BlhdLayout = false, class DisableKVPrefetch, class Visitor>
+          bool BlhdLayout = false, bool CoLocateQV = false, class DisableKVPrefetch, class Visitor>
 decltype(auto) xe_fmha_fwd_decode_gqa_individual(FmhaFwdArguments const& args,
                                                  DisableKVPrefetch disable_kv_prefetch,
                                                  Visitor&& visit) {
+  using Scheduler = MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<
+      false, false, false, false, false, true, false, CoLocateQV>;
   auto run = [&](auto causal, auto disable_prefetch) {
     return visit(XeFmhaFwdConfig<decltype(causal)::value, /*BlockScale=*/false,
                                  ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void,
                                  PipelineStages, ElementQ, ElementK, ElementV, float,
                                  /*kGqaFusion=*/true>{},
-                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>,
+                 XeFmhaFwdSchedule<Scheduler,
                                    decltype(disable_prefetch)::value, BlhdLayout>{});
   };
 
@@ -431,6 +433,12 @@ struct XeFmhaFwdDecodeBase<128> {
     using ShapeOut32 = Shape<_32, HeadDimSize>;
     using SubgroupLayoutQK32 = Layout<Shape<Int<32 / SGTileQ::value>, SubgroupsK, _1>>;
 
+    // V-split (V=64, 2 V-tiles per KV head) shapes for under-occupied FP8 decode grids
+    using ShapePV8_V64   = Shape<_8,  _64, KVTileSize>;
+    using ShapeOut8_V64  = Shape<_8,  _64>;
+    using ShapePV16_V64  = Shape<_16, _64, KVTileSize>;
+    using ShapeOut16_V64 = Shape<_16, _64>;
+
     using KVTileSizeLargeRows = std::conditional_t<dtype::is_bf16<D>, _64, _128>;
     using SubgroupsKLargeRows = _4;
 
@@ -583,6 +591,16 @@ struct XeFmhaFwdDecodeBase<128> {
                 [&] { return FMHA_RUN_Q(QK, PV, OUT, SGL); }, visit)                                      \
         : FMHA_RUN_Q(QK, PV, OUT, SGL))
 
+    #define FMHA_RUN_GQA_PREFETCH(QK, PV, OUT, SGL)                                                       \
+      xe_fmha_fwd_decode_gqa_individual<ElementQ, ElementK, ElementV, SmallGridPrefetchStages,            \
+                                        QK, PV, OUT, SGL, /*BlhdLayout=*/false, /*CoLocateQV=*/true>(     \
+          args, cute::bool_constant<false>{}, visit)
+
+    #define FMHA_RUN_GQA_PREFETCH_NHD(QK, PV, OUT, SGL)                                                   \
+      xe_fmha_fwd_decode_gqa_individual<ElementQ, ElementK, ElementV, SmallGridPrefetchStages,            \
+                                        QK, PV, OUT, SGL, /*BlhdLayout=*/true, /*CoLocateQV=*/true>(      \
+          args, cute::bool_constant<false>{}, visit)
+
 #if INTEL_TARGET_XE35
     // Splitting across Q rows leaves the GQA group unfused, so each of the
     // batch * num_heads_q workgroups re-reads the whole KV cache. Split-K keeps
@@ -657,6 +675,28 @@ struct XeFmhaFwdDecodeBase<128> {
             || (dtype::is_fp8<D> && base_units < 32 && total_kv_len > 512));
 
     constexpr bool kFp8E4M3 = std::is_same_v<D, dtype::Fp8E4M3>;
+#if INTEL_TARGET_XE35
+    if constexpr (dtype::is_fp8<D>) {
+      const bool fp8_k_fits_l2 = (1ll * base_units * total_kv_len) <= (256ll * 1024);
+      if (base_units >= 16 && base_units < 32 && total_kv_len > 512 && fp8_k_fits_l2) {
+        if (!blhd) {
+          // fmha-split-label: fp8_v64_rows8
+          if (total_rows <= 8)
+            return FMHA_RUN_GQA_PREFETCH(ShapeQK8, ShapePV8_V64, ShapeOut8_V64, SubgroupLayoutQK8);
+          // fmha-split-label: fp8_v64_rows16
+          if (total_rows <= 16)
+            return FMHA_RUN_GQA_PREFETCH(ShapeQK16, ShapePV16_V64, ShapeOut16_V64, SubgroupLayoutQK16);
+        } else if (q_len == 1) {
+          // fmha-split-label: fp8_v64_rows8_nhd
+          if (total_rows <= 8)
+            return FMHA_RUN_GQA_PREFETCH_NHD(ShapeQK8, ShapePV8_V64, ShapeOut8_V64, SubgroupLayoutQK8);
+          // fmha-split-label: fp8_v64_rows16_nhd
+          if (total_rows <= 16)
+            return FMHA_RUN_GQA_PREFETCH_NHD(ShapeQK16, ShapePV16_V64, ShapeOut16_V64, SubgroupLayoutQK16);
+        }
+      }
+    }
+#endif
     const bool fp8_q8_small_kv = kFp8E4M3 && !lockstep_q_split && needs_more_parallelism && kv_blocks <= 2
                               && total_rows > 8 && total_rows <= 16 && q_len <= 8;
     const bool fp8_q16 = kFp8E4M3 && use_q16_tile;
@@ -756,6 +796,8 @@ struct XeFmhaFwdDecodeBase<128> {
     else
       return FMHA_RUN_Q(ShapeQK64, ShapePV64, ShapeOut64, SubgroupLayoutQK64);
 
+    #undef FMHA_RUN_GQA_PREFETCH_NHD
+    #undef FMHA_RUN_GQA_PREFETCH
     #undef FMHA_RUN_Q_1WG_PREFETCH
     #undef FMHA_RUN_SPLIT_ONE
     #undef FMHA_RUN_GQA_ONE
@@ -968,8 +1010,11 @@ struct XeFmhaFwdDecodeBase<256> {
     const bool can_use_dynamic_split = total_rows <= 64
                                     && base_units < saturation_cores;
 #if INTEL_TARGET_XE35
-    const bool tune_decode = (dtype::is_bf16<D> || dtype::is_fp8<D>) &&
-        !args.is_causal && gqa_group >= 2;
+    const bool fp8_single_q_non_causal = dtype::is_fp8<D> && q_len == 1
+        && (!args.is_causal || args.seq_len_kv <= 1);
+    const bool tune_decode = ((dtype::is_bf16<D> && !args.is_causal)
+        || (dtype::is_fp8<D> && (!args.is_causal || fp8_single_q_non_causal)))
+        && gqa_group >= 2;
     const int64_t total_kv = int64_t(args.seq_len_kv) + args.seq_len_kv_cache;
     const bool decode_persistent = tune_decode && total_rows <= 64 && base_units <= 32 && total_kv > 128;
 #else
@@ -985,10 +1030,10 @@ struct XeFmhaFwdDecodeBase<256> {
             XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler>{})
 
     #define FMHA_RUN_Q(QK, PV, OUT, SGL)                                                                  \
-      (fmha_blhd_layout(args)                                                                            \
-        ? xe_fmha_fwd_decode_individual<ElementQ, ElementK, ElementV, PipelineStages,                    \
-                               QK, PV, OUT, SGL>(args, visit)                                  \
-        : use_dynamic_split                                                                              \
+      (fmha_blhd_layout(args)                                                                             \
+        ? xe_fmha_fwd_decode_individual<ElementQ, ElementK, ElementV, PipelineStages,                     \
+                               QK, PV, OUT, SGL>(args, visit)                                             \
+        : use_dynamic_split                                                                               \
          ? (args.is_causal                                                                                \
              ? FMHA_RUN_DYNAMIC(true, QK, PV, OUT, SGL)                                                   \
              : FMHA_RUN_DYNAMIC(false, QK, PV, OUT, SGL))                                                 \
@@ -1001,6 +1046,21 @@ struct XeFmhaFwdDecodeBase<256> {
                      XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>>{})))
 
 #if INTEL_TARGET_XE35
+    #define FMHA_RUN_NHD(QK, PV, OUT, SGL)                                             \
+      visit(XeFmhaFwdConfig<false, false, QK, PV, OUT, SGL, void, PipelineStages,        \
+                            ElementQ, ElementK, ElementV, float>{},                   \
+            XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, \
+                              /*DisableGqaKVPrefetch=*/-1, /*BlhdLayout=*/true>{})
+    #define FMHA_RUN_Q_NONCAUSAL(QK, PV, OUT, SGL)                                                        \
+      (fmha_blhd_layout(args)                                                                             \
+        ? visit(XeFmhaFwdConfig</*CausalMask=*/false, false, QK, PV, OUT, SGL, void, PipelineStages,      \
+                                ElementQ, ElementK, ElementV, float, /*kGqaFusion=*/false>{},             \
+                XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>>{})              \
+        : use_dynamic_split                                                                               \
+         ? FMHA_RUN_DYNAMIC(false, QK, PV, OUT, SGL)                                                      \
+         : visit(XeFmhaFwdConfig</*CausalMask=*/false, false, QK, PV, OUT, SGL, void, PipelineStages,     \
+                                 ElementQ, ElementK, ElementV, float, /*kGqaFusion=*/true>{},             \
+                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>>{}))
     if constexpr (dtype::is_bf16<D>) {
       if (tune_decode && gqa_group == 8 && total_rows <= 8 && base_units < 32 && total_kv >= 32768) {
         // fmha-split-label: rows8_bf16_small_split
@@ -1012,28 +1072,31 @@ struct XeFmhaFwdDecodeBase<256> {
           ((base_units <= 4 && total_kv <= 1024) || (base_units <= 8 && kv_blocks == 1));
       if (fmha_blhd_layout(args) && q_len == 1 && (gqa_group == 8 || gqa_group == 16)
           && !short_gqa8) {
-        // Pack the shared-KV heads as in varlen decode; P=1 writes the final output directly.
-        #define FMHA_RUN_NHD(QK, PV, OUT, SGL)                                             \
-          visit(XeFmhaFwdConfig<false, false, QK, PV, OUT, SGL, void, PipelineStages,        \
-                                ElementQ, ElementK, ElementV, float>{},                   \
-                XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, \
-                                  /*DisableGqaKVPrefetch=*/-1, /*BlhdLayout=*/true>{})
         if (gqa_group == 8 && !(total_kv >= 4096 && base_units >= 256))
           // fmha-split-label: rows8_bf16_nhd
           return FMHA_RUN_NHD(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8);
         // fmha-split-label: rows16_bf16_nhd
         return FMHA_RUN_NHD(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16);
-        #undef FMHA_RUN_NHD
       }
     } else if constexpr (dtype::is_fp8<D>) {
+      if (fmha_blhd_layout(args) && fp8_single_q_non_causal
+          && gqa_group >= 2 && total_rows <= 16) {
+        if (total_rows <= 8)
+          // fmha-split-label: rows8_fp8_small_nhd
+          return FMHA_RUN_NHD(ShapeQK8Small, ShapePV8Small, ShapeOut8, SubgroupLayoutQK8Small);
+        // fmha-split-label: rows16_fp8_small_nhd
+        return FMHA_RUN_NHD(ShapeQK16Small, ShapePV16Small, ShapeOut16, SubgroupLayoutQK16Small);
+      }
       if (tune_decode && total_rows <= 16) {
         if (total_rows <= 8)
           // fmha-split-label: rows8_fp8_small
-          return FMHA_RUN_Q(ShapeQK8Small, ShapePV8Small, ShapeOut8, SubgroupLayoutQK8Small);
+          return FMHA_RUN_Q_NONCAUSAL(ShapeQK8Small, ShapePV8Small, ShapeOut8, SubgroupLayoutQK8Small);
         // fmha-split-label: rows16_fp8_small
-        return FMHA_RUN_Q(ShapeQK16Small, ShapePV16Small, ShapeOut16, SubgroupLayoutQK16Small);
+        return FMHA_RUN_Q_NONCAUSAL(ShapeQK16Small, ShapePV16Small, ShapeOut16, SubgroupLayoutQK16Small);
       }
     }
+    #undef FMHA_RUN_Q_NONCAUSAL
+    #undef FMHA_RUN_NHD
 #endif
 
     if (total_rows <= 8)

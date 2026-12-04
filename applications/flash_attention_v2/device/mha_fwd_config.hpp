@@ -361,7 +361,7 @@ struct XeFmhaFwdConfig {
           MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<
               /*OneBatch=*/false, /*NoGQA=*/false, Causal, kGqaFusion,
               Scheduler::kDisablePrefetchV, DisableGqaKVPrefetch,
-              Scheduler::kInterleaveCausalQTiles>>;
+              Scheduler::kInterleaveCausalQTiles, Causal && Scheduler::kCoLocateQV>>;
       auto make_launcher = [&](auto early_exit_t) {
         using FMHAKernel = MHA_NAMESPACE::kernel::XeFMHAFwdKernel<
           ProblemShapeType, CollectiveMainloop, CollectiveEpilogue, SchedulerSpec,

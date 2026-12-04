@@ -585,7 +585,7 @@ TEST(XE_FMHA_Fwd_Api, d256_nhd_varlen_short_kv_tiles) {
           int const expected = per_head ? (length <= 64 ? 16 : 128)
               : short_kv ? (length <= 32 ? 16 : 64) : 128;
           EXPECT_EQ(detail::XeFmhaFwdDecodeVarlen<256>::select<detail::dtype::Bf16>(args, tile), expected);
-          EXPECT_EQ(detail::XeFmhaFwdDecodeVarlen<256>::select<detail::dtype::Fp8E4M3>(args, tile), 256);
+          EXPECT_EQ(detail::XeFmhaFwdDecodeVarlen<256>::select<detail::dtype::Fp8E4M3>(args, tile), 128);
         }
       }
     }
@@ -635,7 +635,7 @@ TEST(XE_FMHA_Fwd_Api, d256_nhd_varlen_measured_packed_tiles) {
     EXPECT_EQ(detail::XeFmhaFwdDecodeVarlen<256>::select<detail::dtype::Bf16>(args, selected),
               std::make_tuple(c.rows, c.kv, c.subgroups));
     EXPECT_EQ(detail::XeFmhaFwdDecodeVarlen<256>::select<detail::dtype::Fp8E4M3>(args, selected),
-              std::make_tuple(c.group, 256, c.group));
+              std::make_tuple(c.group, 128, c.group / 2));
     args.stride_q = hnd_stride(args.num_heads_q, 1, 256);
     args.stride_k = hnd_stride(args.num_heads_kv, c.length, 256);
     EXPECT_EQ(detail::XeFmhaFwdDecodeVarlen<256>::select<detail::dtype::Bf16>(args, selected),
@@ -846,6 +846,8 @@ TEST(XE_FMHA_Fwd_Api, d256_nhd_packed_decode_preserves_other_paths) {
   args.seq_len_qo = 2;
   EXPECT_FALSE(detail::XeFmhaFwdDecodeBase<256>::select<detail::dtype::Bf16>(args, blhd));
   args.seq_len_qo = 1;
+  EXPECT_TRUE(detail::XeFmhaFwdDecodeBase<256>::select<detail::dtype::Fp8E4M3>(args, blhd));
+  args.seq_len_qo = 2;
   EXPECT_FALSE(detail::XeFmhaFwdDecodeBase<256>::select<detail::dtype::Fp8E4M3>(args, blhd));
 }
 #endif

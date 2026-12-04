@@ -850,16 +850,6 @@ inline bool fmha_blhd_flat_decode_eligible(FmhaFwdArguments const& args) {
          (args.num_heads_kv == 2 && g == 8);
 }
 
-inline bool fmha_blhd_flat_decode_varlen_d128_fp8_eligible(FmhaFwdArguments const& args) {
-  if (!fmha_blhd_flat_decode_common_eligible(args, 128, /*require_paged=*/true)) return false;
-  if (args.num_heads_kv != 4) return false;
-  int const q_batch = args.num_heads_q * 128;
-  if ((args.stride_q.batch != 0 && args.stride_q.batch != q_batch) ||
-      (args.stride_o.batch != 0 && args.stride_o.batch != q_batch)) return false;
-  int const g = args.num_heads_q / 4;
-  return g == 4 || g == 8 || g == 16;
-}
-
 template <int Hkv, int G, int D = 256, class ElementQ = cutlass::bfloat16_t>
 struct XeFmhaFwdBlhdFlatDecodeConfig {
   using TileConfiguration = XeFmhaFwdBlhdFlatDecodeConfig;

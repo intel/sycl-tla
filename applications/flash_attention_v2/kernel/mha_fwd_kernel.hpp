@@ -1024,21 +1024,22 @@ public:
       int k_blocks_prefetch = cute::ceil_div(seq_len_new_wg + seq_len_kv_cache, get<1>(TileShapeQK{}));
       int kv_rows = paged_kv_rows(seq_len_kv_cache + seq_len_kv, params.mainloop.page_size);
 
-      int offset_q = 0, offset_o = 0;
+      int64_t offset_q = 0, offset_o = 0;
       int64_t offset_k = 0, offset_v = 0;
       int batch_dim = s.batch;
       int l_coord = idx_b;
       int kv_surface_rows = paged_kv_surface_rows(params.mainloop, kv_rows);
       if constexpr (is_var_len) {
+        constexpr bool kPowerOfTwoPageDivision = DecodeVarLen && CollectiveMainloop::PagedKV;
         batch_dim = 1;
         l_coord = 0;
         auto qo_cumulative = s.seq_len_qo.cumulative_length;
         if (s.qo_nhd) {
-          offset_q = qo_cumulative[idx_b] * int(get<0>(p.dQ));
-          offset_o = qo_cumulative[idx_b] * int(get<0>(p.dO));
+          offset_q = int64_t(qo_cumulative[idx_b]) * int64_t(get<0>(p.dQ));
+          offset_o = int64_t(qo_cumulative[idx_b]) * int64_t(get<0>(p.dO));
         } else {
-          offset_q = s.num_heads_q * s.head_size_qk * qo_cumulative[idx_b];
-          offset_o = s.num_heads_q * s.head_size_vo * qo_cumulative[idx_b];
+          offset_q = int64_t(s.num_heads_q) * s.head_size_qk * qo_cumulative[idx_b];
+          offset_o = int64_t(s.num_heads_q) * s.head_size_vo * qo_cumulative[idx_b];
         }
         if (s.kv_nhd) {
           // Pool-wide page ids address paged K/V from row 0.
@@ -1053,7 +1054,8 @@ public:
             kv_surface_rows = seq_len_kv_cache + seq_len_kv;
           } else if (params.mainloop.page_pool_rows == 0) {
             // Sequence-local page ids: the pages of sequence b follow those of sequences 0..b-1.
-            kv_begin = int64_t(fmha_sequence_page_offset(s, idx_b, params.mainloop.page_size))
+            kv_begin = int64_t(fmha_sequence_page_offset<false, kPowerOfTwoPageDivision>(
+                                   s, idx_b, params.mainloop.page_size))
                      * params.mainloop.page_size;
           }
           offset_k = kv_begin * int64_t(get<0>(p.dK));
@@ -1063,11 +1065,15 @@ public:
           // page pool from row 0.
           int64_t rows_before_batch = 0;
           if (!(CollectiveMainloop::PagedKV && params.mainloop.page_pool_rows > 0)) {
-            rows_before_batch = int64_t(fmha_sequence_page_offset(s, idx_b, params.mainloop.page_size))
+            rows_before_batch = int64_t(fmha_sequence_page_offset<false, kPowerOfTwoPageDivision>(
+                                            s, idx_b, params.mainloop.page_size))
                               * params.mainloop.page_size;
           }
           offset_k = s.num_heads_kv * s.head_size_qk * rows_before_batch;
           offset_v = s.num_heads_kv * s.head_size_vo * rows_before_batch;
+          if constexpr (DecodeVarLen && !CollectiveMainloop::PagedKV) {
+            kv_surface_rows = seq_len_kv_cache + seq_len_kv;
+          }
         }
       } else if constexpr (!CollectiveMainloop::PagedKV) {
         // Dense K/V of one sequence: clip block loads at its end, not at the whole batch's rows.
@@ -1099,8 +1105,12 @@ public:
           stride_o = stride(make_ordered_layout(shape_O, Step<_1, _0, _2, _3>{}));
         }
         if (!s.kv_nhd) {
-          stride_k = stride(make_ordered_layout(shape_K, Step<_1, _0, _2, _3>{}));
-          stride_v = stride(make_ordered_layout(shape_V, Step<_0, _1, _2, _3>{}));
+          int const kv_stride_rows = (DecodeVarLen && !CollectiveMainloop::PagedKV)
+                                   ? kv_rows : kv_surface_rows;
+          stride_k = stride(make_ordered_layout(
+              make_shape(kv_stride_rows, s.head_size_qk, s.num_heads_kv, batch_dim), Step<_1, _0, _2, _3>{}));
+          stride_v = stride(make_ordered_layout(
+              make_shape(s.head_size_vo, kv_stride_rows, s.num_heads_kv, batch_dim), Step<_0, _1, _2, _3>{}));
         }
       }
 
@@ -1671,13 +1681,16 @@ public:
 #else
     constexpr bool kNonCausalBf16BlhdD256 = false;
 #endif
+    constexpr bool kNonCausalFp8Decode = !CollectiveMainloop::CausalMask && !BlockScale &&
+        sizeof_bits_v<ElementQ> == 8 && sizeof_bits_v<ElementK> == 8 && sizeof_bits_v<ElementV> == 8;
     // Non-causal packed decode has the same KV iteration range in every subgroup of a WG.
-    constexpr bool kWorkgroupBarrier = kNonCausalBf16BlhdD256 && get<0>(TileShapeQK{}) <= 16;
+    constexpr bool kWorkgroupBarrier = (kNonCausalBf16BlhdD256 || kNonCausalFp8Decode) &&
+        get<0>(TileShapeQK{}) <= 16;
     // Q8 and shorter-KV tile families regress with the constant-prefix code path.
     constexpr bool kSinglePageDecodeOffset = kNonCausalBf16BlhdD256 &&
         get<0>(TileShapeQK{}) == 16 && get<1>(TileShapeQK{}) >= 64;
     // Short-KV tiles retain division: the shift path increases their latency.
-    constexpr bool kPowerOfTwoPageDivision = kNonCausalBf16BlhdD256 &&
+    constexpr bool kPowerOfTwoPageDivision = (kNonCausalBf16BlhdD256 || kNonCausalFp8Decode) &&
         get<0>(TileShapeQK{}) <= 16 && get<1>(TileShapeQK{}) >= 128;
 
     [[maybe_unused]] ScaleTensors scales = ScaleTensors::make_null();
