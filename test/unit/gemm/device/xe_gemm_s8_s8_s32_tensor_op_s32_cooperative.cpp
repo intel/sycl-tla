@@ -35,7 +35,7 @@
 
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
-#include "default_gemm_configuration.hpp"
+#include "xe_default_gemm_configuration.hpp"
 
 #include "gemm_testbed_3x.hpp"
 namespace cutlass {
@@ -52,7 +52,7 @@ struct XE_Device_Gemm_s8_s8_s32_tensor_op_s32_cooperative {
     int32_t, layout::RowMajor,
     int32_t>;
 
-  using DispatchPolicy = gemm::MainloopIntelXeXMX16<3, gemm::KernelPVCCooperative>;
+  using DispatchPolicy = gemm::MainloopXeL1Staged<3, gemm::KernelPVCCooperative>;
 
   using CollectiveMainloop = gemm::collective::CollectiveMma<
     DispatchPolicy, Config::TileShape,

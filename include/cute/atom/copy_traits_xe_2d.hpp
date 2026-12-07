@@ -36,20 +36,7 @@
 
 #include <cute/algorithm/prefetch.hpp>
 #include <cute/arch/copy_xe_2d.hpp>
-
-// 2D block payload intrinsics
-SYCL_EXTERNAL extern "C" int* __builtin_IB_subgroup_createBlock2DAddressPayload(long base, int width_minus_one, int height_minus_one, int pitch_minus_one,
-                                                                                int blockX, int blockY, int blockWidth, int blockHeight, int numBlocks);
-SYCL_EXTERNAL extern "C" int* __builtin_IB_subgroup_copyBlock2DAddressPayload(int* AP);
-
-SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_addBlock2DAddressPayloadBlockX(int* addrPayload, int blockX);
-SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_addBlock2DAddressPayloadBlockY(int* addrPayload, int blockY);
-SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBlockX(int* addrPayload, int blockX);
-SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBlockY(int* addrPayload, int blockY);
-SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBase(int* addrPayload, long base);
-SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadWidth(int* addrPayload, int width_minus_one);
-SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadHeigth(int* addrPayload, int height_minus_one);
-SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadPitch(int* addrPayload, int pitch_minus_one);
+#include <cute/util/xe_2d_payload.hpp>   // __builtin_IB_subgroup_*Block2DAddressPayload*
 
 
 namespace cute {
@@ -76,6 +63,7 @@ template <class Op, class XMode, class YMode, typename ValType, typename TiledSt
 struct Xe2DTraitsBase
 {
   using Traits = Copy_Traits<Op, XMode, YMode, ValType, TiledStrides>;
+  using CopyOp = Op;
   using ThrID = Layout<intel::_SGSize>;
 
   static constexpr int ValBits = is_void_v<ValType> ? Op::CopyBits
@@ -110,7 +98,7 @@ struct Xe2DTraitsBase
   template <typename SEngine, typename SLayout>
   CUTE_DEVICE
   Xe2DTraitsBase(Tensor<SEngine, SLayout> const& src)
-      : base_ptr((uint64_t) &*src.data()),
+      : base_ptr((uint64_t) raw_pointer_cast(src.data())),
         tiled_strides(replace<XMode::value>(replace<YMode::value>(src.stride(), _0{}), _0{}))
   {
     constexpr auto SBits = sizeof_bits_v<typename SEngine::value_type>;
@@ -199,6 +187,8 @@ struct Xe2DLoadTraitsBase : Xe2DTraitsBase<Op, XMode, YMode, ValType, TiledStrid
   using Super = Xe2DTraitsBase<Op, XMode, YMode, ValType, TiledStrides>;
   using Traits = typename Super::Traits;
   using ThrID = typename Super::ThrID;
+  using AtomShape = Shape<Int<Op::AtomHeight>, Int<Op::AtomWidth>>;
+  using BlockShape = Shape<Int<Op::AtomHeight>, Int<Op::AtomWidth / Op::BlockCount>>;
 
   using Super::Super;
 
@@ -209,23 +199,320 @@ struct Xe2DLoadTraitsBase : Xe2DTraitsBase<Op, XMode, YMode, ValType, TiledStrid
   copy_unpack(Traits const&                   traits,
               Tensor<SEngine, SLayout> const& src,
               Tensor<DEngine, DLayout> &      dst) {
-    using SType = typename SEngine::value_type;
     using DType = typename DEngine::value_type;
     using SrcLayout = typename Traits::SrcLayout;
     using DstLayout = typename Traits::DstLayout;
-    constexpr auto DBits = sizeof_bits_v<DType>;
+    constexpr int DBits = sizeof_bits_v<DType>;
+    constexpr int ValBits = Super::ValBits;
+    // A dst wider than ValType with coordinates in ValType units gets the hardware register view:
+    // each DBits-wide element is one work-item's register lane, not values described by DstLayout.
+    constexpr bool wide_regs = DBits > ValBits && size(SLayout{}) * ValBits == size<1>(SrcLayout{});
+    constexpr int CoordBits = wide_regs ? ValBits : DBits;
+    constexpr int RegBits = wide_regs ? DBits : ValBits;
 
     static_assert(is_counting_layout_v<SLayout>, "Source tensor must be a coordinate tensor.");
     static_assert(is_rmem_v<DEngine>, "Destination tensor must be in registers.");
-    static_assert(size(SLayout{}) * DBits == size<1>(SrcLayout{}),
+    static_assert(size(SLayout{}) * CoordBits == size<1>(SrcLayout{}),
                   "Source tensor size does not match copy atom size.");
     static_assert(size(DLayout{}) * DBits == size<1>(DstLayout{}),
                   "Destination tensor size does not match copy atom size.");
+    static_assert(RegBits % ValBits == 0, "Register element must hold whole ValType values.");
 
-    traits.template update_payload<DBits>(src.data().coord_);
-    Op::copy(traits.payload, recast_ptr<int_byte_t<bits_to_bytes(Super::ValBits)>>(&*dst.data()));
+    traits.template update_payload<CoordBits>(src.data().coord_);
+    Op::copy(traits.payload, recast_ptr<int_byte_t<bits_to_bytes(RegBits)>>(raw_pointer_cast(dst.data())));
   }
 };
+
+// TODO: Add unit tests under test/unit/cute/intel_xe/ covering the multi-payload
+// Holds N pre-created block 2D address payloads (one per copy atom).
+// Supports in-place coordinate advancement via operator+=.
+template <int N, class BaseT = void>
+struct Xe2DPreparedPayloads {
+  int* payloads[N];
+
+  template <int Field>
+  CUTE_DEVICE static void add_payload_field(int* payload, int32_t delta) {
+    static_assert(Field == 5 || Field == 6, "Only block X/Y payload fields can be updated.");
+#ifdef __SYCL_DEVICE_ONLY__
+    asm volatile(
+        "{\n"
+        ".decl PAYLOAD_D v_type=G type=D num_elts=8 alias=<%0,0>\n"
+        ".decl DELTA_D v_type=G type=D num_elts=1 alias=<%1,0>\n"
+        "add (M1_NM, 1) PAYLOAD_D(0,%2)<1> PAYLOAD_D(0,%2)<0;1,0> DELTA_D(0,0)<0;1,0>\n"
+        "}\n"
+        :
+        : "rw.u"(payload), "rw.u"(delta), "P"(Field));
+#else
+    (void) payload;
+    (void) delta;
+    CUTE_INVALID_CONTROL_PATH("Xe 2D payload updates are only available on SYCL device.");
+#endif
+  }
+
+  // Advance payload I by `delta` in the copy's coordinate space; the other payloads stay put.
+  // Lets each payload of a set move by its own delta (e.g. a ring of store slots).
+  //
+  // get<> preserves per-element type: static elements (e.g. _0, C<8>) yield
+  // integral_constant types whose arithmetic the compiler folds into immediates.
+  // Zero-valued dimensions are elided entirely via if-constexpr on is_constant_v.
+  template <int I, class Coord>
+  CUTE_DEVICE Xe2DPreparedPayloads& advance(Coord const& delta) {
+    using Op = typename BaseT::CopyOp;
+    static_assert(0 <= I && I < N, "Payload index out of range.");
+    static_assert(!BaseT::nontrivial_tiled_strides,
+                  "Payload updates are only supported for modes handled by block 2D messages.");
+#ifdef __SYCL_DEVICE_ONLY__
+    auto dx = get<decltype(BaseT::get_x_mode())::value>(delta);
+    auto dy = get<decltype(BaseT::get_y_mode())::value>(delta);
+    if constexpr (!is_constant_v<0, decltype(dx)>) {
+      add_payload_field<5>(payloads[I], int32_t(dx) * BaseT::ValBits / Op::CopyBits);
+    }
+    if constexpr (!is_constant_v<0, decltype(dy)>) {
+      add_payload_field<6>(payloads[I], int32_t(dy));
+    }
+#else
+    (void) delta;
+    CUTE_INVALID_CONTROL_PATH("Xe 2D multi-payload copies are only available on SYCL device.");
+#endif
+    return *this;
+  }
+
+  // Advance all N payloads by `delta` in the copy's coordinate space.
+  template <class Coord>
+  CUTE_DEVICE Xe2DPreparedPayloads& operator+=(Coord const& delta) {
+    for_each(make_seq<N>{}, [&](auto i) { advance<decltype(i)::value>(delta); });
+    return *this;
+  }
+
+  // Convenience: treat a compile-time constant as a Y-only step.
+  // Preserves static type so the inner operator+= takes the compile-time path.
+  // Usage: prepared += C<SG_K>{};
+  template <int Step>
+  CUTE_DEVICE Xe2DPreparedPayloads& operator+=(C<Step>) {
+    return *this += make_coord(_0{}, C<Step>{});
+  }
+
+  // Convenience: treat a runtime int as a Y-only step.
+  CUTE_DEVICE Xe2DPreparedPayloads& operator+=(int step) {
+    return *this += make_coord(_0{}, step);
+  }
+};
+
+namespace detail {
+
+template <class Op, class XMode, class YMode, typename ValType, typename TiledStrides>
+CUTE_HOST_DEVICE
+Xe2DTraitsBase<Op, XMode, YMode, ValType, TiledStrides> const&
+as_xe2d_base(Xe2DTraitsBase<Op, XMode, YMode, ValType, TiledStrides> const& o) {
+  return o;
+}
+
+// Recursively create one payload per copy atom, traversing via nullspace.
+template <int NumValDst, int N, class BaseT,
+          class SEngine, class SLayout>
+CUTE_DEVICE void
+prepare_payloads(BaseT const& base,
+                      Tensor<SEngine, SLayout> const& src,
+                      Xe2DPreparedPayloads<N, BaseT>& payloads,
+                      int& idx)
+{
+  using Op    = typename BaseT::CopyOp;
+  constexpr int ValBits = BaseT::ValBits;
+
+  if constexpr (SLayout::rank == 1 && decltype(size(SLayout{}))::value == NumValDst) {
+#ifdef __SYCL_DEVICE_ONLY__
+    using XMode = decltype(BaseT::get_x_mode());
+    using YMode = decltype(BaseT::get_y_mode());
+    auto coord = *src.data();
+    int32_t x = get<XMode::value>(coord) * ValBits / Op::CopyBits;
+    int32_t y = get<YMode::value>(coord);
+    uint64_t bp = base.base_ptr;
+    if constexpr (BaseT::nontrivial_tiled_strides) {
+      auto off = inner_product(coord, base.tiled_strides);
+      bp += (off * ValBits) >> 3;
+    }
+    payloads.payloads[idx] =
+        __builtin_IB_subgroup_copyBlock2DAddressPayload(base.payload);
+        __builtin_IB_subgroup_setBlock2DAddressPayloadBlockX(payloads.payloads[idx], x);
+        __builtin_IB_subgroup_setBlock2DAddressPayloadBlockY(payloads.payloads[idx], y);
+    if constexpr (BaseT::nontrivial_tiled_strides) {
+      __builtin_IB_subgroup_setBlock2DAddressPayloadBase(payloads.payloads[idx], bp);
+    }
+#else
+    CUTE_INVALID_CONTROL_PATH("Xe 2D multi-payload copies are only available on SYCL device.");
+#endif
+    ++idx;
+  } else if constexpr (SLayout::rank > 1) {
+    constexpr int R = SLayout::rank;
+    auto src_v = group_modes<1, R>(src);
+    auto src_null = nullspace(layout<1>(src_v));
+    auto src_n = zipped_divide(src_v, make_tile(shape<0>(src_v), src_null));
+    auto src_c = src_n(make_coord(_, Int<0>{}), make_coord(Int<0>{}, _));
+    constexpr int Rest = decltype(size<1>(src_c))::value;
+    CUTE_UNROLL
+    for (int i = 0; i < Rest; ++i) {
+      auto s_i = src_c(_, i);
+      prepare_payloads<NumValDst>(base, s_i, payloads, idx);
+    }
+  } else {
+    static_assert(is_tuple<decltype(shape<0>(SLayout{}))>::value,
+                  "Cannot peel further: V mode is atomic but size does not match NumValDst");
+    auto s_sub = tensor<0>(src);
+    prepare_payloads<NumValDst>(base, s_sub, payloads, idx);
+  }
+}
+
+// Recursively issue one load per copy atom, traversing via nullspace.
+template <int NumValDst, int N, class BaseT,
+          class DEngine, class DLayout>
+CUTE_DEVICE void
+copy(BaseT const& base,
+                   Tensor<DEngine, DLayout>& dst,
+                   Xe2DPreparedPayloads<N, BaseT> const& payloads,
+                   int& idx)
+{
+  using Op    = typename BaseT::CopyOp;
+  constexpr int ValBits = BaseT::ValBits;
+
+  if constexpr (DLayout::rank == 1 && decltype(size(DLayout{}))::value == NumValDst) {
+#ifdef __SYCL_DEVICE_ONLY__
+    using ValT = int_byte_t<bits_to_bytes(ValBits)>;
+    Op::copy(payloads.payloads[idx],
+             const_cast<ValT*>(recast_ptr<ValT>(raw_pointer_cast(dst.data()))));
+#else
+    CUTE_INVALID_CONTROL_PATH("Xe 2D multi-payload copies are only available on SYCL device.");
+#endif
+    ++idx;
+  } else if constexpr (DLayout::rank > 1) {
+    constexpr int R = DLayout::rank;
+    auto dst_v = group_modes<1, R>(dst);
+    auto dst_null = nullspace(layout<1>(dst_v));
+    auto dst_n = zipped_divide(dst_v, make_tile(shape<0>(dst_v), dst_null));
+    auto dst_c = dst_n(make_coord(_, Int<0>{}), make_coord(Int<0>{}, _));
+    constexpr int Rest = decltype(size<1>(dst_c))::value;
+    CUTE_UNROLL
+    for (int i = 0; i < Rest; ++i) {
+      auto d_i = dst_c(_, i);
+      copy<NumValDst>(base, d_i, payloads, idx);
+    }
+  } else {
+    static_assert(is_tuple<decltype(shape<0>(DLayout{}))>::value,
+                  "Cannot peel further: V mode is atomic but size does not match NumValDst");
+    auto d_sub = tensor<0>(dst);
+    copy<NumValDst>(base, d_sub, payloads, idx);
+  }
+}
+
+} // namespace detail
+
+// TODO: Fold these multi-payload API into the generic cute::copy / cute::prefetch paths
+template <class TiledCopy,
+          class Engine, class Layout>
+CUTE_DEVICE auto
+prepare_payloads(TiledCopy const& tiled_copy,
+                  Tensor<Engine, Layout> const& tensor)
+{
+  static_assert(is_counting_layout_v<Layout>, "tensor must be a coordinate tensor.");
+  auto const& base = detail::as_xe2d_base(tiled_copy);
+  using BaseT = remove_cvref_t<decltype(base)>;
+  constexpr int NumValDst = decltype(size<1>(typename BaseT::Traits::DstLayout{}))::value / BaseT::ValBits;
+  constexpr int Total     = decltype(size(Layout{}))::value;
+  static_assert(Total % NumValDst == 0,
+                "src tensor size is not a multiple of per-atom size");
+  constexpr int N = Total / NumValDst;
+
+  Xe2DPreparedPayloads<N, BaseT> prepared{};
+  int idx = 0;
+  detail::prepare_payloads<NumValDst>(base, tensor, prepared, idx);
+  return prepared;
+}
+
+// Payloads for a chosen subset of copy atoms, in a chosen order: payload i addresses atom
+// As...[i] of `tensor`, a (V, atoms) coordinate tensor with one copy atom per column.
+template <class TiledCopy, class Engine, class Layout, int... As>
+CUTE_DEVICE auto
+prepare_payloads(TiledCopy const& tiled_copy,
+                 Tensor<Engine, Layout> const& tensor,
+                 int_sequence<As...>)
+{
+  static_assert(is_counting_layout_v<Layout>, "tensor must be a coordinate tensor.");
+  static_assert(Layout::rank == 2, "tensor must be (V, atoms).");
+  auto const& base = detail::as_xe2d_base(tiled_copy);
+  using BaseT = remove_cvref_t<decltype(base)>;
+  constexpr int NumValDst = decltype(size<1>(typename BaseT::Traits::DstLayout{}))::value / BaseT::ValBits;
+  static_assert(decltype(size<0>(Layout{}))::value == NumValDst,
+                "the V mode of tensor must hold one copy atom");
+
+  Xe2DPreparedPayloads<int(sizeof...(As)), BaseT> prepared{};
+  int idx = 0;
+  (detail::prepare_payloads<NumValDst>(base, tensor(_, Int<As>{}), prepared, idx), ...);
+  return prepared;
+}
+
+// The coordinate modes a block 2D copy moves along X (contiguous) and Y, for code that orders
+// or offsets its payloads in those terms.
+template <class TiledCopy>
+using xe2d_copy_base_t = remove_cvref_t<decltype(detail::as_xe2d_base(declval<TiledCopy const&>()))>;
+template <class TiledCopy>
+inline constexpr int xe2d_copy_x_mode_v = decltype(xe2d_copy_base_t<TiledCopy>::get_x_mode())::value;
+template <class TiledCopy>
+inline constexpr int xe2d_copy_y_mode_v = decltype(xe2d_copy_base_t<TiledCopy>::get_y_mode())::value;
+
+// Issue payload I alone, between registers `tensor` (one copy atom) and memory.
+template <class TiledCopy, int N, class BaseT, int I, class TensorT>
+CUTE_DEVICE void
+copy(TiledCopy const& tiled_copy,
+     Xe2DPreparedPayloads<N, BaseT> const& prepared,
+     C<I>,
+     TensorT&& tensor)
+{
+  using Op = typename BaseT::CopyOp;
+  using ValT = int_byte_t<bits_to_bytes(BaseT::ValBits)>;
+  static_assert(0 <= I && I < N, "Payload index out of range.");
+  static_assert(is_rmem_v<typename remove_cvref_t<TensorT>::engine_type>, "tensor must be in registers.");
+  (void) tiled_copy;
+#ifdef __SYCL_DEVICE_ONLY__
+  Op::copy(prepared.payloads[I],
+           const_cast<ValT*>(recast_ptr<ValT>(raw_pointer_cast(tensor.data()))));
+#else
+  (void) prepared;
+  (void) tensor;
+  CUTE_INVALID_CONTROL_PATH("Xe 2D multi-payload copies are only available on SYCL device.");
+#endif
+}
+
+template <class TiledCopy, int N, class BaseT, class Engine, class Layout>
+CUTE_DEVICE void
+copy(TiledCopy const& tiled_copy,
+     Xe2DPreparedPayloads<N, BaseT> const& prepared,
+     Tensor<Engine, Layout>& tensor)
+{
+  static_assert(is_rmem_v<Engine>, "tensor must be in registers.");
+  auto const& base = detail::as_xe2d_base(tiled_copy);
+  constexpr int NumValDst = decltype(size<1>(typename BaseT::Traits::DstLayout{}))::value / BaseT::ValBits;
+
+  int idx = 0;
+  detail::copy<NumValDst>(base, tensor, prepared, idx);
+}
+
+template <class TiledCopy, int N, class BaseT>
+CUTE_DEVICE void
+prefetch(TiledCopy const& tiled_copy,
+                       Xe2DPreparedPayloads<N, BaseT> const& prepared)
+{
+  auto const& base = detail::as_xe2d_base(tiled_copy);
+  using Op = typename BaseT::CopyOp;
+#ifdef __SYCL_DEVICE_ONLY__
+  CUTE_UNROLL
+  for (int i = 0; i < N; ++i) {
+    Op::copy(prepared.payloads[i]);
+  }
+#else
+  (void) base;
+  (void) prepared;
+  CUTE_INVALID_CONTROL_PATH("Xe 2D multi-payload copies are only available on SYCL device.");
+#endif
+}
 
 
 // Split a subgroup-level layout into a TV-layout.
@@ -268,11 +555,11 @@ using XeInterleavedLayout = typename XeInterleavedLayoutHelper<Layout, CopyBits,
 
 // Block 2D load traits.
 template <class XMode, class YMode, typename ValType, typename TiledStrides,
-          int CopyBits, int Height, int Width, int BlockWidth>
-struct Copy_Traits<XE_LOAD_2D<CopyBits, Height, Width, BlockWidth>, XMode, YMode, ValType, TiledStrides>
-    : Xe2DLoadTraitsBase<XE_LOAD_2D<CopyBits, Height, Width, BlockWidth>, XMode, YMode, ValType, TiledStrides>
+          int CopyBits, int Height, int Width, int BlockWidth, XeLoadCachePolicy CachePolicy>
+struct Copy_Traits<XE_LOAD_2D<CopyBits, Height, Width, BlockWidth, CachePolicy>, XMode, YMode, ValType, TiledStrides>
+    : Xe2DLoadTraitsBase<XE_LOAD_2D<CopyBits, Height, Width, BlockWidth, CachePolicy>, XMode, YMode, ValType, TiledStrides>
 {
-  using Super = Xe2DLoadTraitsBase<XE_LOAD_2D<CopyBits, Height, Width, BlockWidth>, XMode, YMode, ValType, TiledStrides>;
+  using Super = Xe2DLoadTraitsBase<XE_LOAD_2D<CopyBits, Height, Width, BlockWidth, CachePolicy>, XMode, YMode, ValType, TiledStrides>;
   using Super::Super;
 
   // (dst-thr, dst-val) -> (x, y)
@@ -327,9 +614,9 @@ struct Copy_Traits<XE_LOAD_2D_TRANSPOSE<CopyBits, Height, Width>, XMode, YMode, 
 
 // Block 2D store traits.
 template <class XMode, class YMode, typename ValType, typename TiledStrides,
-          int CopyBits, int Height, int Width>
-struct Copy_Traits<XE_STORE_2D<CopyBits, Height, Width>, XMode, YMode, ValType, TiledStrides>
-    : Xe2DTraitsBase<XE_STORE_2D<CopyBits, Height, Width>, XMode, YMode, ValType, TiledStrides>
+      int CopyBits, int Height, int Width, XeStoreCachePolicy CachePolicy>
+struct Copy_Traits<XE_STORE_2D<CopyBits, Height, Width, CachePolicy>, XMode, YMode, ValType, TiledStrides>
+  : Xe2DTraitsBase<XE_STORE_2D<CopyBits, Height, Width, CachePolicy>, XMode, YMode, ValType, TiledStrides>
 {
   // (src-thr, src-val) -> (x, y)
   using SrcLayout = XeInterleavedLayout<Layout<Shape<Int<Width>, Int<Height>>>,
@@ -339,7 +626,7 @@ struct Copy_Traits<XE_STORE_2D<CopyBits, Height, Width>, XMode, YMode, ValType, 
   using RefLayout = SrcLayout;
   using DstLayout = decltype(replace<0>(RefLayout{}, Layout<Shape<intel::_SGSize>, Stride<_0>>{}));
 
-  using Op = XE_STORE_2D<CopyBits, Height, Width>;
+  using Op = XE_STORE_2D<CopyBits, Height, Width, CachePolicy>;
   using Super = Xe2DTraitsBase<Op, XMode, YMode, ValType, TiledStrides>;
   using Traits = typename Super::Traits;  // a.k.a. this class
   using ThrID = typename Super::ThrID;
@@ -354,20 +641,26 @@ struct Copy_Traits<XE_STORE_2D<CopyBits, Height, Width>, XMode, YMode, ValType, 
               Tensor<SEngine, SLayout> const& src,
               Tensor<DEngine, DLayout> &      dst) {
     using SType = typename SEngine::value_type;
-    using DType = typename DEngine::value_type;
     using SrcLayout = typename Traits::SrcLayout;
     using DstLayout = typename Traits::DstLayout;
-    constexpr auto SBits = sizeof_bits_v<SType>;
+    constexpr int SBits = sizeof_bits_v<SType>;
+    constexpr int ValBits = Super::ValBits;
+    // A src wider than ValType with coordinates in ValType units is the hardware register view,
+    // as for block 2D loads.
+    constexpr bool wide_regs = SBits > ValBits && size(DLayout{}) * ValBits == size<1>(DstLayout{});
+    constexpr int CoordBits = wide_regs ? ValBits : SBits;
+    constexpr int RegBits = wide_regs ? SBits : ValBits;
 
     static_assert(is_counting_layout_v<DLayout>, "Destination tensor must be a coordinate tensor.");
     static_assert(is_rmem_v<SEngine>, "Source tensor must be in registers.");
     static_assert(size(SLayout{}) * SBits == size<1>(SrcLayout{}),
                   "Source tensor size does not match copy atom size.");
-    static_assert(size(DLayout{}) * SBits == size<1>(DstLayout{}),
+    static_assert(size(DLayout{}) * CoordBits == size<1>(DstLayout{}),
                   "Destination tensor size does not match copy atom size.");
+    static_assert(RegBits % ValBits == 0, "Register element must hold whole ValType values.");
 
-    traits.template update_payload<SBits>(dst.data().coord_);
-    Op::copy(traits.payload, recast_ptr<int_byte_t<bits_to_bytes(Super::ValBits)>>(&*src.data()));
+    traits.template update_payload<CoordBits>(dst.data().coord_);
+    Op::copy(traits.payload, recast_ptr<int_byte_t<bits_to_bytes(RegBits)>>(raw_pointer_cast(src.data())));
   }
 };
 
@@ -394,6 +687,9 @@ struct Copy_Traits<XE_PREFETCH_2D<CopyBits, Height, Width, BlockWidth>, XMode, Y
   using ThrID = typename Super::ThrID;
 
   using Super::Super;
+
+  using AtomShape = Shape<Int<Op::AtomHeight>, Int<Op::AtomWidth>>;
+  using BlockShape = AtomShape;
 
   // Execution.
   template <class SEngine, class SLayout,
@@ -650,6 +946,7 @@ block_2d_transform_selector(DesiredCoordLayout const& layout,
 //                 (Note: a reorder may be required to achieve data in this layout)
 // GlobalStride: strides of data in memory
 template <typename MemType, typename RegType, bool Store = false,
+          XeStoreCachePolicy StoreCachePolicy = XeStoreCachePolicy::kDefault,
           typename CoordLayout, typename GlobalStride>
 CUTE_HOST_DEVICE
 constexpr auto
@@ -700,10 +997,15 @@ block_2d_selector(CoordLayout const&, GlobalStride const&)
     //   (Rationale: we are already moving data, so layouts don't need to match)
     constexpr int y_stride = get_block_size<y_mode()>(slayout);
     constexpr int max_h = Store ? 8 : 32;
+#if (SYCL_INTEL_TARGET == 35)
+    constexpr int height = Store ? cute::gcd(resize ? get<y_mode()>(shape) : y_stride, max_h) :
+                                   cute::gcd(get<y_mode()>(shape), max_h);
+#else
     constexpr int height = cute::gcd(resize ? get<y_mode()>(shape) : y_stride, max_h);
+#endif
 
     if constexpr (Store)
-      return XE_STORE_2D    <CopyBits, height, cwidth>{};
+      return XE_STORE_2D    <CopyBits, height, cwidth, StoreCachePolicy>{};
     else if constexpr (kind == Block2DTransform::V)
       return XE_LOAD_2D_VNNI<CopyBits, height, cwidth, block_cwidth>{};
     else
@@ -715,9 +1017,19 @@ block_2d_selector(CoordLayout const&, GlobalStride const&)
     constexpr int y_stride = get_block_size<y_mode(), min_large_block>(slayout);
     constexpr int height = cute::gcd(32, y_stride);
 
-    constexpr int max_w = 32 * 8 / MemBits;
-    constexpr int x_stride = get_block_size<x_mode()>(slayout);
-    constexpr int width = cute::gcd(resize ? get<x_mode()>(shape) : x_stride, max_w);
+    // Transpose Width limits (in CopyBits-element units):
+    //   d32: <=8 on Xe2; <=16 on Xe3P+.
+    //   d64: <=4 on Xe2; <=8 on Xe3P+.
+#if (SYCL_INTEL_TARGET == 35)
+    constexpr int max_cwidth_d32 = 16;
+    constexpr int max_cwidth_d64 = 8;
+#else
+    constexpr int max_cwidth_d32 = 8;
+    constexpr int max_cwidth_d64 = 4;
+#endif
+    constexpr int max_cwidth = (CopyBits == 64) ? max_cwidth_d64 : max_cwidth_d32;
+    constexpr int max_w = max_cwidth * CopyBits / MemBits;
+    constexpr int width = cute::gcd(get<x_mode()>(shape), max_w);
     constexpr int cwidth = width * MemBits / CopyBits;
 
     return XE_LOAD_2D_TRANSPOSE<CopyBits, height, cwidth>{};
@@ -758,10 +1070,12 @@ make_block_2d_copy_X(CopyOp             const& op,          // Copy operation
 
 // Single trait with specializations
 template<typename T> struct is_xe_block_2d_atom : std::false_type {};
-template<int B, int H, int W, int BW> struct is_xe_block_2d_atom<XE_LOAD_2D<B,H,W,BW>> : std::true_type {};
+template<int B, int H, int W, int BW, XeLoadCachePolicy P>
+struct is_xe_block_2d_atom<XE_LOAD_2D<B,H,W,BW,P>> : std::true_type {};
 template<int B, int H, int W> struct is_xe_block_2d_atom<XE_LOAD_2D_TRANSPOSE<B,H,W>> : std::true_type {};
 template<int B, int H, int W, int BW> struct is_xe_block_2d_atom<XE_LOAD_2D_VNNI<B,H,W,BW>> : std::true_type {};
-template<int B, int H, int W> struct is_xe_block_2d_atom<XE_STORE_2D<B,H,W>> : std::true_type {};
+template<int B, int H, int W, XeStoreCachePolicy P>
+struct is_xe_block_2d_atom<XE_STORE_2D<B,H,W,P>> : std::true_type {};
 
 template<typename T> constexpr bool is_xe_block_2d_atom_v = is_xe_block_2d_atom<T>::value;
 
@@ -784,7 +1098,7 @@ make_block_2d_copy_A(CopyOp                   const& op,    // Copy operation
                      TiledMMA                 const& mma,   // TiledMMA instance
                      Tensor<GEngine, GLayout> const& gmem)  // Global tensor
 {
-  static_assert(is_xe_block_2d_atom_v<CopyOp>, "Expected a block 2D atom");
+  // static_assert(is_xe_block_2d_atom_v<CopyOp>, "Expected a block 2D atom");
   using ValType = typename GEngine::value_type;
   return make_block_2d_copy_A<ValType>(op, mma, gmem.stride()).with(gmem);
 }
@@ -933,6 +1247,16 @@ make_block_2d_copy_D(TiledMMA                 const& mma,   // TiledMMA instance
   return make_block_2d_copy_D<ValType>(mma, gmem.stride()).with(gmem);
 }
 
+template <XeStoreCachePolicy CachePolicy, class TiledMMA, class GEngine, class GLayout>
+CUTE_HOST_DEVICE
+auto
+make_block_2d_copy_D(TiledMMA                 const& mma,   // TiledMMA instance
+                     Tensor<GEngine, GLayout> const& gmem)  // Global tensor
+{
+  using ValType = typename GEngine::value_type;
+  return make_block_2d_copy_D<CachePolicy, ValType>(mma, gmem.stride()).with(gmem);
+}
+
 template <class TiledMMA, class CopyOp, class GEngine, class GLayout>
 CUTE_HOST_DEVICE
 auto
@@ -968,6 +1292,20 @@ make_block_2d_copy_D(TiledMMA           const& mma,         // TiledMMA instance
   using MMAType = typename TiledMMA::ValTypeD;
   auto cD = make_identity_tensor(select<0,1>(mma.tile_mnk()));
   auto op = block_2d_selector<ValType, MMAType, true>(
+    mma.get_slice(0).atom_partition_C(cD).layout(), gstride
+  );
+  return make_block_2d_copy_CD<ValType>(op, mma, gstride);
+}
+
+template <XeStoreCachePolicy CachePolicy, class ValType, class TiledMMA, class... Strides>
+CUTE_HOST_DEVICE
+auto
+make_block_2d_copy_D(TiledMMA           const& mma,         // TiledMMA instance
+                     Stride<Strides...> const& gstride)     // Global memory strides
+{
+  using MMAType = typename TiledMMA::ValTypeD;
+  auto cD = make_identity_tensor(select<0,1>(mma.tile_mnk()));
+  auto op = block_2d_selector<ValType, MMAType, true, CachePolicy>(
     mma.get_slice(0).atom_partition_C(cD).layout(), gstride
   );
   return make_block_2d_copy_CD<ValType>(op, mma, gstride);
@@ -1366,6 +1704,21 @@ make_block_2d_copy_D_subtiled(TiledMMA                 const& mma,         // Ti
   return make_block_2d_copy_D_subtiled<ValType>(mma, stv_layout, ssg_layout, gmem.stride()).with(gmem);
 }
 
+template <XeStoreCachePolicy CachePolicy, class TiledMMA,
+          class SubtileTVCoordLayout, class SubtileSGLayout,
+          class GEngine, class GLayout,
+          __CUTE_REQUIRES(is_layout_v<SubtileSGLayout>)>
+CUTE_HOST_DEVICE
+auto
+make_block_2d_copy_D_subtiled(TiledMMA                 const& mma,         // TiledMMA instance
+                              SubtileTVCoordLayout     const& stv_layout,  // Subtile TV-layout: (T,V) -> coord
+                              SubtileSGLayout          const& ssg_layout,  // Subtile subgroup layout: SG_K -> (m_subtile,n_subtile)
+                              Tensor<GEngine, GLayout> const& gmem)        // Global tensor
+{
+  using ValType = typename GEngine::value_type;
+  return make_block_2d_copy_D_subtiled<CachePolicy, ValType>(mma, stv_layout, ssg_layout, gmem.stride()).with(gmem);
+}
+
 template <class TiledMMA,
           class SubtileShape, class SubtileSGLayout,
           class CopyOp, class GEngine, class GLayout,
@@ -1411,6 +1764,22 @@ make_block_2d_copy_D_subtiled(TiledMMA             const& mma,         // TiledM
 {
   using MMAType = typename TiledMMA::ValTypeD;
   auto op = block_2d_selector<ValType, MMAType, true>(stv_layout, gstride);
+  return make_block_2d_copy_CD_subtiled<ValType>(op, mma, atuple_coshape(stv_layout), ssg_layout, gstride);
+}
+
+template <XeStoreCachePolicy CachePolicy, class ValType, class TiledMMA,
+          class SubtileTVCoordLayout, class SubtileSGLayout,
+          class... Strides,
+          __CUTE_REQUIRES(is_layout_v<SubtileSGLayout>)>
+CUTE_HOST_DEVICE
+auto
+make_block_2d_copy_D_subtiled(TiledMMA             const& mma,         // TiledMMA instance
+                              SubtileTVCoordLayout const& stv_layout,  // Subtile TV-layout: (T,V) -> coord
+                              SubtileSGLayout      const& ssg_layout,  // Subtile subgroup layout: SG_K -> (m_subtile,n_subtile)
+                              Stride<Strides...>   const& gstride)     // Global memory strides
+{
+  using MMAType = typename TiledMMA::ValTypeD;
+  auto op = block_2d_selector<ValType, MMAType, true, CachePolicy>(stv_layout, gstride);
   return make_block_2d_copy_CD_subtiled<ValType>(op, mma, atuple_coshape(stv_layout), ssg_layout, gstride);
 }
 
@@ -1633,7 +2002,9 @@ auto get_block_2d_copy_C(TiledMMA const& tiled_mma, CTensor const& c_tensor)
 template <class CopyOp, class TiledMMA, class DTensor>
 auto get_block_2d_copy_D(TiledMMA const& tiled_mma, DTensor const& d_tensor)
 {
-  if constexpr (!std::is_void_v<CopyOp>) {
+  if constexpr (is_xe_store_cache_v<CopyOp>) {
+    return make_block_2d_copy_D<CopyOp::value>(tiled_mma, d_tensor);
+  } else if constexpr (!std::is_void_v<CopyOp>) {
     return make_block_2d_copy_CD(CopyOp{}, tiled_mma, d_tensor);
   } else {
     return make_block_2d_copy_D(tiled_mma, d_tensor);
@@ -1673,10 +2044,10 @@ print_block_2d_atom(Copy_Atom<Traits, AtomValType> const& atom)
 }
 
 template <class XMode, class YMode, typename ValType, typename TiledStrides, typename AtomValType,
-          int CopyBits, int Height, int Width, int BlockWidth>
+          int CopyBits, int Height, int Width, int BlockWidth, XeLoadCachePolicy CachePolicy>
 CUTE_HOST_DEVICE
 void
-print(Copy_Atom<Copy_Traits<XE_LOAD_2D<CopyBits, Height, Width, BlockWidth>,
+print(Copy_Atom<Copy_Traits<XE_LOAD_2D<CopyBits, Height, Width, BlockWidth, CachePolicy>,
                 XMode, YMode, ValType, TiledStrides>, AtomValType> const& atom)
 {
   print("Copy_Atom (XE_LOAD_2D)\n");
@@ -1714,13 +2085,14 @@ print(Copy_Atom<Copy_Traits<XE_LOAD_2D_TRANSPOSE<CopyBits, Height, Width>,
 }
 
 template <class XMode, class YMode, typename ValType, typename TiledStrides, typename AtomValType,
-          int CopyBits, int Height, int Width>
+          int CopyBits, int Height, int Width, XeStoreCachePolicy CachePolicy>
 CUTE_HOST_DEVICE
 void
-print(Copy_Atom<Copy_Traits<XE_STORE_2D<CopyBits, Height, Width>,
+print(Copy_Atom<Copy_Traits<XE_STORE_2D<CopyBits, Height, Width, CachePolicy>,
                 XMode, YMode, ValType, TiledStrides>, AtomValType> const& atom)
 {
   print("Copy_Atom (XE_STORE_2D)\n");
+  print("  CachePolicy:  "); print(to_string(CachePolicy)); print("\n");
   print_block_2d_traits(atom);
   print("\n");
   print_block_2d_atom<ValType>(atom);

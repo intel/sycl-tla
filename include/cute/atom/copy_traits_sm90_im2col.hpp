@@ -42,9 +42,9 @@
 #include "cutlass/fast_math.h"
 #include "cutlass/cuda_host_adapter.hpp"
 
+
 namespace cute
 {
-
 // Utility for unpacking TMA_LOAD_IM2COL arguments into a CopyOp
 template <class CopyOp>
 struct TMA_LOAD_IM2COL_Unpack
@@ -404,7 +404,9 @@ make_im2col_tma_copy_desc(
     DilationStride              const& stride_srt,          // SRT stride - dilation
     TMA::DescriptorAuxParams    const& aux_params = {})
 {
+#if defined(__CUDA_ARCH__)
   static_assert(is_gmem<EngineA>::value, "Tensor must point to GPU global memory.");
+#endif
   using value_type = typename EngineA::value_type;
 
   constexpr uint32_t num_total_modes   = LayoutA::rank;
@@ -508,6 +510,7 @@ make_im2col_tma_copy_desc(
         return conditional_return(cute::is_static<decltype(s)>{}, s, cutlass::FastDivmod(s));
       }),
       gemm_k);
+
   auto gemm_shapes = make_shape(
       basis_get(stride<0,1>(tma_layout_vt), gemm_shapes_common),
       basis_get(stride<0,0>(tma_layout_vt), gemm_shapes_common));
@@ -664,7 +667,6 @@ make_tma_atom_im2col(CopyOp,
 
   using T = typename GEngine::value_type;
   constexpr int num_bits_per_tma = decltype(size(tma_layout_trunc))::value * sizeof(T) * 8;
-
   using Traits = Copy_Traits<CopyOp, cute::C<num_bits_per_tma>, decltype(tma_tensor)>;
   using Atom = Copy_Atom<Traits, typename GEngine::value_type>;
 
@@ -673,7 +675,6 @@ make_tma_atom_im2col(CopyOp,
 #endif
 
   Traits tma_traits{tma_desc, tma_tensor};
-
   // Return the Copy_Atom
   return Atom{tma_traits};
 }
@@ -725,18 +726,17 @@ make_tma_copy_im2col(CopyOp                       const& copy_op,
   //
   // TMA parameter checking
   //
-
+#if defined(__CUDA_ARCH__)
   CUTE_STATIC_ASSERT_V(size(slayout) % cosize(cta_t_map) == Int<0>{},
     "Number of active CTAs in TMA must divide domain size of slayout.");
+#endif
 
   Copy_Atom atom = make_tma_atom_im2col(copy_op, gtensor, slayout, cosize(cta_t_map), cta_v_map,
                                         lower_corner_whd, upper_corner_whd, lower_padding_whd,
                                         upper_padding_whd, stride_whd, lower_srt, stride_srt, aux_params);
-
   //
   // Construct the TiledCopy
   //
-
   auto cta_tiler = product_each(shape(cta_v_map));
 
   auto num_elems_per_tma = size<1>(typename decltype(atom)::RefLayout{}) / static_value<sizeof_bits<typename GEngine::value_type>>();

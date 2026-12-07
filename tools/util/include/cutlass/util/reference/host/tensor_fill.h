@@ -35,11 +35,14 @@
 #pragma once
 
 // Standard Library includes
+#include <algorithm>
 #include <utility>
 #include <cstdlib>
 #include <cmath>
 #include <random>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 // Cutlass includes
 #include "cutlass/cutlass.h"
@@ -53,6 +56,7 @@
 #include "cutlass/blas3.h"
 
 #include "cutlass/util/distribution.h"
+#include "cutlass/util/seeded_rand.h"
 #include "tensor_foreach.h"
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -578,6 +582,24 @@ void BlockFillRandomGaussian(
 
 namespace detail {
 
+/// Runs fn(chunk) for every chunk in [0, chunk_count) on up to one thread per core, each
+/// thread taking every n-th chunk. fn must only write what its own chunk owns.
+template <typename Fn>
+void for_each_chunk(size_t chunk_count, Fn fn) {
+  const size_t workers = std::min<size_t>(chunk_count, std::thread::hardware_concurrency());
+  if (workers <= 1) {
+    for (size_t chunk = 0; chunk < chunk_count; ++chunk) fn(chunk);
+    return;
+  }
+  std::vector<std::thread> pool;
+  pool.reserve(workers);
+  for (size_t w = 0; w < workers; ++w)
+    pool.emplace_back([&fn, w, workers, chunk_count] {
+      for (size_t chunk = w; chunk < chunk_count; chunk += workers) fn(chunk);
+    });
+  for (auto &thread : pool) thread.join();
+}
+
 template <typename Element>
 struct RandomUniformFunc {
 
@@ -594,6 +616,7 @@ private:
 public:
   engine_type bernoulli_rnd;
   std::bernoulli_distribution bernoulli_dist;
+  SeededRand rand_stream;   // private std::rand() stream, seeded with `seed`
 
   bool exclude_zero;
 
@@ -608,10 +631,9 @@ public:
     seed(seed_), range(max - min_), min(min_), int_scale(int_scale_), pnan(pnan_)
     , bernoulli_rnd{static_cast<engine_type::result_type>(seed_)}
     , bernoulli_dist(pnan_)
+    , rand_stream((unsigned)seed_)
     , exclude_zero(exclude_zero_) 
     {
-      std::srand((unsigned)seed);
-      
       // Handle cases where min = 0 or max = 0 for excluding zeros
       if (exclude_zero) {
         min = (min == 0.0) ? min + 1: min;
@@ -619,6 +641,9 @@ public:
       }
   }
 
+
+  /// Skips the next n elements' draws (pnan == 0 only: the NaN draws are another engine).
+  void discard_elements(uint64_t n) { rand_stream.discard(n); }
 
   /// Compute random value and update RNG state
   Element operator()() {
@@ -630,7 +655,7 @@ public:
       }
     }
 
-    double rnd = double(std::rand()) / double(RAND_MAX);
+    double rnd = double(rand_stream()) / double(RAND_MAX);
 
     rnd = min + range * rnd;
 
@@ -675,6 +700,7 @@ private:
 public:
   engine_type bernoulli_rnd;
   std::bernoulli_distribution bernoulli_dist;
+  SeededRand rand_stream;   // private std::rand() stream, seeded with `seed`
 
   bool exclude_zero;
 
@@ -693,9 +719,8 @@ public:
     seed(seed_), range(max - min_), min(min_), int_scale(int_scale_), pnan(pnan_)
     , bernoulli_rnd{static_cast<engine_type::result_type>(seed_)}
     , bernoulli_dist(pnan_)
+    , rand_stream((unsigned)seed_)
     , exclude_zero(exclude_zero_) {
-      std::srand((unsigned)seed);
-
       // Handle cases where min = 0 or max = 0 for excluding zeros
       if (exclude_zero) {
         min = (min == 0.0) ? min + 1: min;
@@ -703,6 +728,9 @@ public:
       }
   }
 
+
+  /// Skips the next n elements' draws, two per element (pnan == 0 only).
+  void discard_elements(uint64_t n) { rand_stream.discard(2 * n); }
 
   /// Compute random value and update RNG state
   complex<Element> operator()() {
@@ -717,7 +745,7 @@ public:
     Element reals[2];
 
     for (int i = 0; i < 2; ++i) {
-      double rnd = double(std::rand()) / double(RAND_MAX);
+      double rnd = double(rand_stream()) / double(RAND_MAX);
 
       rnd = min + range * rnd;
 
@@ -767,6 +795,7 @@ private:
 public:
   engine_type bernoulli_rnd;
   std::bernoulli_distribution bernoulli_dist;
+  SeededRand rand_stream;   // private std::rand() stream, seeded with `seed`
 
   //
   // Methods
@@ -781,11 +810,13 @@ public:
   ):
     seed(seed_), range(max - min_), min(min_), int_scale(int_scale_), pnan(pnan_),
     bernoulli_rnd{static_cast<engine_type::result_type>(seed_)},
-    bernoulli_dist(pnan_)
-  {
-    std::srand((unsigned)seed);
-  }
+    bernoulli_dist(pnan_),
+    rand_stream((unsigned)seed_)
+  { }
 
+
+  /// Skips the next n elements' draws, four per element (pnan == 0 only).
+  void discard_elements(uint64_t n) { rand_stream.discard(4 * n); }
 
   /// Compute random value and update RNG state
   Quaternion<Element> operator()() {
@@ -800,7 +831,7 @@ public:
     Element reals[4];
 
     for (int i = 0; i < 4; ++i) {
-      double rnd = double(std::rand()) / double(RAND_MAX);
+      double rnd = double(rand_stream()) / double(RAND_MAX);
 
       rnd = min + range * rnd;
 
@@ -1117,6 +1148,26 @@ void BlockFillRandomUniform(
                                           ///  are not truncated to zero. Permits reducing precision of
                                           ///  data.
   double pnan = 0) {                      ///< Percentage of NaN elements.
+  // A large fill without NaN draws runs on every core: each chunk starts its own stream at
+  // its first element (SeededRand::discard), so the values are those of one sequential
+  // stream. kChunk is a multiple of 64 elements, so a sub-byte chunk starts on a whole
+  // storage word and no two threads write the same word.
+  constexpr size_t kChunk = size_t(1) << 16;
+  if constexpr (detail::SeededRand::kCanDiscard) {
+    const size_t chunks = (capacity + kChunk - 1) / kChunk;
+    if (pnan == 0 && chunks > 1) {
+      detail::for_each_chunk(chunks, [&](size_t chunk) {
+        detail::RandomUniformFunc<Element> random_func(seed, max, min, bits, pnan);
+        random_func.discard_elements(chunk * kChunk);
+        const size_t end = std::min(capacity, (chunk + 1) * kChunk);
+        for (size_t i = chunk * kChunk; i < end; ++i) {
+          ReferenceFactory<Element>::get(ptr, i) = random_func();
+        }
+      });
+      return;
+    }
+  }
+
   detail::RandomUniformFunc<Element> random_func(seed, max, min, bits, pnan);
 
   for (size_t i = 0; i < capacity; ++i) {

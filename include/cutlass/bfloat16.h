@@ -52,6 +52,11 @@
 #include "cutlass/cutlass.h"
 #include "cutlass/platform/platform.h"
 
+#if defined(CUTLASS_ENABLE_SYCL) && defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
+extern SYCL_EXTERNAL __attribute__((convergent)) uint16_t __spirv_ConvertFToBF16INTEL(float) noexcept;
+extern SYCL_EXTERNAL __attribute__((convergent)) float __spirv_ConvertBF16ToFINTEL(uint16_t) noexcept;
+#endif
+
 namespace cutlass {
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -121,9 +126,13 @@ public:
   explicit bfloat16_t(float x) {
 
     #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (__CUDACC_VER_MAJOR__ >= 11)
-
     asm("cvt.rn.bf16.f32 %0, %1;\n" : "=h"(storage) : "f"(x));
+    #elif defined(CUTLASS_ENABLE_SYCL) && defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
+    // Temporary patch to avoid linking in the devicelib fallback unconditionally.
+    // This is the work around to fix performance regression in AOT build.
+    // TODO: remove it once the IGC compiler fixes the AOT build performance regression.
 
+    storage = __spirv_ConvertFToBF16INTEL(x);
     #elif defined(CUTLASS_ENABLE_SYCL)
 
     storage = cutlass::platform::bit_cast<decltype(storage)>(sycl::ext::oneapi::bfloat16(x));
@@ -171,6 +180,10 @@ public:
   /// Converts to float
   CUTLASS_HOST_DEVICE
   operator float() const {
+    #if defined(CUTLASS_ENABLE_SYCL) && defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
+    // Intel Xe: one native `mov :f :bf`. The shift below costs a widening mov and a shl.
+    return __spirv_ConvertBF16ToFINTEL(storage);
+    #else
     unsigned bits = (unsigned(storage) << 16);
     #if defined(__CUDA_ARCH__)
     return reinterpret_cast<float const &>(bits);
@@ -178,6 +191,7 @@ public:
     float flt;
     std::memcpy(&flt, &bits, sizeof(flt));
     return flt;
+    #endif
     #endif
   }
 
@@ -373,7 +387,7 @@ struct numeric_limits<cutlass::bfloat16_t> {
 
   /// Returns smallest finite value
   CUTLASS_HOST_DEVICE
-  static cutlass::bfloat16_t epsilon() { return cutlass::bfloat16_t::bitcast(0x1000); }
+  static cutlass::bfloat16_t epsilon() { return cutlass::bfloat16_t::bitcast(0x3c00); }
 
   /// Returns smallest finite value
   CUTLASS_HOST_DEVICE

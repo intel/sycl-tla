@@ -133,6 +133,33 @@ protected:
 #endif // (__CUDA_ARCH__ >= 700)
   }
 
+  /// Group-wide sync before thread[0] releases a flag: makes every participating thread's prior
+  /// global stores visible at device scope before the flag changes
+  CUTLASS_DEVICE
+  static void sync_release()
+  {
+#if defined(SYCL_INTEL_TARGET) && defined(__SYCL_DEVICE_ONLY__)
+    // CUDA's bar.sync is cumulative, so thread[0]'s fence in red_release() publishes the whole group's
+    // stores. Xe's Sync::sync() is a work-group barrier with no memory semantics, and thread[0]'s fence
+    // orders only its own subgroup: a peer could see the flag before another subgroup's stores land
+    // (the stream-K / split-K fixup read a stale partial). Every thread fences its own stores at device
+    // scope before the barrier, so they are visible before thread[0] releases the flag. The waiting side
+    // needs no change: thread[0]'s acquire load invalidates the L1 the whole work-group reads through,
+    // before Sync::sync() lets the other threads read.
+    //
+    // CUTLASS_TEST_DISABLE_DEVICE_SCOPE_FENCE is a verification-only escape hatch to reproduce the
+    // pre-fix race on demand: pass it on the compiler command line (never set in any build or CI
+    // config) to rebuild the stream-K/split-K fixup repeat tests without this fence and confirm they
+    // catch the corruption.
+#if !defined(CUTLASS_TEST_DISABLE_DEVICE_SCOPE_FENCE)
+    threadfence();
+#endif
+    Sync::sync();
+#else
+    Sync::sync();
+#endif
+  }
+
 
 public:
 
@@ -188,7 +215,7 @@ public:
   {
     T* flag_ptr = reinterpret_cast<T*>(lock_ptr) + flag_idx;
 
-    Sync::sync();
+    sync_release();
 
     if (thread_idx == 0)
     {
@@ -205,7 +232,7 @@ public:
     T* flag_ptr = reinterpret_cast<T*>(lock_ptr) + flag_idx;
 
     // Barrier to make sure all other threads in group have written their data
-    Sync::sync();
+    sync_release();
 
     // Select threads increment their flags
     if (thread_idx < count) {

@@ -27,6 +27,7 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 set(TEST_SHAPE_GEMM_WITH_BIAS --m=512 --n=1024 --k=64 --l=2)
+
 cutlass_example_add_executable(
   13_bmg_gemm_bias
   13_bmg_gemm_bias.cpp

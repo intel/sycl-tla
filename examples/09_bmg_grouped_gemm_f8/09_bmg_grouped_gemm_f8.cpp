@@ -106,8 +106,8 @@ struct Options {
   bool help = false;
 
   float alpha, beta;
-  int iterations, verify;
-  int m, n, k, groups;
+  int m, n, k, groups, iterations, verify;
+
   std::vector<typename ProblemShape::UnderlyingProblemShape> problem_sizes_host;
 
   Options() : error(false), help(false), alpha(FLT_MAX), beta(FLT_MAX), iterations(100), verify(1),
@@ -155,7 +155,7 @@ struct Options {
       << "  --k=<int>                   Sets the K extent of the GEMM for all groups\n"
       << "  --groups=<int>              Sets the number of individual GEMM problems for Grouped GEMM\n"
       << "  --alpha=<f32>               Epilogue scalar alpha\n"
-      << "  --beta=<f32>                Epilogue scalar beta\n\n"
+      << "  --beta=<f32>                Epilogue scalar beta\n"
       << "  --iterations=<int>          Number of profiling iterations to perform\n"
       << "  --verify=<int>              Specify whether to verify.\n\n";
 
@@ -271,14 +271,12 @@ struct ExampleRunner {
 
       // fp8 -> fp16
       convert_dtype<ElementType, half_t, ExampleRunner>(
-          block_A.get(),
-          block_A_fp16.get(),
-          block_A.size()
+          block_A,
+          block_A_fp16
       );
       convert_dtype<ElementType, half_t, ExampleRunner>(
-          block_B.get(),
-          block_B_fp16.get(),
-          block_B.size()
+          block_B,
+          block_B_fp16
       );
 
       cutlass::TensorRef ref_A(block_A_fp16.get() + offset_A.at(i), LayoutA::packed({M, K}));
@@ -312,7 +310,7 @@ struct ExampleRunner {
 
       // Check if output from CUTLASS kernel and reference kernel are equal or not
       passed &= cutlass::reference::device::BlockCompareEqual(block_ref_D.get() + offset_D.at(i), block_D.get() + offset_D.at(i), M * N);
-      if(!passed)
+      if (!passed)
         break;
     }
     return passed;
@@ -600,25 +598,24 @@ int launcher(Options& options)
   constexpr int PipelineStages = 2;
   // Dispatch to grouped gemm algorithm
   using GEMMDispatchPolicy = cutlass::gemm::MainloopXeL1StagedGroup<PipelineStages>;
-  using EpilogueDispatchPolicy = cutlass::epilogue::IntelXeXMX16Group;
+  using EpilogueDispatchPolicy = cutlass::epilogue::IntelXeGenericGroup;
 
   using EpilogueOp = cutlass::epilogue::fusion::LinearCombination<ElementOutput, ElementComputeEpilogue,
           ElementAccumulator, ElementAccumulator, cutlass::FloatRoundStyle::round_to_nearest>;
 
-  using FusionCallBacks = cutlass::epilogue::fusion::FusionCallbacks<EpilogueDispatchPolicy, EpilogueOp, TileShape,
+  using FusionCallbacks = cutlass::epilogue::fusion::FusionCallbacks<EpilogueDispatchPolicy, EpilogueOp, TileShape,
           decltype(tile_shape(TiledMma()))>;
   using CollectiveEpilogue = cutlass::epilogue::collective::CollectiveEpilogue<
           EpilogueDispatchPolicy,
           TileShape,
+          void,
           ElementAccumulator,
           cutlass::gemm::TagToStrideC_t<LayoutC*>,
           ElementOutput,
           cutlass::gemm::TagToStrideC_t<LayoutD*>,
-          FusionCallBacks,
-          XE_2D_U32x8x16_LD_N,
-          void, void,
-          XE_2D_U32x8x16_ST_N,
-          void, void>;
+          FusionCallbacks,
+          void,
+          void>;
 
 // Mainloop
   using CollectiveMainloop = cutlass::gemm::collective::CollectiveMma<

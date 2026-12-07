@@ -1,0 +1,47 @@
+# Copyright (C) 2026 Intel Corporation, All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are met:
+#
+# 1. Redistributions of source code must retain the above copyright notice, this
+# list of conditions and the following disclaimer.
+#
+# 2. Redistributions in binary form must reproduce the above copyright notice,
+# this list of conditions and the following disclaimer in the documentation
+# and/or other materials provided with the distribution.
+#
+# 3. Neither the name of the copyright holder nor the names of its
+# contributors may be used to endorse or promote products derived from
+# this software without specific prior written permission.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+# SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+# OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+################################################################################
+# Example input commands for command_converter.py.
+#
+# This file contains representative pre-conversion FMHA concrete binary command
+# lines. It is intended to help users understand the input format expected by
+# command_converter.py before converting commands to the 06_xe_fmha_fwd
+# dispatcher form.
+################################################################################
+
+./examples/06_bmg_flash_attention/06_xe_fmha_fwd_prefill_hdim128_bfloat16_t --batch=1 --num_heads_q=64 --num_heads_kv=8 --seq_len_qo=128 --seq_len_kv=128 --head_size_qk=128 --head_size_vo=128 --iterations=100 --verify=0 --warmup=2 --is_causal
+./examples/06_bmg_flash_attention/06_xe_fmha_fwd_prefill_hdim128_bfloat16_t --batch=1 --num_heads_q=64 --num_heads_kv=8 --seq_len_qo=256 --seq_len_kv=256 --head_size_qk=128 --head_size_vo=128 --iterations=100 --verify=0 --warmup=2 --is_causal
+./examples/06_bmg_flash_attention/06_xe_fmha_fwd_prefill_hdim128_bfloat16_t --batch=1 --num_heads_q=64 --num_heads_kv=8 --seq_len_qo=512 --seq_len_kv=512 --head_size_qk=128 --head_size_vo=128 --iterations=100 --verify=0 --warmup=2 --is_causal
+./examples/06_bmg_flash_attention/06_xe_fmha_fwd_prefill_hdim128_bfloat16_t --batch=1 --num_heads_q=64 --num_heads_kv=8 --seq_len_qo=768 --seq_len_kv=768 --head_size_qk=128 --head_size_vo=128 --iterations=100 --verify=0 --warmup=2 --is_causal
+./examples/06_bmg_flash_attention/06_xe_fmha_fwd_prefill_hdim128_bfloat16_t --batch=1 --num_heads_q=64 --num_heads_kv=8 --seq_len_qo=2048 --seq_len_kv=2048 --head_size_qk=128 --head_size_vo=128 --iterations=100 --verify=0 --warmup=2 --is_causal
+./examples/06_bmg_flash_attention/06_xe_fmha_fwd_prefill_hdim128_float_e4m3_t --batch=1 --num_heads_q=64 --num_heads_kv=8 --seq_len_qo=1024 --seq_len_kv=1024 --head_size_qk=128 --head_size_vo=128 --iterations=100 --verify=0 --warmup=2 --is_causal
+./examples/06_bmg_flash_attention/06_xe_fmha_fwd_prefill_hdim128_float_e4m3_t --batch=1 --num_heads_q=64 --num_heads_kv=8 --seq_len_qo=4096 --seq_len_kv=4096 --head_size_qk=128 --head_size_vo=128 --iterations=100 --verify=0 --warmup=2 --is_causal
+./examples/06_bmg_flash_attention/06_xe_fmha_fwd_prefill_hdim128_float_e4m3_t --batch=1 --num_heads_q=64 --num_heads_kv=8 --seq_len_qo=10240 --seq_len_kv=10240 --head_size_qk=128 --head_size_vo=128 --iterations=100 --verify=0 --warmup=2 --is_causal
+./examples/06_bmg_flash_attention/06_xe_fmha_fwd_prefill_hdim128_float_e4m3_t --batch=1 --num_heads_q=64 --num_heads_kv=8 --seq_len_qo=32768 --seq_len_kv=32768 --head_size_qk=128 --head_size_vo=128 --iterations=100 --verify=0 --warmup=2 --is_causal
+./examples/06_bmg_flash_attention/06_xe_fmha_fwd_prefill_hdim128_float_e4m3_t --batch=1 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1024 --seq_len_kv=1024 --head_size_qk=128 --head_size_vo=128 --iterations=100 --verify=0 --warmup=2 --is_causal

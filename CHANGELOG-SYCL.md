@@ -1,5 +1,59 @@
 # SYCL*TLA (previously referred to as cutlass-sycl) Changelog
 
+## [SYCL*TLA 0.9.5](https://github.com/intel/sycl-tla/releases/tag/v0.9.5) (2026-12-xx)
+### Enhancements
+- **Support CRI Platform**
+- **Use the latest dpctl release ([#853](https://github.com/intel/sycl-tla/pull/853))**
+- **Update dpctl.program namespace to dpctl.compiler ([#861](https://github.com/intel/sycl-tla/pull/861))**
+- **Allocate BMG CI jobs by memory ([#844](https://github.com/intel/sycl-tla/pull/844))**
+- **Remove duplicate CI jobs and assign build jobs ([#845](https://github.com/intel/sycl-tla/pull/845))**
+- **Increase CI timeout ([#843](https://github.com/intel/sycl-tla/pull/843))**
+- **Fix register spills in XeRowBroadcast/XeColBroadcast ([#815](https://github.com/intel/sycl-tla/pull/815))**
+- **Fix identity fast path double-rounding and add EpilogueTile divisibility guard ([#832](https://github.com/intel/sycl-tla/pull/832))**
+
+### Bug Fixes
+- **Fail the benchmark job when benchmarks fail ([#842](https://github.com/intel/sycl-tla/pull/842))**
+- **Fix EVT workflow on Ubuntu 26.04 runner ([#860](https://github.com/intel/sycl-tla/pull/860))**
+- **Fix Python Interface CI: pin dpctl and torch to match the 2025.3 SYCL runtime ([#862](https://github.com/intel/sycl-tla/pull/862))**
+- **Pin pytest for Inductor UTs and fix the dpctl.compiler failure in Python tests ([#863](https://github.com/intel/sycl-tla/pull/863))**
+- **Fix NumericConverter for SYCL device code (float→int32/int8/uint8) ([#817](https://github.com/intel/sycl-tla/pull/817))**
+- **Fix inductor UTs workflow ([#823](https://github.com/intel/sycl-tla/pull/823))**
+- **Fix BMG EVT workflow to run on any BMG runner ([#831](https://github.com/intel/sycl-tla/pull/831))**
+- **Fix bare ushort in host-context templates on Windows ([#835](https://github.com/intel/sycl-tla/pull/835))**
+- **Fix -Werror and g++ host build errors ([#865](https://github.com/intel/sycl-tla/pull/865))**
+
+### Documentation
+- **Clean up NV references, make public repo Intel-first ([#821](https://github.com/intel/sycl-tla/pull/821))**
+
+## [SYCL*TLA 0.9.1](https://github.com/intel/sycl-tla/releases/tag/v0.9.1) (2026-06-11)
+### Enhancements
+- **Support Stream-K GEMM ops in Python API ([#800](https://github.com/intel/sycl-tla/pull/800))**
+- **Support fast path for LinearCombination in xe_epilogue ([#802](https://github.com/intel/sycl-tla/pull/802))**
+- **Support event-less launch when profiling is disabled in GemmUniversalAdapter ([#803](https://github.com/intel/sycl-tla/pull/803))**
+- **Support subbyte reorder ([#793](https://github.com/intel/sycl-tla/pull/793))**
+- **Add Handler-less and Event-less support in launch APIs ([#794](https://github.com/intel/sycl-tla/pull/794))**
+- **Add SYCL subgroup lane index to canonical_lane_idx() ([#816](https://github.com/intel/sycl-tla/pull/816))**
+- **Add memory-budget-based bounded buffer for EventManager ([#795](https://github.com/intel/sycl-tla/pull/795))**
+- **Add more PyTorch GEMM configs ([#789](https://github.com/intel/sycl-tla/pull/789))**
+- **Reverse Q scheduling order in FMHA tile scheduler ([#814](https://github.com/intel/sycl-tla/pull/814))**
+- **Refine SLM r2s/s2r to reuse UniversalCopy without vectorization ([#776](https://github.com/intel/sycl-tla/pull/776))**
+- **Refine barrier API ([#810](https://github.com/intel/sycl-tla/pull/810))**
+- **Drop redundant __INTEL_LLVM_COMPILER checks ([#801](https://github.com/intel/sycl-tla/pull/801))**
+
+### Bug Fixes
+- **Fix shapes parameter issue in the MoE grouped GEMMs ([#820](https://github.com/intel/sycl-tla/pull/820))**
+- **Fix average runtime and GFLOPS calculation in example 10 ([#818](https://github.com/intel/sycl-tla/pull/818))**
+- **Fix rem mask of SDPA ([#813](https://github.com/intel/sycl-tla/pull/813))**
+- **Fix int32 overflow in MoE GEMM for large expert counts ([#804](https://github.com/intel/sycl-tla/pull/804))**
+- **Fix sub-byte pointer arithmetic and zero buffer allocation in grouped GEMM ([#790](https://github.com/intel/sycl-tla/pull/790))**
+- **Fix wrong constexpr/lifetime evaluation ([#799](https://github.com/intel/sycl-tla/pull/799))**
+
+### Documentation
+- **Align build commands across README ([#788](https://github.com/intel/sycl-tla/pull/788))**
+- **Update googlebenchmark to v1.9.5 ([#797](https://github.com/intel/sycl-tla/pull/797))**
+- **Update PyTorch commit for cutlass-inductor workflow ([#808](https://github.com/intel/sycl-tla/pull/808))**
+- **Update inductor workflow ([#806](https://github.com/intel/sycl-tla/pull/806))**
+
 ## [SYCL*TLA 0.9](https://github.com/intel/sycl-tla/releases/tag/v0.9) (2026-04-30)
 ### Enhancements
 - **Support FP8 upconversion for CuTe SLM Copy ([#772](https://github.com/intel/sycl-tla/pull/772))**

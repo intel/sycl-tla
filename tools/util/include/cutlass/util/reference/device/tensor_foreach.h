@@ -142,8 +142,12 @@ struct BlockForEach {
 #if defined (CUTLASS_ENABLE_SYCL)
       // TODO: query the queue for block size
       block_size = 128;
-      // Ensure global range doesn't overflow int
-      grid_size = std::min(capacity, static_cast<size_t>(std::numeric_limits<int>::max())) / block_size;
+      // Round up, so a buffer smaller than one block still gets a work-group (the
+      // kernel's grid-stride loop covers the rest), and keep the global range within int.
+      // The ceil-div adds nothing to capacity, so it cannot wrap.
+      grid_size = static_cast<int>(std::min(
+          capacity / block_size + (capacity % block_size != 0),
+          static_cast<size_t>(std::numeric_limits<int>::max() / block_size)));
 #else
       // if grid_size or block_size are zero, query occupancy using the CUDA Occupancy API
       cudaError_t result = cudaOccupancyMaxPotentialBlockSize(
