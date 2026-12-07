@@ -230,4 +230,76 @@ struct XE_1D_STORE_GLOBAL {
     #endif
   }
 };
+
+namespace detail {
+// Block message data type for N elements of type T (scalar for N == 1).
+template <class T, int N>
+using xe_slm_block_t = conditional_t<N == 1, uint_bit_t<sizeof_bits_v<T>>,
+                                     intel::vector_t<uint_bit_t<sizeof_bits_v<T>>, N>>;
+} // end namespace detail
+
+// Subgroup block load from SLM: S is the SLM element (16 or 32 bits), D the per-work-item register
+// block of N = sizeof(D) / sizeof(S) elements. Element v of work-item t is (&src)[v * sg_size + t].
+// `src` is the block base, the same for every work-item of the subgroup; it must be in SLM and
+// 16 B aligned, and all work-items of the subgroup must be active. Call as Op::copy(base, regs)
+// or cute::copy(Copy_Atom, src, dst) with a 1-element SLM tensor at the base; not for make_tiled_copy.
+// Use instead of XE_1D_LDSM (per-work-item address, contiguous elements per work-item) when the
+// subgroup reads one contiguous striped block: one scalar address, transposed block messages.
+template <class S, class D = S>
+struct XE_1D_LDSM_BLOCK {
+  using SRegisters = S[1];
+  using DRegisters = D[1];
+
+  CUTE_STATIC_ASSERT(sizeof(S) == 2 || sizeof(S) == 4, "SLM element must be 16 or 32 bits");
+  CUTE_STATIC_ASSERT(sizeof(D) % sizeof(S) == 0, "dst failed to vectorize into registers");
+  static constexpr int N = sizeof(D) / sizeof(S);
+  CUTE_STATIC_ASSERT(N == 1 || N == 2 || N == 4 || N == 8, "register vector only supports 1, 2, 4, 8");
+
+  template <class S_, class D_>
+  CUTE_HOST_DEVICE static void
+  copy(S_ const& src, D_& dst) {
+    #if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
+      CUTE_STATIC_ASSERT(sizeof(S_) == sizeof(S));
+      CUTE_STATIC_ASSERT(sizeof(D_) == sizeof(D));
+      using Word = uint_bit_t<sizeof_bits_v<S>>;
+      using Block = detail::xe_slm_block_t<S, N>;
+      auto local = sycl::address_space_cast<sycl::access::address_space::local_space,
+                                            sycl::access::decorated::yes>(reinterpret_cast<Word const*>(&src));
+      *reinterpret_cast<Block*>(&dst) = __spirv_SubgroupBlockReadINTEL<Block>(local.get_decorated());
+    #else
+      CUTE_INVALID_CONTROL_PATH("Trying to use SLM block loads on non-Xe hardware");
+    #endif
+  }
+};
+
+// Subgroup block store to SLM: S is the per-work-item register block of N = sizeof(S) / sizeof(D)
+// elements, D the SLM element (16 or 32 bits). Element v of work-item t goes to (&dst)[v * sg_size + t].
+// Same requirements and call forms as XE_1D_LDSM_BLOCK. Use instead of XE_1D_STSM when the
+// subgroup writes one contiguous striped block.
+template <class S, class D = S>
+struct XE_1D_STSM_BLOCK {
+  using SRegisters = S[1];
+  using DRegisters = D[1];
+
+  CUTE_STATIC_ASSERT(sizeof(D) == 2 || sizeof(D) == 4, "SLM element must be 16 or 32 bits");
+  CUTE_STATIC_ASSERT(sizeof(S) % sizeof(D) == 0, "src failed to vectorize into registers");
+  static constexpr int N = sizeof(S) / sizeof(D);
+  CUTE_STATIC_ASSERT(N == 1 || N == 2 || N == 4 || N == 8, "register vector only supports 1, 2, 4, 8");
+
+  template <class S_, class D_>
+  CUTE_HOST_DEVICE static void
+  copy(S_ const& src, D_& dst) {
+    #if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
+      CUTE_STATIC_ASSERT(sizeof(S_) == sizeof(S));
+      CUTE_STATIC_ASSERT(sizeof(D_) == sizeof(D));
+      using Word = uint_bit_t<sizeof_bits_v<D>>;
+      using Block = detail::xe_slm_block_t<D, N>;
+      auto local = sycl::address_space_cast<sycl::access::address_space::local_space,
+                                            sycl::access::decorated::yes>(reinterpret_cast<Word*>(&dst));
+      __spirv_SubgroupBlockWriteINTEL(local.get_decorated(), *reinterpret_cast<Block const*>(&src));
+    #else
+      CUTE_INVALID_CONTROL_PATH("Trying to use SLM block stores on non-Xe hardware");
+    #endif
+  }
+};
 } // end namespace cute

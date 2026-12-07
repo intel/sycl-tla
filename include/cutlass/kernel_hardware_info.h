@@ -38,6 +38,12 @@
 #include "cutlass/trace.h"
 #endif
 #include <cute/int_tuple.hpp>
+#if defined(CUTLASS_ENABLE_SYCL) && defined(__linux__)
+#include <dirent.h>
+#include <cstring>
+#include <fstream>
+#include <string>
+#endif
 
 namespace cutlass {
 
@@ -72,6 +78,55 @@ struct KernelHardwareInfo {
 #endif
     return multiprocessor_count;
   }
+  // Number of device-memory channels the driver reports for this device, or 0 when it
+  // does not report them. Reads the xe driver's per-channel hwmon sensors
+  // (/sys/bus/pci/devices/<bdf>/hwmon/hwmon*/temp*_label = "vram_ch_<n>"): one per
+  // populated channel, none for a fused-off one, and readable without root.
+  static inline int
+  query_device_memory_channel_count(int device_id = 0) {
+#if defined(__linux__) && defined(SYCL_INTEL_TARGET)
+    auto& dev = compat::get_device(device_id);
+    if (!dev.has(sycl::aspect::ext_intel_pci_address)) {
+      return 0;
+    }
+    const std::string device_dir = "/sys/bus/pci/devices/" +
+        dev.get_info<sycl::ext::intel::info::device::pci_address>() + "/hwmon";
+    DIR* hwmon_dir = opendir(device_dir.c_str());
+    if (hwmon_dir == nullptr) {
+      return 0;
+    }
+    int channel_count = 0;
+    while (dirent* hwmon = readdir(hwmon_dir)) {
+      if (std::strncmp(hwmon->d_name, "hwmon", 5) != 0) {
+        continue;
+      }
+      const std::string sensor_dir = device_dir + "/" + hwmon->d_name;
+      DIR* sensors = opendir(sensor_dir.c_str());
+      if (sensors == nullptr) {
+        continue;
+      }
+      while (dirent* sensor = readdir(sensors)) {
+        const std::string name = sensor->d_name;
+        if (name.rfind("temp", 0) != 0 || name.size() < 6 ||
+            name.compare(name.size() - 6, 6, "_label") != 0) {
+          continue;
+        }
+        std::ifstream label_file(sensor_dir + "/" + name);
+        std::string label;
+        if (std::getline(label_file, label) && label.rfind("vram_ch_", 0) == 0) {
+          ++channel_count;
+        }
+      }
+      closedir(sensors);
+    }
+    closedir(hwmon_dir);
+    return channel_count;
+#else
+    (void)device_id;
+    return 0;
+#endif
+  }
+
   // Query maximum number of active clusters that could co-exist on the target device
   // based on kernel properties such as cluster dims and threadblock dims
   // Return 0 for Intel Xe12 and Xe20 architectures for now

@@ -43,6 +43,7 @@
 // Cutlass includes
 #include "cutlass/cutlass.h"
 #include "cutlass/complex.h"
+#include "cutlass/util/device_memory.h"
 #include "cutlass/util/reference/device/tensor_foreach.h"
 #include "cutlass/util/reference/host/tensor_fill.h"
 #include "cutlass/tensor_view.h"
@@ -186,7 +187,7 @@ void BlockFillRandomUniformCopyFromHost(
 
   cutlass::reference::host::BlockFillRandomUniform(buff.data(), capacity, seed, max, min, bits);
 
-  compat::memcpy<Element>(ptr, buff.data(), capacity);
+  cutlass::device_memory::copy_bytes(ptr, buff.data(), capacity * sizeof(Element));
   compat::wait();
 }
 

@@ -1,4 +1,4 @@
-![ALT](https://raw.githubusercontent.com/intel/sycl-tla/main/media/images/gemm-hierarchy-with-epilogue-no-labels.png "Complete CUDA GEMM decomposition")
+![ALT](https://raw.githubusercontent.com/intel/sycl-tla/main/media/images/gemm-hierarchy-with-epilogue-no-labels.png "Complete GEMM decomposition")
 
 # SYCL\* Templates for Linear Algebra (SYCL\*TLA)
 
@@ -46,32 +46,37 @@ Base NVIDIA CUTLASS Versions for SYCL*TLA releases:
 |0.6 | 4.2.0 |
 |0.7 | 4.2.1 |
 |0.8 | 4.2.1 |
+|0.9 | 4.2.1 |
+|0.9.1 | 4.2.1 |
+|0.9.5 | 4.2.1 |
 
-# What's New in SYCL*TLA 0.8
+# What's New in SYCL*TLA 0.9.5
 
-## [SYCL*TLA 0.8](https://github.com/intel/sycl-tla/releases/tag/v0.8) (2026-03-25)
-
-### Major Architecture Changes
-- **Support BMG G31 Platform ([#755](https://github.com/intel/sycl-tla/pull/755))**
-- **SLM Copy API functionalities and examples**
-  - Support CuTe copy engines for 1D LDSM/STSM operations with vISA ([#753](https://github.com/intel/sycl-tla/pull/753))
-  - Enable fusion example of 2 matmul operations through SLM Copy API ([#747](https://github.com/intel/sycl-tla/pull/747))
-  - Enable subgroup specialization example with SLM Copy API ([#735](https://github.com/intel/sycl-tla/pull/735))
-- **Support default sub-byte reorder for low-precision data types ([#709](https://github.com/intel/sycl-tla/pull/709))**
-
+## [SYCL*TLA 0.9.5](https://github.com/intel/sycl-tla/releases/tag/v0.9.5) (2026-12-xx)
 ### Enhancements
-- **Flash Attention Performance Improvements (for BMG and BF16)**:  
-  - Fix long context OOM issue ([#728](https://github.com/intel/sycl-tla/pull/728))
-  - Overall performance improved from ~45% to ~78% of peak([#728](https://github.com/intel/sycl-tla/pull/728), [#743](https://github.com/intel/sycl-tla/pull/743),[#749](https://github.com/intel/sycl-tla/pull/749),[#750](https://github.com/intel/sycl-tla/pull/750))
-  - Refine code and fix bugs ([#715](https://github.com/intel/sycl-tla/pull/715), [#716](https://github.com/intel/sycl-tla/pull/716),[#720](https://github.com/intel/sycl-tla/pull/720))
-- **Epilogue Visitor Tree (EVT) Enhancements**:
-  - Combine with SIGMOID function ([#686](https://github.com/intel/sycl-tla/pull/686))
-  - Add Relu variation test cases ([#693](https://github.com/intel/sycl-tla/pull/693))
-  - Enhance and refine code and test case([#703](https://github.com/intel/sycl-tla/pull/703), [#717](https://github.com/intel/sycl-tla/pull/717))
-- **GEMM Enhancements**:
-  - Support all GEMM tile shapes ([#738](https://github.com/intel/sycl-tla/pull/738))
-  - Enhance examples ([#726](https://github.com/intel/sycl-tla/pull/726))
-  
+- **Support CRI Platform**
+- **Use the latest dpctl release ([#853](https://github.com/intel/sycl-tla/pull/853))**
+- **Update dpctl.program namespace to dpctl.compiler ([#861](https://github.com/intel/sycl-tla/pull/861))**
+- **Allocate BMG CI jobs by memory ([#844](https://github.com/intel/sycl-tla/pull/844))**
+- **Remove duplicate CI jobs and assign build jobs ([#845](https://github.com/intel/sycl-tla/pull/845))**
+- **Increase CI timeout ([#843](https://github.com/intel/sycl-tla/pull/843))**
+- **Fix register spills in XeRowBroadcast/XeColBroadcast ([#815](https://github.com/intel/sycl-tla/pull/815))**
+- **Fix identity fast path double-rounding and add EpilogueTile divisibility guard ([#832](https://github.com/intel/sycl-tla/pull/832))**
+
+### Bug Fixes
+- **Fail the benchmark job when benchmarks fail ([#842](https://github.com/intel/sycl-tla/pull/842))**
+- **Fix EVT workflow on Ubuntu 26.04 runner ([#860](https://github.com/intel/sycl-tla/pull/860))**
+- **Fix Python Interface CI: pin dpctl and torch to match the 2025.3 SYCL runtime ([#862](https://github.com/intel/sycl-tla/pull/862))**
+- **Pin pytest for Inductor UTs and fix the dpctl.compiler failure in Python tests ([#863](https://github.com/intel/sycl-tla/pull/863))**
+- **Fix NumericConverter for SYCL device code (float→int32/int8/uint8) ([#817](https://github.com/intel/sycl-tla/pull/817))**
+- **Fix inductor UTs workflow ([#823](https://github.com/intel/sycl-tla/pull/823))**
+- **Fix BMG EVT workflow to run on any BMG runner ([#831](https://github.com/intel/sycl-tla/pull/831))**
+- **Fix bare ushort in host-context templates on Windows ([#835](https://github.com/intel/sycl-tla/pull/835))**
+- **Fix -Werror and g++ host build errors ([#865](https://github.com/intel/sycl-tla/pull/865))**
+
+### Documentation
+- **Clean up NV references, make public repo Intel-first ([#821](https://github.com/intel/sycl-tla/pull/821))**
+    
 **See the [CHANGELOG](https://github.com/intel/sycl-tla/blob/main/CHANGELOG-SYCL.md) for details of all past releases and updates.**
 
 # CuTe
@@ -155,11 +160,10 @@ for details on which kernels require which target architectures.
 
 # Documentation
 
-CUTLASS is described in the following documents and the accompanying
-[Doxygen documentation](https://nvidia.github.io/cutlass).
+SYCL*TLA is described in the following documents.
 
-- [Quick Start Guide](https://github.com/intel/sycl-tla/blob/main/media/docs/cpp/quickstart.md) - basics of building and running CUTLASS
-- [Functionality](https://github.com/intel/sycl-tla/blob/main/media/docs/cpp/functionality.md) - summarizes functionality available in CUTLASS
+- [Quick Start Guide](https://github.com/intel/sycl-tla/blob/main/media/docs/cpp/quickstart.md) - basics of building and running SYCL*TLA
+- [Functionality](https://github.com/intel/sycl-tla/blob/main/media/docs/cpp/functionality.md) - summarizes functionality available in SYCL*TLA
 - [Efficient GEMM in CUDA](https://github.com/intel/sycl-tla/blob/main/media/docs/cpp/efficient_gemm.md) - describes how GEMM kernels may be implemented efficiently in CUDA
 - [CUTLASS 3.x Design](https://github.com/intel/sycl-tla/blob/main/media/docs/cpp/cutlass_3x_design.md) - describes the CUTLASS 3.x design, its benefits, and how CuTe enables us to write much more composable components
 - [GEMM API 3.x](https://github.com/intel/sycl-tla/blob/main/media/docs/cpp/gemm_api_3x.md) - describes the CUTLASS 3.x GEMM model and C++ template concepts
@@ -222,10 +226,10 @@ $  CC=icx CXX=icpx cmake .. -G Ninja -DCUTLASS_ENABLE_SYCL=ON -DDPCPP_HOST_COMPI
 From the `build/` directory, compile and run the SYCL*TLA unit tests by building the target `test_unit` with make.
 
 The unit tests are organized as several binaries mirroring the top-level namespaces of SYCL*TLA,
-and they may be executed in parallel via make's `-j` command line argument.
+and they may be executed in parallel via Ninja's `-j` command line argument.
 
 ```bash
-$ make test_unit -j
+$ ninja test_unit -j$(nproc)
 ...
 ...
 ...

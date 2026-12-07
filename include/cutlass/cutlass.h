@@ -36,6 +36,15 @@
 
 #pragma once
 
+#if defined(SYCL_INTEL_TARGET)
+#undef SYCL_INTEL_TARGET
+#if __SYCL_TARGET_INTEL_GPU_CRI__
+#define SYCL_INTEL_TARGET 35
+#else
+#define SYCL_INTEL_TARGET 20
+#endif
+#endif
+
 #include "cutlass/detail/helper_macros.hpp"
 #include <cutlass/gpu_generics.h>
 
@@ -110,49 +119,6 @@ CUTLASS_HOST_DEVICE bool thread0() {
   #endif
 }
 
-/// Returns a lane index in the warp. The threads in warp may not be convergent
-CUTLASS_DEVICE
-int canonical_lane_idx() { 
-  #if defined(__CUDA_ARCH__)
-    return threadIdx.x % NumThreadsPerWarp;
-  #else
-    return 0;
-  #endif
-}
-
-/// Returns a warp-uniform value indicating the canonical warp index of the calling threads.
-/// Threads within the warp must be converged.
-CUTLASS_DEVICE
-int canonical_warp_idx_sync() { 
-  #if defined(__CUDA_ARCH__)
-    return __shfl_sync(0xffffffff, threadIdx.x / NumThreadsPerWarp, 0);
-  #else
-    return 0;
-  #endif
-}
-
-/// Returns a warp index in the CTA. The threads in warp may not be convergent
-/// As it doesn't sync the warp, it faster and allows forward progress
-CUTLASS_DEVICE
-int canonical_warp_idx() { 
-  #if defined(__CUDA_ARCH__)
-    return threadIdx.x / NumThreadsPerWarp;
-  #else
-    return 0;
-  #endif
-}
-
-/// Returns a warp-uniform value indicating the canonical warp group index of the calling threads.
-/// Threads within the warp must be converged.
-CUTLASS_DEVICE
-int canonical_warp_group_idx() {
-  #if defined(__CUDA_ARCH__)
-    return __shfl_sync(0xffffffff, threadIdx.x / NumThreadsPerWarpGroup, 0);
-  #else
-    return 0;
-  #endif
-}
-
 #if defined(SYCL_INTEL_TARGET)
 CUTLASS_DEVICE
 auto get_sub_group_id() {
@@ -168,6 +134,57 @@ auto get_sub_group_local_id() {
                     .get_local_id()[0];
 }
 #endif
+
+/// Returns a lane index in the warp/subgroup. The threads in warp may not be convergent
+CUTLASS_DEVICE
+int canonical_lane_idx() {
+  #if defined(__CUDA_ARCH__)
+    return threadIdx.x % NumThreadsPerWarp;
+  #elif defined(SYCL_INTEL_TARGET)
+    return get_sub_group_local_id();
+  #else
+    return 0;
+  #endif
+}
+
+/// Returns a warp-uniform value indicating the canonical warp index of the calling threads.
+/// Threads within the warp must be converged.
+CUTLASS_DEVICE
+int canonical_warp_idx_sync() {
+  #if defined(__CUDA_ARCH__)
+    return __shfl_sync(0xffffffff, threadIdx.x / NumThreadsPerWarp, 0);
+  #elif defined(SYCL_INTEL_TARGET)
+    return sycl::ext::oneapi::this_work_item::get_sub_group().get_group_linear_id();
+  #else
+    return 0;
+  #endif
+}
+
+/// Returns a warp index in the CTA. The threads in warp may not be convergent
+/// As it doesn't sync the warp, it faster and allows forward progress
+CUTLASS_DEVICE
+int canonical_warp_idx() {
+  #if defined(__CUDA_ARCH__)
+    return threadIdx.x / NumThreadsPerWarp;
+  #elif defined(SYCL_INTEL_TARGET)
+    return sycl::ext::oneapi::this_work_item::get_sub_group().get_group_linear_id();
+  #else
+    return 0;
+  #endif
+}
+
+/// Returns a warp-uniform value indicating the canonical warp group index of the calling threads.
+/// Threads within the warp must be converged.
+CUTLASS_DEVICE
+int canonical_warp_group_idx() {
+  #if defined(__CUDA_ARCH__)
+    return __shfl_sync(0xffffffff, threadIdx.x / NumThreadsPerWarpGroup, 0);
+  #elif defined(SYCL_INTEL_TARGET)
+    return sycl::ext::oneapi::this_work_item::get_sub_group().get_group_linear_id();
+  #else
+    return 0;
+  #endif
+}
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 }  // namespace cutlass

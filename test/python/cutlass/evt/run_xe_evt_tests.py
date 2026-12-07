@@ -30,9 +30,12 @@
 #################################################################################################
 
 import argparse
+import subprocess
 import sys
+import tempfile
 import unittest
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 from utils.test_report import write_test_results_to_csv, print_test_summary, TestResultWithSuccesses
 
@@ -65,6 +68,7 @@ TEST_SUITES = {
         'evt_mixed_xe_sm80_90.TestEVTMixed.test_no_lca',
         'evt_mixed_xe_sm80_90.TestEVTMixed.test_mixed_dag',
         'evt_mixed_xe_sm80_90.TestEVTMixed.test_mixed_dag_no_batch',
+        'evt_mixed_xe_sm80_90.TestEVTMixed.test_mixed_dag_no_batch_block2d',
         'evt_layout_xe_sm80_90.TestEVTLayout.test_permute_1',
         'evt_layout_xe_sm80_90.TestEVTLayout.test_reshape',
         'evt_layout_xe_sm80_90.TestEVTLayout.test_reshape2'
@@ -132,6 +136,56 @@ def run_test_suite(suite_name, write_csv=False):
     return results.wasSuccessful(), results
 
 
+def _flatten(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from _flatten(item)
+        else:
+            yield item
+
+
+# Compiles a test's kernels into the shared cache without launching them on the GPU.
+_PRECOMPILE = """
+import sys, unittest
+import cutlass_cppgen.backend
+sys.modules['cutlass_cppgen.backend.operation'].ExecutableOperation.run_with_sycl = lambda *a, **k: None
+unittest.main(module=None, argv=['precompile', sys.argv[1]], exit=False)
+"""
+
+
+def _precompile(test_id, cache_dir, timeout):
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join(filter(None, [SCRIPT_DIR, env.get('PYTHONPATH')]))
+    try:
+        subprocess.run([sys.executable, '-c', _PRECOMPILE, test_id], cwd=cache_dir, env=env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print(f"Precompile timed out after {timeout} s: {test_id}", flush=True)
+
+
+def run_test_suite_parallel(suite_name, jobs, timeout, write_csv=False):
+    """Compile all kernels with `jobs` processes, then run the suite serially on the GPU."""
+    if suite_name not in TEST_SUITES:
+        print(f"Error: Test suite '{suite_name}' not found.")
+        print("\nUse --list to see available test suites.")
+        return False, None
+
+    tests = [t.id() for t in _flatten(unittest.TestLoader().loadTestsFromNames(TEST_SUITES[suite_name]))]
+    jobs = min(jobs, len(tests))
+    # Kernel execution stays serial: concurrent processes on one GPU corrupt results.
+    with tempfile.TemporaryDirectory(prefix='evt_cache_') as cache_dir:
+        print(f"Precompiling {len(tests)} tests with {jobs} parallel jobs", flush=True)
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            for future in [pool.submit(_precompile, t, cache_dir, timeout) for t in tests]:
+                future.result()
+        cwd = os.getcwd()
+        os.chdir(cache_dir)
+        try:
+            return run_test_suite(suite_name, write_csv)
+        finally:
+            os.chdir(cwd)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description='Run EVT test suites',
@@ -163,6 +217,20 @@ Examples:
         help='Write test results to CSV file (format: test_results_<suite>_<timestamp>.csv)'
     )
     
+    parser.add_argument(
+        '-p', '--parallel',
+        type=int,
+        default=1,
+        help='Precompile kernels with this many processes before running the suite (default: 1, no precompile)'
+    )
+
+    parser.add_argument(
+        '--timeout',
+        type=int,
+        default=1800,
+        help='Per-test precompile timeout in seconds when --parallel > 1 (default: 1800)'
+    )
+
     args = parser.parse_args()
     
     if args.list:
@@ -174,7 +242,10 @@ Examples:
         print("\nError: Please specify a test suite using -j/--job or use --list to see available suites.")
         return 1
     
-    success, results = run_test_suite(args.job, args.output)
+    if args.parallel > 1:
+        success, results = run_test_suite_parallel(args.job, args.parallel, args.timeout, args.output)
+    else:
+        success, results = run_test_suite(args.job, args.output)
     
     if not success:
         print(f"\nTest suite '{args.job}' failed!")

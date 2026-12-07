@@ -26,15 +26,16 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-set(TEST_BATCHES --l=2)
+set(TEST_ARGS --l=2)
 
 cutlass_example_add_executable(
   03_bmg_gemm_streamk
   03_bmg_gemm_streamk.cpp
   TEST_COMMAND_OPTIONS
-  TEST_BATCHES
+  TEST_ARGS
 )
-if(NOT DPCPP_SYCL_TARGET STREQUAL "spir64")
+
+if (NOT DPCPP_SYCL_TARGET STREQUAL "spir64")
   # TODO(codeplay): Remove these once IGC VectorAliasThreshold issue is fixed
   target_link_options( 03_bmg_gemm_streamk PRIVATE -Xs "-options \"-igc_opts 'VectorAliasBBThreshold=10000'\"" )
 endif()

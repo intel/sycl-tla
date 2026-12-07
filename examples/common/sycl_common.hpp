@@ -44,10 +44,44 @@ bool is_close(T a, T b, float atol, float rtol) {
 }
 
 template <class, class, class> class convert_dtype_name;
+template <class, class, class> class convert_dtype_slice_name;
 
 template <typename SrcT, typename DstT, typename Runner>
 void convert_dtype(const SrcT* d_src, DstT* d_dst, size_t size) {
   compat::get_default_queue().parallel_for<convert_dtype_name<SrcT, DstT, Runner>>(size, [=](auto indx) {
-    d_dst[indx] = static_cast<DstT>(d_src[indx]);
+    if constexpr (cute::sizeof_bits_v<SrcT> < 8) {
+      d_dst[indx] = static_cast<DstT>(cute::subbyte_iterator<const SrcT>(d_src)[indx].get());
+    } else {
+      d_dst[indx] = static_cast<DstT>(d_src[indx]);
+    }
   }).wait();
+}
+
+// Bounded slice + scalar overload: source_offset selects the first converted element (in
+// logical, sub-byte-safe SrcT units), count bounds the kernel to that slice, and scalar applies
+// a per-call dequantization multiplier so callers do not need a separate scaling pass. Slices
+// stay well within int range, so this runs directly on device.
+template <typename SrcT, typename DstT, typename Runner>
+void convert_dtype(const SrcT* d_src, size_t source_offset, size_t count, DstT* d_dst, float scalar = 1.0f) {
+  if (count == 0) {
+    return;
+  }
+  if constexpr (cute::sizeof_bits_v<SrcT> < 8) {
+    size_t const bit_offset = source_offset * size_t(cute::sizeof_bits_v<SrcT>);
+    auto const* src_bytes = reinterpret_cast<uint8_t const*>(d_src) + bit_offset / 8;
+    auto const bit_start = static_cast<uint8_t>(bit_offset % 8);
+    auto source_iter = cute::subbyte_iterator<const SrcT>(src_bytes, bit_start);
+    compat::get_default_queue().parallel_for<convert_dtype_slice_name<SrcT, DstT, Runner>>(count, [=](auto indx) {
+      d_dst[indx] = static_cast<DstT>(static_cast<float>(source_iter[indx].get()) * scalar);
+    }).wait();
+  } else {
+    compat::get_default_queue().parallel_for<convert_dtype_slice_name<SrcT, DstT, Runner>>(count, [=](auto indx) {
+      d_dst[indx] = static_cast<DstT>(static_cast<float>(d_src[source_offset + indx]) * scalar);
+    }).wait();
+  }
+}
+
+template <typename SrcT, typename DstT, typename Runner>
+void convert_dtype(const cutlass::DeviceAllocation<SrcT>& src, cutlass::DeviceAllocation<DstT>& dst) {
+  convert_dtype<SrcT, DstT, Runner>(src.get(), dst.get(), src.size());
 }

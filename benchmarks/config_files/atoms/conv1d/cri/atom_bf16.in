@@ -1,0 +1,26 @@
+# Conv1d atom benchmark (cutlass_benchmarks_conv1d_atom_xe) — CRI (Xe-3.5), BF16
+#
+# Format per line:
+#   Conv1dConfig_BF16_FP32 --bm_name=<label>
+#       --batch=<B> --num_v_heads=<H> --num_k_heads=<G>
+#       --head_k_dim=<Dk> --head_v_dim=<Dv> --seq_len=<S>
+#       --conv_width=<2|4|8> [--pos_per_tile=<1|2|4|8>] [--blocks_per_sg=<1|2>]
+#       [--activation=<0|1>] [--inst_count=<N>] --iterations=<N> [--verify=1]
+#
+# Shapes are in GDN model terms: conv_dim = 2*Hk*Dk + Hv*Dv, tokens
+# padded to 64 per sequence. At the production shape conv_dim = 12288, a multiple
+# of both 256 (blocks_per_sg=1) and 512 (blocks_per_sg=2) channels per work-group.
+# pos_per_tile=1 -> 8 is what position tiling buys.
+
+Conv1dConfig_BF16_FP32 --bm_name=conv1d_bf16 --batch=1 --num_v_heads=64 --num_k_heads=16 --head_k_dim=128 --head_v_dim=128 --seq_len=4096 --conv_width=4 --pos_per_tile=1 --iterations=100
+Conv1dConfig_BF16_FP32 --bm_name=conv1d_bf16 --batch=1 --num_v_heads=64 --num_k_heads=16 --head_k_dim=128 --head_v_dim=128 --seq_len=4096 --conv_width=4 --pos_per_tile=8 --iterations=100
+Conv1dConfig_BF16_FP32 --bm_name=conv1d_bf16 --batch=1 --num_v_heads=64 --num_k_heads=16 --head_k_dim=128 --head_v_dim=128 --seq_len=8192 --conv_width=4 --pos_per_tile=8 --iterations=100
+Conv1dConfig_BF16_FP32 --bm_name=conv1d_bf16 --batch=1 --num_v_heads=64 --num_k_heads=16 --head_k_dim=128 --head_v_dim=128 --seq_len=16384 --conv_width=4 --pos_per_tile=8 --iterations=100
+Conv1dConfig_BF16_FP32 --bm_name=conv1d_bf16 --batch=1 --num_v_heads=64 --num_k_heads=16 --head_k_dim=128 --head_v_dim=128 --seq_len=4096 --conv_width=2 --pos_per_tile=8 --iterations=100
+Conv1dConfig_BF16_FP32 --bm_name=conv1d_bf16 --batch=1 --num_v_heads=64 --num_k_heads=16 --head_k_dim=128 --head_v_dim=128 --seq_len=4096 --conv_width=8 --pos_per_tile=8 --iterations=100
+Conv1dConfig_BF16_FP32 --bm_name=conv1d_bf16 --batch=1 --num_v_heads=64 --num_k_heads=16 --head_k_dim=128 --head_v_dim=128 --seq_len=4096 --conv_width=4 --pos_per_tile=2 --iterations=100
+Conv1dConfig_BF16_FP32 --bm_name=conv1d_bf16 --batch=1 --num_v_heads=64 --num_k_heads=16 --head_k_dim=128 --head_v_dim=128 --seq_len=4096 --conv_width=4 --pos_per_tile=4 --iterations=100
+Conv1dConfig_BF16_FP32 --bm_name=conv1d_bf16 --batch=1 --num_v_heads=64 --num_k_heads=16 --head_k_dim=128 --head_v_dim=128 --seq_len=4096 --conv_width=4 --pos_per_tile=8 --blocks_per_sg=2 --iterations=100
+Conv1dConfig_BF16_FP32 --bm_name=conv1d_bf16_prefill_s1 --batch=1 --num_v_heads=64 --num_k_heads=16 --head_k_dim=128 --head_v_dim=128 --seq_len=1 --conv_width=4 --pos_per_tile=8 --iterations=100
+Conv1dConfig_BF16_FP32 --bm_name=conv1d_bf16_prefill_s1 --batch=128 --num_v_heads=64 --num_k_heads=16 --head_k_dim=128 --head_v_dim=128 --seq_len=1 --conv_width=4 --pos_per_tile=8 --iterations=100
+Conv1dConfig_BF16_FP32 --bm_name=conv1d_bf16 --batch=1 --num_v_heads=64 --num_k_heads=16 --head_k_dim=128 --head_v_dim=128 --seq_len=4096 --conv_width=4 --pos_per_tile=8 --activation=0 --iterations=100

@@ -51,6 +51,16 @@ clear(Tensor<Engine, Layout>&& tensor)
 //
 // Set elements to zero
 //
+// Xe/IGC caveat: on a register fragment whose element type is sub-dword
+// (bfloat16_t, half_t, ...), IGC may widen this zero-fill into dword stores and
+// emit a dword-typed vISA alias over a base it declared `align=word`. Its own
+// finalizer then rejects that with
+//   "base variable must be at least type-aligned to this variable".
+// C++ alignment cannot prevent it: ArrayEngine already uses
+// array_aligned<T,N,Alignment=16>, but `alignas` does not propagate to the vISA
+// `.decl align=` of a register-promoted variable. If you hit this, replace the
+// clear() with a CUTE_NO_UNROLL scalar store loop at the call site; see
+// cutlass/epilogue/collective/xe_epilogue.hpp for a worked example.
 template <class Engine, class Layout>
 CUTE_HOST_DEVICE
 void

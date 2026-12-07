@@ -19,14 +19,19 @@ examples/
 ├── 00_bmg_gemm/                     # Intel GPU examples
 ├── 01_bmg_gemm_with_collective_builder/
 ├── ...
+├── 12_bmg_moe_gemm_cute_interface/
 ├── 13_bmg_gemm_bias/
+├── ...
+├── 50_xe35_block_scaled_gemm/
+├── 51_xe35_block_scaled_grouped_gemm/
+├── 54_xe35_moe_grouped_gemm/        # MoE grouped GEMM, one target per dtype
+├── 58_xe35_gemm_evt/                # One explicit EVT example per epilogue fusion op
+├── ...
 ├── cute/                            # CuTe tutorial examples
 │   └── tutorial/                    
-├── generics/                        # Device-agnostic SYCL examples
-│   └── device_agnostic/
-└── nv_sycl/                         # NVIDIA SYCL examples
-    ├── 00_ampere_tf32_tensorop_gemm/
-    └── 01_gemm_softmax/
+└── generics/                        # Device-agnostic SYCL examples
+    └── device_agnostic/
+
 ```
 
 ## SYCL*TLA Examples for Intel GPUs
@@ -77,9 +82,49 @@ The following examples are optimized for Intel GPU architectures using SYCL:
 
     Mixed precision Grouped GEMM operations on Intel PVC/BMG
 
+* [11_xe20_cutlass_library](11_xe20_cutlass_library/)
+
+    Builds a shared library exporting a BF16 GEMM on Intel Xe2 (BMG) for use from Python via ctypes
+
+* [12_bmg_moe_gemm_cute_interface](12_bmg_moe_gemm_cute_interface/)
+
+    Mixture-of-Experts (MoE) GEMM on Intel Xe2 (BMG) built on the CuTe Group GEMM interface
+
 * [13_bmg_gemm_bias](13_bmg_gemm_bias/)
 
     Examples for testing simple GEMM with bias addition on Intel PVC/BMG
+
+* [50_xe35_block_scaled_gemm](50_xe35_block_scaled_gemm/)
+
+    Block scaled GEMM on Intel CRI
+
+* [51_xe35_block_scaled_grouped_gemm](51_xe35_block_scaled_grouped_gemm/)
+
+    Block scaled groupped GEMM on Intel CRI
+
+* [54_xe35_moe_grouped_gemm](54_xe35_moe_grouped_gemm/)
+
+    One greedy, persistent Mixture-of-Experts (MoE) grouped GEMM on Intel Xe3.5 (CRI),
+    with work stealing (an atomic tile handout) on prefill shapes, built on the Xe MoE collective
+    (`include/cutlass/gemm/collective/xe_moe_*.hpp`) and the Xe MoE store epilogue; one
+    target per dtype (bf16, fp8 tensor-scaled, fp8 block-scaled, mxfp8, mxfp4, mxfp4 x
+    mxfp8, int4 x int8).
+
+* [57_xe35_gdn](57_xe35_gdn/)
+
+    Vendored GDN kernels on Intel CRI (copied into the example): chunkwise prefill,
+    with and without the causal conv1d front-end, decode, MTP decode and the decode-side
+    conv. Its coverage suites launch and verify every kernel instance their source builds, so
+    CuTe / CUTLASS API changes stay tested for correctness and perf in SYCL*TLA CI. Its
+    README lists its local changes to the copy.
+
+* [58_xe35_gemm_evt](58_xe35_gemm_evt/)
+
+    GEMM epilogues on Intel CRI written as explicit Epilogue Visitor Trees, one target per
+    fusion op: LinearCombination, LinCombEltAct, LinCombDeEltAct, LinCombPerRowBias,
+    LinCombPerColBias, LinCombPerRowBiasEltAct, LinCombPerRowBiasEltActAux, LinCombSplitK,
+    LinCombSoftmaxRow and XeLinCombTopKSoftmaxCol. Softmax and top-K softmax still run on the
+    legacy Xe pipeline.
 
 ## Device-Agnostic SYCL Examples
 
@@ -89,34 +134,20 @@ These examples work across different SYCL implementations and devices:
 
     Generic GEMM kernel implementation that can be executed on any SYCL-compatible device
 
-## NVIDIA SYCL Examples
-
-SYCL implementations of traditional NVIDIA CUDA examples:
-
-* [nv_sycl/00_ampere_tf32_tensorop_gemm](nv_sycl/00_ampere_tf32_tensorop_gemm/)
-
-    SYCL implementation demonstrating FP32 GEMM with implicit TF32 conversion for NVIDIA Ampere architecture
-
-* [nv_sycl/01_gemm_softmax](nv_sycl/01_gemm_softmax/)
-
-    SYCL implementation demonstrating GEMM fused with Softmax in mixed precision using NVIDIA Tensor Cores
-
-
-
 # CuTe - Programming Examples
 
-Examples that do not rely on CUTLASS and directly showcase the features of CuTe are located in [cutlass/examples/cute](./cute/).
+Examples that do not rely on CUTLASS and directly showcase the features of CuTe are located in [examples/cute](./cute/).
 
-Additionally, CuTe's core layout and layout algebra have their own test cases within [cutlass/test/unit/cute/core/](../test/unit/cute/core/) that users might find useful as examples of CuTe.
+Additionally, CuTe's core layout and layout algebra have their own test cases within [test/unit/cute/core/](../test/unit/cute/core/) that users might find useful as examples of CuTe.
 
 # Python Interface Examples
 
-Examples leveraging CUTLASS's [Python interface](../python/README.md) are located in [cutlass/examples/python](python/).
+Examples leveraging CUTLASS's [Python interface](../python/README.md) are located in [examples/python](python/).
 
 # Copyright
 
 Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved. \
-Copyright (C) 2025 Intel Corporation, All rights reserved.
+Copyright (C) 2025 - 2026 Intel Corporation, All rights reserved.
 SPDX-License-Identifier: BSD-3-Clause
 
 ```

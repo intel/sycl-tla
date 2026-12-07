@@ -35,6 +35,8 @@ Utility functions for interacting with the device
 """
 from __future__ import annotations
 
+import os
+
 from cutlass_cppgen.utils.lazy_import import lazy_import
 cuda = lazy_import("cuda.cuda")
 cudart =  lazy_import("cuda.cudart")
@@ -46,6 +48,11 @@ bmg_indicators = ["bmg", "battlemage", "xe20", "g21", "b580", "b60", "b70", "g31
 import cutlass_cppgen
 from cutlass_cppgen.utils.datatypes import is_cupy_tensor, is_numpy_tensor, is_torch_tensor
 from cutlass_library.arch_constants import ( INTEL_XE12, INTEL_XE20)
+
+
+def sycl_target_is_cri() -> bool:
+    """CRI is selected by the CI matrix through SYCL_TARGET, not by device name."""
+    return os.getenv("SYCL_TARGET", "").lower() in ("intel_gpu_cri", "cri")
 
 
 def check_cuda_errors(result: list):
@@ -88,7 +95,8 @@ def device_cc(device: int = -1) -> int:
         # Using '12' to encode Intel PVC as an integer in the expected format.
         intel_device = cutlass_cppgen._sycl_device
         device_name = intel_device.name.lower()
-        if any(indicator in device_name for indicator in bmg_indicators):
+        # CRI reuses the generic Xe (IntelXe) kernels; only the compile target differs.
+        if sycl_target_is_cri() or any(indicator in device_name for indicator in bmg_indicators):
             return INTEL_XE20
         return INTEL_XE12
 

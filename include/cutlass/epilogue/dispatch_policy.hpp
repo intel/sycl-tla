@@ -298,6 +298,9 @@ struct Sm120PtrArrayTmaWarpSpecialized {
 };
 
 #if defined (SYCL_INTEL_TARGET)
+// Specialization of the GEMM Epilogue for Intel Xe architectures.
+// This version is tuned for operations with a subgroup size of 16.
+// Suitable for use with Intel Battlemage (Xe2) and PVC (Xe) architectures.
 // Standard Xe epilogue.
 struct IntelXeGeneric {
   static constexpr int SubgroupSize = 16;

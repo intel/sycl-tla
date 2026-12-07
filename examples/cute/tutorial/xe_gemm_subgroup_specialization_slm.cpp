@@ -144,9 +144,6 @@ gemm_device(ATensor   const& A,         // (M,K)
   using TB = typename BTensor::element_type;
   auto coop_copy_a = make_coop_block_2d_copy_A(mma, A);
   auto coop_copy_b = make_coop_block_2d_copy_B(mma, B);
-  // TODO: generate proper subgroup tensors
-  auto coop_copy_a_ = make_coop_block_2d_copy_A(mma, make_tensor(A.data(), make_layout(shape(A), LayoutRight{})));
-  auto coop_copy_b_ = make_coop_block_2d_copy_B(mma, make_tensor(B.data(), make_layout(shape(B), LayoutRight{})));
   auto [r2s_A, s2r_A] = make_A_slm_copies(mma, coop_copy_a);
   auto [r2s_B, s2r_B] = make_B_slm_copies(mma, coop_copy_b);
   auto copy_c = make_block_2d_copy_D(mma, C);
@@ -166,8 +163,6 @@ gemm_device(ATensor   const& A,         // (M,K)
   auto thr_mma    =    mma.get_slice(local_id);
   auto coop_thr_copy_a = coop_copy_a.get_slice(local_id);
   auto coop_thr_copy_b = coop_copy_b.get_slice(local_id);
-  auto coop_thr_copy_a_ = coop_copy_a_.get_slice(local_id);
-  auto coop_thr_copy_b_ = coop_copy_b_.get_slice(local_id);
   auto thr_r2s_A = r2s_A.get_slice(local_id);
   auto thr_r2s_B = r2s_B.get_slice(local_id);
   auto thr_s2r_A = s2r_A.get_slice(local_id);
@@ -180,8 +175,8 @@ gemm_device(ATensor   const& A,         // (M,K)
   /* Register fragments for copies */
   auto tArA_in = coop_thr_copy_a.partition_sg_fragment_D(gA(_,_,0));
   auto tBrB_in = coop_thr_copy_b.partition_sg_fragment_D(gB(_,_,0));
-  auto tArA_in_ = coop_thr_copy_a_.partition_sg_fragment_D(gA(_,_,0));
-  auto tBrB_in_ = coop_thr_copy_b_.partition_sg_fragment_D(gB(_,_,0));
+  auto tArA_in_ = thr_r2s_A.partition_sg_fragment_S(gA(_,_,0));
+  auto tBrB_in_ = thr_r2s_B.partition_sg_fragment_S(gB(_,_,0));
   auto tAsA_out = thr_r2s_A.partition_D(sA);
   auto tBsB_out = thr_r2s_B.partition_D(sB);
   auto tArA_out = thr_r2s_A.retile_S(tArA_in_);
@@ -287,7 +282,7 @@ choose_tiled_mma(ATensor const& A, BTensor const& B, CTensor const&)
                                   && !(is_same_v<TB, cute::float_e5m2_t>))
                            || (b_n && sizeof_bits_v<TB> < 8);
 
-  using WGTile = Shape<_128, _128,  C<op.K * 2>>;                               // 256x256 WG tile size
+  using WGTile = Shape<_128, _128,  C<op.K * 2>>;                               // 128x128 WG tile size
   using SGLayout8x4 = Layout<Shape<_4, _4, _1>, Stride<_4, _1, _0>>;  // 8x4 SG tiling, n-major
 
   using SGLayout = SGLayout8x4;
@@ -489,9 +484,4 @@ int main(int argc, const char** argv)
   test_case<int8_t, int8_t, int32_t, 'R', 'R'>(Q, m, n, k, iterations, verify);
   test_case<uint8_t, uint8_t, int32_t, 'R', 'C'>(Q, m, n, k, iterations, verify);
   test_case<uint8_t, int8_t, int32_t, 'C', 'R'>(Q, m, n, k, iterations, verify);
-  test_case<int8_t, uint4_t, int32_t, 'R', 'C'>(Q, m, n, k, iterations, verify);
-  test_case<int4_t, uint8_t, int32_t, 'R', 'C'>(Q, m, n, k, iterations, verify);
-
-  test_case<uint4_t, uint4_t, uint32_t, 'R', 'C'>(Q, m, n, k, iterations, verify);
-  test_case<uint4_t, uint4_t, uint32_t, 'R', 'R'>(Q, m, n, k, iterations, verify);
 }

@@ -130,7 +130,8 @@ class ExecutableOperation:
         return err
 
     def run_with_sycl(self, launch_config, kernel_params, param_size, stream):
-        local_mem = dpctl.WorkGroupMemory(launch_config.shared_memory_capacity)
+        # A zero-sized local arg is dropped at submit, leaving the kernel one argument short.
+        local_mem = dpctl.WorkGroupMemory(max(launch_config.shared_memory_capacity, 1))
         raw_arg = dpctl.RawKernelArg(param_size, kernel_params)
         globalSize = [g * l for g, l in zip(launch_config.grid, launch_config.block)]
         globalSize.reverse()
