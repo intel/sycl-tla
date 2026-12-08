@@ -287,7 +287,7 @@ zero_after_load(uint32_t const* /* ptr */)
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
-CUTE_DEVICE inline float
+CUTE_DEVICE float
 schraudolph_saturating_bits(float x)
 {
 #if defined(__SYCL_DEVICE_ONLY__)

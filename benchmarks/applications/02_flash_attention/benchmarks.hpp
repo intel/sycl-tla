@@ -46,7 +46,9 @@ void register_flash_attention_prefill_benchmarks_mxfp8();
 void register_flash_attention_prefill_benchmarks_mxfp4();
 #endif
 
-static void register_flash_attention_decode_benchmarks() {
+// inline, not static: a g++ host pass emits unused static functions, and each executable links
+// only its own phase's registrations.
+inline void register_flash_attention_decode_benchmarks() {
   register_flash_attention_decode_benchmarks_bf16();
   register_flash_attention_decode_benchmarks_fp8();
   register_flash_attention_decode_benchmarks_fp8kv_fp16mma();
@@ -55,7 +57,7 @@ static void register_flash_attention_decode_benchmarks() {
 #endif
 }
 
-static void register_flash_attention_prefill_benchmarks() {
+inline void register_flash_attention_prefill_benchmarks() {
   register_flash_attention_prefill_benchmarks_bf16();
   register_flash_attention_prefill_benchmarks_fp8();
   register_flash_attention_prefill_benchmarks_fp8kv_fp16mma();
