@@ -412,9 +412,17 @@ struct XeFmhaFwdDecodeBase<128> {
     using ShapePV16KV128 = Shape<_16, PVTileN, _128>;
     using SubgroupLayoutQK16KV128 = Layout<Shape<Int<16 / SGTileQ::value>, _4, _1>>;
 
-    // Zero-SLM (ReduceK == 1) 4-SG Q32 and 5-SG Q40 for FP8 short-cache multi-wave grids
+    // Zero-SLM (ReduceK == 1) 1-SG Q8, 2-SG Q16, 4-SG Q32 and 5-SG Q40 for high-batch short/medium-cache grids
+    using ShapeQK8_1SG = Shape<_8, _32, QKTileK>;
+    using ShapePV8_1SG = Shape<_8, _64, _32>;
+    using SubgroupLayoutQK8_1SG = Layout<Shape<_1, _1, _1>>;
+    using ShapeQK16_2SG = Shape<_16, _32, QKTileK>;
+    using ShapePV16_2SG = Shape<_16, _64, _32>;
+    using ShapePV16_2SG_V128 = Shape<_16, _128, _32>;
+    using SubgroupLayoutQK16_2SG = Layout<Shape<_2, _1, _1>>;
     using ShapeQK32_4SG = Shape<_32, _32, QKTileK>;
     using ShapePV32_4SG = Shape<_32, _64, _32>;
+    using ShapePV32_4SG_V128 = Shape<_32, _128, _32>;
     using SubgroupLayoutQK32_4SG = Layout<Shape<_4, _1, _1>>;
     using ShapeQK40_5SG = Shape<_40, _32, QKTileK>;
     using ShapePV40_5SG = Shape<_40, _64, _32>;
@@ -432,12 +440,31 @@ struct XeFmhaFwdDecodeBase<128> {
     using ShapePV32  = Shape<_32, PVTileN, KVTileSize>;
     using ShapeOut32 = Shape<_32, HeadDimSize>;
     using SubgroupLayoutQK32 = Layout<Shape<Int<32 / SGTileQ::value>, SubgroupsK, _1>>;
+    using SubgroupLayoutQK32_2x8 = Layout<Shape<_2, SubgroupsK, _1>>;
 
-    // V-split (V=64, 2 V-tiles per KV head) shapes for under-occupied FP8 decode grids
-    using ShapePV8_V64   = Shape<_8,  _64, KVTileSize>;
-    using ShapeOut8_V64  = Shape<_8,  _64>;
-    using ShapePV16_V64  = Shape<_16, _64, KVTileSize>;
-    using ShapeOut16_V64 = Shape<_16, _64>;
+    // V-split (V=64, 2 V-tiles per KV head) and short-cache V=32 shapes for decode
+    using ShapePV8_V64       = Shape<_8,  _64, KVTileSize>;
+    using ShapeOut8_V64      = Shape<_8,  _64>;
+    using ShapePV16_V64      = Shape<_16, _64, KVTileSize>;
+    using ShapeOut16_V64     = Shape<_16, _64>;
+    using ShapePV32_V64      = Shape<_32, _64, KVTileSize>;
+    using ShapeOut32_V64     = Shape<_32, _64>;
+    using ShapePV32KV64_V64  = Shape<_32, _64, _64>;
+    using ShapeOut8_V32      = Shape<_8,  _32>;
+    // Single-pass BLK_K=512 (SG_K=64, 8 KV subgroups -> 1 KV iter for skv <= 512) Q8 / Q16 shapes.
+    using ShapeQK8KV512        = Shape<_8,  _512, QKTileK>;
+    using ShapePV8KV512_V32    = Shape<_8,  _32,  _512>;
+    using ShapePV8KV512_V64    = Shape<_8,  _64,  _512>;
+    using ShapeQK16KV512       = Shape<_16, _512, QKTileK>;
+    using ShapePV16KV512_V64   = Shape<_16, _64,  _512>;
+
+    // Larger-KV (BLK_K=256) and full-V (V=128) shapes for BF16 short/medium-cache decode.
+    using ShapeQK8KV256        = Shape<_8,  _256, QKTileK>;
+    using ShapePV8KV256_V64    = Shape<_8,  _64,  _256>;
+    using ShapePV8KV256_V128   = Shape<_8,  _128, _256>;
+    using ShapeQK16KV256       = Shape<_16, _256, QKTileK>;
+    using ShapePV16KV256_V64   = Shape<_16, _64,  _256>;
+    using ShapePV16KV256_V128  = Shape<_16, _128, _256>;
 
     using KVTileSizeLargeRows = std::conditional_t<dtype::is_bf16<D>, _64, _128>;
     using SubgroupsKLargeRows = _4;
@@ -596,6 +623,21 @@ struct XeFmhaFwdDecodeBase<128> {
                                         QK, PV, OUT, SGL, /*BlhdLayout=*/false, /*CoLocateQV=*/true>(     \
           args, cute::bool_constant<false>{}, visit)
 
+    #define FMHA_RUN_GQA_NOPREFETCH(QK, PV, OUT, SGL)                                                     \
+      xe_fmha_fwd_decode_gqa_individual<ElementQ, ElementK, ElementV, PipelineStages,                     \
+                                        QK, PV, OUT, SGL, /*BlhdLayout=*/false, /*CoLocateQV=*/true>(     \
+          args, cute::bool_constant<true>{}, visit)
+
+    #define FMHA_RUN_GQA_ONE_PREFETCH(QK, PV, OUT, SGL)                                                   \
+      xe_fmha_fwd_decode_gqa_individual<ElementQ, ElementK, ElementV, SmallGridPrefetchStages,            \
+                                        QK, PV, OUT, SGL, /*BlhdLayout=*/false, /*CoLocateQV=*/false>(    \
+          args, cute::bool_constant<false>{}, visit)
+
+    #define FMHA_RUN_GQA_ONE_NOPREFETCH(QK, PV, OUT, SGL)                                                 \
+      xe_fmha_fwd_decode_gqa_individual<ElementQ, ElementK, ElementV, PipelineStages,                     \
+                                        QK, PV, OUT, SGL, /*BlhdLayout=*/false, /*CoLocateQV=*/false>(    \
+          args, cute::bool_constant<true>{}, visit)
+
     #define FMHA_RUN_GQA_PREFETCH_NHD(QK, PV, OUT, SGL)                                                   \
       xe_fmha_fwd_decode_gqa_individual<ElementQ, ElementK, ElementV, SmallGridPrefetchStages,            \
                                         QK, PV, OUT, SGL, /*BlhdLayout=*/true, /*CoLocateQV=*/true>(      \
@@ -678,23 +720,94 @@ struct XeFmhaFwdDecodeBase<128> {
 #if INTEL_TARGET_XE35
     if constexpr (dtype::is_fp8<D>) {
       const bool fp8_k_fits_l2 = (1ll * base_units * total_kv_len) <= (256ll * 1024);
-      if (base_units >= 16 && base_units < 32 && total_kv_len > 512 && fp8_k_fits_l2) {
-        if (!blhd) {
-          // fmha-split-label: fp8_v64_rows8
-          if (total_rows <= 8)
-            return FMHA_RUN_GQA_PREFETCH(ShapeQK8, ShapePV8_V64, ShapeOut8_V64, SubgroupLayoutQK8);
-          // fmha-split-label: fp8_v64_rows16
-          if (total_rows <= 16)
-            return FMHA_RUN_GQA_PREFETCH(ShapeQK16, ShapePV16_V64, ShapeOut16_V64, SubgroupLayoutQK16);
-        } else if (q_len == 1) {
-          // fmha-split-label: fp8_v64_rows8_nhd
-          if (total_rows <= 8)
-            return FMHA_RUN_GQA_PREFETCH_NHD(ShapeQK8, ShapePV8_V64, ShapeOut8_V64, SubgroupLayoutQK8);
-          // fmha-split-label: fp8_v64_rows16_nhd
-          if (total_rows <= 16)
-            return FMHA_RUN_GQA_PREFETCH_NHD(ShapeQK16, ShapePV16_V64, ShapeOut16_V64, SubgroupLayoutQK16);
-        }
+      const bool fp8_bu16      = !blhd && base_units >= 16 && base_units < 32;
+      if (!blhd && total_kv_len > 256 && total_kv_len <= 512) {
+        // fmha-split-label: fp8_kv512_v32_rows8
+        if (fp8_bu16 && total_rows <= 8)
+          return FMHA_RUN_GQA_NOPREFETCH(ShapeQK8KV512, ShapePV8KV512_V32, ShapeOut8_V32, SubgroupLayoutQK8);
+        // fmha-split-label: fp8_kv512_v64_rows16
+        if ((fp8_bu16 || base_units == 32) && total_rows > 8 && total_rows <= 16)
+          return FMHA_RUN_GQA_NOPREFETCH(ShapeQK16KV512, ShapePV16KV512_V64, ShapeOut16_V64, SubgroupLayoutQK16);
+        // fmha-split-label: fp8_kv512_v64_rows8
+        if (base_units == 32 && total_rows <= 8)
+          return FMHA_RUN_GQA_NOPREFETCH(ShapeQK8KV512, ShapePV8KV512_V64, ShapeOut8_V64, SubgroupLayoutQK8);
+        // fmha-split-label: fp8_kv256_v128_rows16_8sg
+        if (((base_units == 32 && total_rows > 16 && total_rows <= 32)
+             || (base_units == 64 && total_rows > 8 && total_rows <= 16))
+            && q_len <= 16)
+          return FMHA_RUN_GQA_NOPREFETCH(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16KV128);
       }
+      // Zero-SLM (ReduceK == 1) 1-SG Q8 and 2-SG Q16 with prefetch + preload_v on high-batch grids.
+      if (!blhd && base_units >= 128) {
+        // fmha-split-label: fp8_kv32_rows8_1sg
+        if (total_rows <= 8 && total_kv_len > 512 && total_kv_len <= 2048)
+          return FMHA_RUN_GQA_ONE_PREFETCH(ShapeQK8_1SG, ShapePV8_1SG, ShapeOut8, SubgroupLayoutQK8_1SG);
+        // fmha-split-label: fp8_kv32_rows16_2sg
+        if (((total_rows > 8 && total_rows <= 16 && total_kv_len <= 2048)
+             || (total_rows > 16 && total_rows <= 32 && total_kv_len <= 512))
+            && q_len <= 16)
+          return FMHA_RUN_GQA_ONE_PREFETCH(ShapeQK16_2SG, ShapePV16_2SG, ShapeOut16, SubgroupLayoutQK16_2SG);
+      }
+      // fmha-split-label: fp8_v64_rows8
+      if (fp8_bu16 && total_rows <= 8 && total_kv_len > 512 && fp8_k_fits_l2)
+        return FMHA_RUN_GQA_PREFETCH(ShapeQK8, ShapePV8_V64, ShapeOut8_V64, SubgroupLayoutQK8);
+      // fmha-split-label: fp8_v64_rows16
+      if (fp8_bu16 && total_kv_len > 512 && fp8_k_fits_l2 && total_rows <= 16)
+        return FMHA_RUN_GQA_PREFETCH(ShapeQK16, ShapePV16_V64, ShapeOut16_V64, SubgroupLayoutQK16);
+      // fmha-split-label: fp8_v64_rows32
+      if (fp8_bu16 && total_kv_len > 512 && fp8_k_fits_l2 && total_rows <= 32)
+        return FMHA_RUN_GQA_PREFETCH(ShapeQK32, ShapePV32_V64, ShapeOut32_V64, SubgroupLayoutQK32_2x8);
+      // fmha-split-label: fp8_r64_q32_2x8
+      if (fp8_bu16 && total_rows > 48 && total_rows <= 64
+          && total_kv_len > 512 && fp8_k_fits_l2 && q_len <= 32)
+        return FMHA_RUN_GQA_PREFETCH(ShapeQK32, ShapePV32, ShapeOut32, SubgroupLayoutQK32_2x8);
+      if (blhd && q_len == 1 && base_units >= 16 && base_units < 32 && total_kv_len > 512 && fp8_k_fits_l2) {
+        // fmha-split-label: fp8_v64_rows8_nhd
+        if (total_rows <= 8)
+          return FMHA_RUN_GQA_PREFETCH_NHD(ShapeQK8, ShapePV8_V64, ShapeOut8_V64, SubgroupLayoutQK8);
+        // fmha-split-label: fp8_v64_rows16_nhd
+        if (total_rows <= 16)
+          return FMHA_RUN_GQA_PREFETCH_NHD(ShapeQK16, ShapePV16_V64, ShapeOut16_V64, SubgroupLayoutQK16);
+      }
+    }
+    if constexpr (dtype::is_bf16<D>) {
+      // fmha-split-label: bf16_kv256_v64_rows8_8sg
+      if (!blhd && total_rows <= 8 && base_units >= 16
+          && ((base_units < 64 && total_kv_len <= 512)
+              || (base_units < 32 && total_kv_len <= 2048)))
+        return FMHA_RUN_GQA_NOPREFETCH(ShapeQK8KV256, ShapePV8KV256_V64, ShapeOut8_V64, SubgroupLayoutQK8);
+      if (!blhd && total_kv_len <= 512) {
+        // fmha-split-label: bf16_kv256_v64_rows8_4sg
+        if (base_units >= 64 && total_rows <= 8)
+          return FMHA_RUN_GQA_NOPREFETCH(ShapeQK8KV256, ShapePV8KV256_V64, ShapeOut8_V64, SubgroupLayoutQK8KV128);
+        // fmha-split-label: bf16_kv256_v64_rows16_16sg
+        if (base_units >= 16 && base_units < 32 && total_rows > 8 && total_rows <= 16 && q_len <= 8)
+          return FMHA_RUN_GQA_NOPREFETCH(ShapeQK8KV256, ShapePV8KV256_V128, ShapeOut8, SubgroupLayoutQK8);
+        // fmha-split-label: bf16_kv256_v64_rows16_8sg
+        if (base_units == 32 && total_rows > 8 && total_rows <= 16)
+          return FMHA_RUN_GQA_NOPREFETCH(ShapeQK16KV256, ShapePV16KV256_V64, ShapeOut16_V64, SubgroupLayoutQK16KV128);
+        // fmha-split-label: bf16_kv256_v128_rows16_8sg
+        if (((base_units >= 64 && total_rows > 8 && total_rows <= 16)
+             || (base_units == 64 && total_rows > 16 && total_rows <= 32)
+             || (base_units == 32 && total_rows > 32 && total_rows <= 40))
+            && q_len <= 16)
+          return FMHA_RUN_GQA_ONE_NOPREFETCH(ShapeQK16KV256, ShapePV16KV256_V128, ShapeOut16, SubgroupLayoutQK16KV128);
+        // fmha-split-label: bf16_kv64_v64_rows32_16sg
+        if ((base_units >= 16 && base_units <= 32 && total_rows > 16 && total_rows <= 32)
+            || (base_units >= 16 && base_units < 32 && total_rows > 48 && total_rows <= 64 && q_len <= 32))
+          return FMHA_RUN_GQA_PREFETCH(ShapeQK32LargeRows, ShapePV32KV64_V64, ShapeOut32_V64, SubgroupLayoutQK32LargeRows);
+        // fmha-split-label: bf16_kv32_v128_rows32_4sg
+        if (base_units >= 128 && total_rows > 16 && total_rows <= 32)
+          return FMHA_RUN_GQA_ONE_NOPREFETCH(ShapeQK32_4SG, ShapePV32_4SG_V128, ShapeOut32, SubgroupLayoutQK32_4SG);
+        // fmha-split-label: bf16_kv32_v128_rows16_2sg
+        if (base_units == 64 && total_rows > 32 && total_rows <= 40 && q_len <= 16)
+          return FMHA_RUN_GQA_ONE_PREFETCH(ShapeQK16_2SG, ShapePV16_2SG_V128, ShapeOut16, SubgroupLayoutQK16_2SG);
+      }
+      // fmha-split-label: bf16_v64_rows16
+      if (!blhd && total_rows <= 16
+          && ((base_units >= 16 && base_units < 32 && total_kv_len <= 16384)
+              || (base_units >= 128 && total_rows > 8 && total_kv_len > 512 && total_kv_len <= 2048)))
+        return FMHA_RUN_GQA_PREFETCH(ShapeQK16KV128, ShapePV16_V64, ShapeOut16_V64, SubgroupLayoutQK16);
     }
 #endif
     const bool fp8_q8_small_kv = kFp8E4M3 && !lockstep_q_split && needs_more_parallelism && kv_blocks <= 2
@@ -714,16 +827,16 @@ struct XeFmhaFwdDecodeBase<128> {
                     || (base_units == 32)
                     || (base_units >= 64 && total_kv_len <= 4096))));
     const bool q32_use_4sg = !blhd && !use_dynamic_split && dtype::is_fp8<D>
-        && base_units >= 128 && total_kv_len <= 512;
+        && base_units >= 128 && total_kv_len <= 2048;
     const bool q32_use_8sg = !blhd && !use_dynamic_split && dtype::is_fp8<D>
         && !q32_use_4sg && base_units >= 64 && total_kv_len <= 4096;
     const bool fp8_q8_use_kv128 = !blhd && !use_dynamic_split && dtype::is_fp8<D>
-        && base_units >= 64 && total_kv_len > 512 && total_kv_len <= 2048;
+        && ((base_units == 32 && total_kv_len > 512)
+            || (base_units >= 64 && total_kv_len > 512 && total_kv_len <= 2048));
     const bool fp8_q16_use_kv128 = !blhd && !use_dynamic_split && dtype::is_fp8<D>
-        && ((base_units >= 64 && total_kv_len > 512 && total_kv_len <= 2048)
-            || (base_units >= 128 && total_kv_len <= 512));
+        && base_units >= 64 && total_kv_len <= 2048;
     const bool q40_use_5sg = !blhd && !use_dynamic_split && dtype::is_fp8<D>
-        && base_units >= 128 && total_kv_len <= 512;
+        && base_units >= 128 && total_kv_len <= 2048;
     const bool q40_use_10sg = !blhd && !use_dynamic_split && dtype::is_fp8<D>
         && !q40_use_5sg && base_units == 64 && total_kv_len <= 4096;
     if (!fp8_q16 && (total_rows <= 8 || short_q8 || fp8_q8_small_kv)) {
@@ -797,6 +910,9 @@ struct XeFmhaFwdDecodeBase<128> {
       return FMHA_RUN_Q(ShapeQK64, ShapePV64, ShapeOut64, SubgroupLayoutQK64);
 
     #undef FMHA_RUN_GQA_PREFETCH_NHD
+    #undef FMHA_RUN_GQA_ONE_NOPREFETCH
+    #undef FMHA_RUN_GQA_ONE_PREFETCH
+    #undef FMHA_RUN_GQA_NOPREFETCH
     #undef FMHA_RUN_GQA_PREFETCH
     #undef FMHA_RUN_Q_1WG_PREFETCH
     #undef FMHA_RUN_SPLIT_ONE

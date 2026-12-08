@@ -330,6 +330,7 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
     using ShapePV8  = Shape<_8, PVTileN, KVTileSize>; // (q,v,k)
     using ShapeOut8 = Shape<_8, HeadDimSize>;         // (q,v)
     using SubgroupLayoutQK8 = Layout<Shape<Int<8 / SGTileQ::value>, SubgroupsK, _1>>;
+    using SubgroupLayoutQK8_4SG = Layout<Shape<_1, _4, _1>>;
 
     using QKTileK16 = _64;
 
@@ -361,6 +362,29 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
     using ShapePV32  = Shape<_32, _128, KVTileSize32>;
     using ShapeOut32 = Shape<_32, HeadDimSize>;
     using SubgroupLayoutQK32 = Layout<Shape<_4, SubgroupsK32, _1>>;
+    using SubgroupLayoutQK32_2x8 = Layout<Shape<_2, _8, _1>>;
+
+    // V-split (V=64, 2 V-tiles per KV head; V=32, 4 V-tiles for short-cache bu=16 r<=8)
+    // and zero-SLM shapes for non-block-scaled mixed-precision decode
+    using ShapeQK8_KV64       = Shape<_8,  _64, _128>;
+    using ShapePV8_KV64_V128  = Shape<_8,  _128, _64>;
+    using ShapeQK8_1SG        = Shape<_8,  _32, _128>;
+    using ShapePV8_1SG_V128   = Shape<_8,  _128, _32>;
+    using SubgroupLayoutQK8_1SG = Layout<Shape<_1, _1, _1>>;
+    using ShapeQK16_2SG       = Shape<_16, _32, _128>;
+    using ShapePV16_2SG       = Shape<_16, _64, _32>;
+    using SubgroupLayoutQK16_2SG = Layout<Shape<_2, _1, _1>>;
+    using ShapePV8_V64_KV128  = Shape<_8,  _64, _128>;
+    using ShapeOut8_V32       = Shape<_8,  _32>;
+    using ShapePV8_V64_KV256  = Shape<_8,  _64, _256>;
+    using ShapeOut8_V64       = Shape<_8,  _64>;
+    using ShapePV16_V64_KV256 = Shape<_16, _64, _256>;
+    using ShapeOut16_V64      = Shape<_16, _64>;
+    using ShapePV32_V64       = Shape<_32, _64, KVTileSize32>;
+    using ShapeOut32_V64      = Shape<_32, _64>;
+    using ShapeQK8KV512       = Shape<_8,  _512, _128>;
+    using ShapePV8KV512_V32   = Shape<_8,  _32,  _512>;
+    using ShapePV8KV512_V64   = Shape<_8,  _64,  _512>;
 
     using ShapeQK32_16SG = Shape<_32, _128, _128>;
     using ShapePV32_16SG = Shape<_32, _128, _128>;
@@ -368,6 +392,7 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
 
     using ShapeQK32_4SG = Shape<_32, _32, _128>;
     using ShapePV32_4SG = Shape<_32, _64, _32>;
+    using ShapePV32_4SG_V128 = Shape<_32, _128, _32>;
     using SubgroupLayoutQK32_4SG = Layout<Shape<_4, _1, _1>>;
 
     using ShapeQK32_8SG = Shape<_32, _64, _128>;
@@ -389,6 +414,7 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
 
     using ShapeQK40_5SG = Shape<_40, _32, _128>;
     using ShapePV40_5SG = Shape<_40, _64, _32>;
+    using ShapePV40_5SG_V128 = Shape<_40, _128, _32>;
     using SubgroupLayoutQK40_5SG = Layout<Shape<_5, _1, _1>>;
 
     using ShapeQK48  = Shape<_48, _128, _128>;
@@ -542,12 +568,27 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
          : (args.is_causal ? FMHA_RUN_ONE_SCHED(QK, PV, OUT, SGL, true, SCHED)                            \
                   : FMHA_RUN_ONE_SCHED(QK, PV, OUT, SGL, false, SCHED)))
 
+    using CoLocateScheduler = MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<
+        false, false, false, false, false, true, false, /*CoLocateQV=*/true>;
+
     #define FMHA_RUN_ONE_PREFETCH(QK, PV, OUT, SGL, CAUSAL)                                                        \
       visit(XeFmhaFwdMmaOpts<XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, SmallGridPrefetchStages,  \
                                              ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/true>,     \
                              ElementMma>{},                                                                        \
             XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>,                              \
                               /*DisableGqaKVPrefetch=*/0>{})
+
+    #define FMHA_RUN_ONE_COLOCATE_PREFETCH(QK, PV, OUT, SGL, CAUSAL)                                               \
+      visit(XeFmhaFwdMmaOpts<XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, SmallGridPrefetchStages,  \
+                                             ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/true>,     \
+                             ElementMma>{},                                                                        \
+            XeFmhaFwdSchedule<CoLocateScheduler, /*DisableGqaKVPrefetch=*/0>{})
+
+    #define FMHA_RUN_ONE_COLOCATE_NOPREFETCH(QK, PV, OUT, SGL, CAUSAL)                                             \
+      visit(XeFmhaFwdMmaOpts<XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,           \
+                                             ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/true>,     \
+                             ElementMma>{},                                                                        \
+            XeFmhaFwdSchedule<CoLocateScheduler, /*DisableGqaKVPrefetch=*/1>{})
 
     const bool kv_prefetch_small_grid = !kFp8Mma && !BlockScale && !use_split
         && !fmha_blhd_layout(args) && base_units <= 32 && kv_len <= 4096;
@@ -568,6 +609,90 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
                   : FMHA_RUN_ONE_PREFETCH(QK, PV, OUT, SGL, false))                                       \
          : (args.is_causal ? FMHA_RUN_ONE(QK, PV, OUT, SGL, true)                                         \
                   : FMHA_RUN_ONE(QK, PV, OUT, SGL, false)))
+
+#if INTEL_TARGET_XE35
+    if constexpr (!kFp8Mma && !BlockScale) {
+      if (!fmha_blhd_layout(args)) {
+        const bool mixed_k_fits_l2 = (1ll * base_units * kv_len) <= (256ll * 1024);
+        const bool mixed_bu16      = base_units >= 16 && base_units < 32;
+        if (kv_len > 256 && kv_len <= 512) {
+          // fmha-split-label: mixed_kv512_v32_rows8
+          if (mixed_bu16 && total_rows <= 8)
+            return args.is_causal
+              ? FMHA_RUN_ONE_COLOCATE_NOPREFETCH(ShapeQK8KV512, ShapePV8KV512_V32, ShapeOut8_V32, SubgroupLayoutQK8, true)
+              : FMHA_RUN_ONE_COLOCATE_NOPREFETCH(ShapeQK8KV512, ShapePV8KV512_V32, ShapeOut8_V32, SubgroupLayoutQK8, false);
+          // fmha-split-label: mixed_kv512_v64_rows16
+          if (mixed_bu16 && total_rows > 8 && total_rows <= 16 && args.seq_len_qo <= 8)
+            return args.is_causal
+              ? FMHA_RUN_ONE_COLOCATE_NOPREFETCH(ShapeQK8KV512, ShapePV8KV512_V64, ShapeOut8_V64, SubgroupLayoutQK8, true)
+              : FMHA_RUN_ONE_COLOCATE_NOPREFETCH(ShapeQK8KV512, ShapePV8KV512_V64, ShapeOut8_V64, SubgroupLayoutQK8, false);
+        }
+        // Single-kernel V-split doubles WG occupancy without a split-K reduction pass while keeping K in L2.
+        if (mixed_bu16 && mixed_k_fits_l2) {
+          // fmha-split-label: mixed_v64_rows16
+          if (total_rows <= 16 && kv_len > 512)
+            return args.is_causal
+              ? FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK16KV256FullD, ShapePV16_V64_KV256, ShapeOut16_V64, SubgroupLayoutQK16, true)
+              : FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK16KV256FullD, ShapePV16_V64_KV256, ShapeOut16_V64, SubgroupLayoutQK16, false);
+          // fmha-split-label: mixed_v64_rows32
+          if (total_rows <= 32 && kv_len > 4096)
+            return args.is_causal
+              ? FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK32, ShapePV32_V64, ShapeOut32_V64, SubgroupLayoutQK32_2x8, true)
+              : FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK32, ShapePV32_V64, ShapeOut32_V64, SubgroupLayoutQK32_2x8, false);
+          // fmha-split-label: mixed_r64_q32_16sg_split
+          if (total_rows > 48 && total_rows <= 64 && kv_len > 4096 && args.seq_len_qo <= 32)
+            return args.is_causal
+              ? FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK32, ShapePV32, ShapeOut32, SubgroupLayoutQK32_2x8, true)
+              : FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK32, ShapePV32, ShapeOut32, SubgroupLayoutQK32_2x8, false);
+        }
+        // fmha-split-label: mixed_kv256_v64_rows8_nopf
+        if (total_rows <= 8 && (base_units == 32 || base_units == 64) && kv_len <= 512)
+          return args.is_causal
+            ? FMHA_RUN_ONE_COLOCATE_NOPREFETCH(ShapeQK8KV256, ShapePV8_V64_KV256, ShapeOut8_V64, SubgroupLayoutQK8, true)
+            : FMHA_RUN_ONE_COLOCATE_NOPREFETCH(ShapeQK8KV256, ShapePV8_V64_KV256, ShapeOut8_V64, SubgroupLayoutQK8, false);
+        // fmha-split-label: mixed_kv128_v64_rows8_pf
+        if (total_rows <= 8 && base_units == 32 && kv_len > 512)
+          return args.is_causal
+            ? FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK8, ShapePV8_V64_KV128, ShapeOut8_V64, SubgroupLayoutQK8_4SG, true)
+            : FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK8, ShapePV8_V64_KV128, ShapeOut8_V64, SubgroupLayoutQK8_4SG, false);
+        // fmha-split-label: mixed_kv32_v128_rows8_1sg_pf
+        if (base_units >= 128 && args.seq_len_qo <= 8
+            && ((total_rows <= 8 && kv_len > 512 && kv_len <= 2048)
+                || (total_rows > 8 && total_rows <= 16 && kv_len <= 512)
+                || (base_units == 128 && total_rows > 8 && total_rows <= 12 && kv_len > 512 && kv_len <= 2048)))
+          return args.is_causal
+            ? FMHA_RUN_ONE_PREFETCH(ShapeQK8_1SG, ShapePV8_1SG_V128, ShapeOut8, SubgroupLayoutQK8_1SG, true)
+            : FMHA_RUN_ONE_PREFETCH(ShapeQK8_1SG, ShapePV8_1SG_V128, ShapeOut8, SubgroupLayoutQK8_1SG, false);
+        // fmha-split-label: mixed_kv64_v128_rows8_4sg_pf
+        if (total_rows <= 8 && ((base_units == 64 && kv_len > 512) || (base_units >= 128 && kv_len <= 512)))
+          return args.is_causal
+            ? FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK8_KV64, ShapePV8_KV64_V128, ShapeOut8, SubgroupLayoutQK8_4SG, true)
+            : FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK8_KV64, ShapePV8_KV64_V128, ShapeOut8, SubgroupLayoutQK8_4SG, false);
+        // fmha-split-label: mixed_kv128_v128_rows32_16sg_pf
+        if ((base_units == 32 && total_rows > 16 && total_rows <= 32)
+            || (mixed_bu16 && mixed_k_fits_l2 && total_rows > 48 && total_rows <= 64
+                && kv_len <= 512 && args.seq_len_qo <= 32))
+          return args.is_causal
+            ? FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK32_16SG, ShapePV32_16SG, ShapeOut32, SubgroupLayoutQK32_16SG, true)
+            : FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK32_16SG, ShapePV32_16SG, ShapeOut32, SubgroupLayoutQK32_16SG, false);
+        // fmha-split-label: mixed_kv32_pv64_rows16_2sg_pf
+        if (base_units == 128 && args.seq_len_qo <= 16 && total_rows > 16 && total_rows <= 32 && kv_len <= 2048)
+          return args.is_causal
+            ? FMHA_RUN_ONE_PREFETCH(ShapeQK16_2SG, ShapePV16_2SG, ShapeOut16, SubgroupLayoutQK16_2SG, true)
+            : FMHA_RUN_ONE_PREFETCH(ShapeQK16_2SG, ShapePV16_2SG, ShapeOut16, SubgroupLayoutQK16_2SG, false);
+        // fmha-split-label: mixed_kv32_v128_rows32_4sg_pf
+        if (base_units >= 128 && kv_len > 512 && kv_len <= 4096 && total_rows > 16 && total_rows <= 32)
+          return args.is_causal
+            ? FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK32_4SG, ShapePV32_4SG_V128, ShapeOut32, SubgroupLayoutQK32_4SG, true)
+            : FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK32_4SG, ShapePV32_4SG_V128, ShapeOut32, SubgroupLayoutQK32_4SG, false);
+        // fmha-split-label: mixed_kv32_v128_rows40_5sg_pf
+        if (base_units >= 128 && kv_len > 512 && kv_len <= 4096 && total_rows > 32 && total_rows <= 40)
+          return args.is_causal
+            ? FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK40_5SG, ShapePV40_5SG_V128, ShapeOut40, SubgroupLayoutQK40_5SG, true)
+            : FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK40_5SG, ShapePV40_5SG_V128, ShapeOut40, SubgroupLayoutQK40_5SG, false);
+      }
+    }
+#endif
 
     if constexpr (kMixedPreloadV) {
       const bool q16_use_8sg = !BlockScale && mixed_preload_v && !lockstep_q_split
@@ -634,7 +759,7 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
       const bool q40_use_5sg = !BlockScale && !use_split && !fmha_blhd_layout(args)
           && base_units >= 128 && kv_len <= 512;
       const bool q40_use_10sg = !BlockScale && !use_split && !fmha_blhd_layout(args)
-          && !q40_use_5sg && base_units == 64 && kv_len <= 4096;
+          && !q40_use_5sg && base_units == 64;
       if constexpr (!kFp8Mma && !BlockScale) {
         // fmha-split-label: rows40_5sg
         if (q40_use_5sg)
@@ -657,6 +782,8 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
     else
       return FMHA_RUN_Q(ShapeQK64, ShapePV64, ShapeOut64, SubgroupLayoutQK64);
 
+    #undef FMHA_RUN_ONE_COLOCATE_NOPREFETCH
+    #undef FMHA_RUN_ONE_COLOCATE_PREFETCH
     #undef FMHA_RUN_ONE_PREFETCH
     #undef FMHA_RUN_BHLD
     #undef FMHA_RUN_KV256

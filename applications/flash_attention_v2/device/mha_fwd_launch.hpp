@@ -81,12 +81,7 @@ struct fmha_use_max_regs_512 : std::false_type {};
 
 template <class Kernel>
 struct fmha_use_max_regs_512<Kernel, std::void_t<typename Kernel::CollectiveMainloop>>
-    : std::bool_constant<
-        Kernel::CollectiveMainloop::kIsDecodeTile &&
-        (Kernel::CollectiveMainloop::BLK_K >= 128
-         || Kernel::SGPerWG::value >= 16
-         || (!Kernel::BlockScale
-             && cute::sizeof_bits_v<typename Kernel::ElementK> == 8))> {};
+    : std::bool_constant<Kernel::CollectiveMainloop::kIsDecodeTile> {};
 #endif
 
 // The GemmUniversalAdapter does not support flash attention, hence this launch function.

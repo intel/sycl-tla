@@ -41,6 +41,7 @@
 #include "cute/algorithm/reorder.hpp"
 #include "cute/algorithm/subgroup_algorithms.hpp"
 #include "cute/algorithm/tensor_algorithms.hpp"
+#include "cute/container/array_aligned.hpp"
 
 #include "utils/mha_copy_slm.hpp"
 #include "utils/mha_varlen.hpp"
@@ -175,8 +176,8 @@ public:
 
   struct SharedStorageNone {};
   struct SharedStorageReduceK {
-    cute::array<ElementA, size(SGTileShapeA{}) * SGPerWG{}> a_data;
-    cute::array<ElementA,   AlignedSGTileA_Q{} * SGPerWG{}> a_sum_data, a_max_data;
+    cute::array_aligned<ElementA, size(SGTileShapeA{}) * SGPerWG{}, 16> a_data;
+    cute::array_aligned<ElementA,   AlignedSGTileA_Q{} * SGPerWG{}, 16> a_sum_data, a_max_data;
   };
 
   using SharedStorage = conditional_t<(ReduceK{} > _1{}), SharedStorageReduceK, SharedStorageNone>;

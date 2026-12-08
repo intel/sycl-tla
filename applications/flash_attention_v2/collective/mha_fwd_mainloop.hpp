@@ -392,11 +392,11 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
   using TensorV2D = decltype(TensorV_{}(append<rank_v<TensorV_>>(make_coord(_,_),0)));
   static constexpr int kAtomsPerD = decltype(get<2>(TileShapeQK{}))::value
                                   / decltype(get<2>(typename TiledMMAQK::AtomShape_MNK{}))::value;
-  //TODO: remove the remaining F8kvF16mma constraint
-  static constexpr bool preload_k = !F8kvF16mma_
-                                  && is_void_v<TiledCopyK_>
-                                  && sizeof_bits_v<typename TiledMMAQK::ValTypeB> == 8
-                                  && DTiles == 1 && (kAtomsPerD == 2 || kAtomsPerD == 4);
+  static constexpr bool kWideBGemmQK = !F8kvF16mma_
+                                     && is_void_v<TiledCopyK_>
+                                     && sizeof_bits_v<typename TiledMMAQK::ValTypeB> == 8
+                                     && DTiles == 1 && (kAtomsPerD == 2 || kAtomsPerD == 4);
+  static constexpr bool preload_k = kWideBGemmQK;
   static constexpr bool preload_scale_k = BlockScale_;
   // Rounding of the softmax tile P to bfloat16_t. Single-row (M = 1) PV atoms, the decode tiles,
   // add half an ulp and truncate; all other tiles use the default reorder. With M = 1 the
@@ -511,7 +511,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
       && ((kIsDecodeTile && !F8kvF16mma
            && sizeof_bits_v<typename TensorK::element_type> == 16
            && (BLK_K >= 128 || BLK_Q >= 64))
-          || (F8kvF16mma && BLK_K == 256 && (BLK_Q == 8 || BLK_Q == 16)));
+          || (F8kvF16mma && BLK_K >= 256 && (BLK_Q == 8 || BLK_Q == 16)));
   using FragSPartialRow = conditional_t<
       kFullSumInMainloop,
       FragSRow,
@@ -835,7 +835,23 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     using MmaOperandK = decltype(thr_mma_qk.partition_sg_fragment_B(gK(_,_,0,0)));
     constexpr bool kShareKOperand = kPreconvertedKv
         && fmha_has_same_layout<decltype(tKrK), MmaOperandK>;
-    auto tSrK = fmha_make_mma_operand<kShareKOperand>(tKrK, thr_mma_qk.partition_sg_fragment_B(gK(_,_,0,0)));
+    using FullDLayoutK = decltype(thr_mma_qk.partition_sg_fragment_B(gK(_,_,0,0)).tv_layout());
+    using FullLayoutK  = typename MmaOperandK::layout_type;
+    constexpr int kAtomsPerDK  = decltype(size<2>(FullLayoutK{}))::value;
+    constexpr int kStrideK     = decltype(stride<2>(FullLayoutK{}))::value;
+    constexpr int kSliceElemsK = decltype(size(take<0,2>(FullLayoutK{})))::value;
+
+    constexpr bool kStreamF8K = F8kvF16mma && kIsDecodeTile && !BlockScale && !kWideBGemmQK
+        && !kShareKOperand && (kStrideK == kSliceElemsK)
+        && (((BLK_K >= 512) && (SG_K >= 64))
+            || (BLK_K >= 256 && SG_Q >= 16 && BLK_V >= 128));
+    auto tSrK = [&]() {
+      if constexpr (kStreamF8K) {
+        return make_tensor<typename MmaOperandK::value_type>(take<0,2>(FullLayoutK{}));
+      } else {
+        return fmha_make_mma_operand<kShareKOperand>(tKrK, thr_mma_qk.partition_sg_fragment_B(gK(_,_,0,0)));
+      }
+    }();
     Tensor cK_mma = make_identity_tensor(select<1,2>(TileShapeQK{}));
     auto tScK = thr_mma_qk.partition_B(cK_mma);
 
@@ -848,10 +864,27 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     // otherwise the FP16 load is relaid out into a separate MMA fragment.
     constexpr bool kShareVOperand = kPreconvertedKv
         && fmha_has_same_layout<decltype(tVrV), MmaOperandV>;
-    auto tArV = fmha_make_mma_operand<kShareVOperand>(tVrV, thr_mma_pv.partition_sg_fragment_B(gV_split(_,_,0,0)));
+    using FullDLayoutV = decltype(thr_mma_pv.partition_sg_fragment_B(gV_split(_,_,0,0)).tv_layout());
+    using FullLayoutV  = typename MmaOperandV::layout_type;
+    constexpr int kAtomsPerKV  = decltype(size<2>(FullLayoutV{}))::value;
+    constexpr int kStrideV     = decltype(stride<2>(FullLayoutV{}))::value;
+    constexpr int kSliceElemsV = decltype(size(take<0,2>(FullLayoutV{})))::value;
+
+    constexpr bool kStreamF8V = F8kvF16mma && kIsDecodeTile && !BlockScale && !MaskInvalidV
+        && !kShareVOperand && !(Stages == 1 && ATOM_K == 1 && BLK_V <= 64)
+        && (kStrideV == kSliceElemsV)
+        && (((BLK_K >= 512) && (SG_K * BLK_V >= 8192))
+            || (BLK_K >= 256 && SG_Q >= 16 && BLK_V >= 128));
+    auto tArV = [&]() {
+      if constexpr (kStreamF8V) {
+        return make_tensor<typename MmaOperandV::value_type>(take<0,2>(FullLayoutV{}));
+      } else {
+        return fmha_make_mma_operand<kShareVOperand>(tVrV, thr_mma_pv.partition_sg_fragment_B(gV_split(_,_,0,0)));
+      }
+    }();
     // MaskInvalidV zeroes the V rows at or past seq_len, which only the last KV block holds;
     // the last block always runs the masked-block body, so only that body calls reorder_v.
-    constexpr bool kDirectMaskV8 = MaskInvalidV
+    constexpr bool kDirectMaskV8 = MaskInvalidV && !kStreamF8V
         && sizeof_bits_v<typename decltype(tVrV)::value_type> == 8
         && fmha_has_same_layout<decltype(tVrV), MmaOperandV>;
     auto mask_v_words = [&](auto& src_v, auto& dst_words, int logical_block, int vtile) {
@@ -902,10 +935,10 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
               reorder(masked, tArV);
             }
           }
-        } else {
+        } else if constexpr (!kStreamF8V) {
           fmha_reorder_operand<kShareVOperand>(src_v, tArV);
         }
-      } else {
+      } else if constexpr (!kStreamF8V) {
         fmha_reorder_operand<kShareVOperand>(src_v, tArV);
       }
     };
@@ -1291,6 +1324,17 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     // on the final partial tile; skipping that tile avoids reading out-of-range paged rows.
     // Only applies when multiple subgroups split the K tile (ATOM_K > 1) without block scales.
     constexpr bool kSkipTailKV = (ATOM_K > 1) && !BlockScale;
+
+    constexpr bool kCanClampPagedTail = PagedKV && kIsDecodeTile && !DisableKVPrefetch
+        && !AlignedHeadWindow && !BlockScale && !MaskInvalidV && (!F8kvF16mma || BLK_K >= 256);
+    int const tail_valid_rows = seq_len - (total_blk - 1) * BLK_K;
+    bool const tail_is_partial = (tail_valid_rows > 0) && (tail_valid_rows < BLK_K);
+    int const prefetch_piece_row0 = kSubTilePaging ? (prefetch_piece * kSubTilePageRows) : 0;
+    constexpr int kPrefetchPieceRows = kSubTilePaging ? kSubTilePageRows : BLK_K;
+    bool const clamp_tail_prefetch = kCanClampPagedTail && tail_is_partial
+        && ((tail_valid_rows - prefetch_piece_row0) > 0)
+        && ((tail_valid_rows - prefetch_piece_row0) < kPrefetchPieceRows);
+
     int const sg_blk_k1 = [&]() {
       if constexpr (kSkipTailKV) {
         return group_broadcast(tile_sg,
@@ -1333,6 +1377,11 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
           if constexpr (PagedKV) {
             tile_info = window_tile_info(stage);
           }
+          if constexpr (kCanClampPagedTail) {
+            if (clamp_tail_prefetch && logical_k == total_blk - 1) {
+              prepared_pk.template set_seq_height_minus_one<0>(tile_row(tile_info) + tail_valid_rows - 1);
+            }
+          }
           prefetch(prefetch_k, prepared_pk);
           prepared_pk += k_seq_delta(tile_info.physical_row_delta);
         }
@@ -1344,6 +1393,11 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
             PagedKVTileInfo tile_info{logical_k, kv_stride};
             if constexpr (PagedKV) {
               tile_info = window_tile_info(stage);
+            }
+            if constexpr (kCanClampPagedTail) {
+              if (clamp_tail_prefetch && logical_k == total_blk - 1) {
+                prepared_pv.template set_seq_height_minus_one<1>(tile_row(tile_info) + tail_valid_rows - 1);
+              }
             }
             prefetch(prefetch_v, prepared_pv);
             prepared_pv += v_seq_delta(tile_info.physical_row_delta);
@@ -1382,18 +1436,42 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
               if constexpr (!DisableVPrefetch) {
                 if constexpr (kSkipTailKV) {
                   if (K_next < pv_blk_k1) {
+                    if constexpr (kCanClampPagedTail) {
+                      if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                        prepared_pv.template set_seq_height_minus_one<1>(
+                            tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+                      }
+                    }
                     prefetch(prefetch_v, prepared_pv);
                   }
                 } else {
+                  if constexpr (kCanClampPagedTail) {
+                    if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                      prepared_pv.template set_seq_height_minus_one<1>(
+                          tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+                    }
+                  }
                   prefetch(prefetch_v, prepared_pv);
                 }
                 prepared_pv += v_seq_delta(prefetch_tile_info.physical_row_delta);
               }
               if constexpr (kSkipTailKV) {
                 if (K_next < pk_blk_k1) {
+                  if constexpr (kCanClampPagedTail) {
+                    if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                      prepared_pk.template set_seq_height_minus_one<0>(
+                          tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+                    }
+                  }
                   prefetch(prefetch_k, prepared_pk);
                 }
               } else {
+                if constexpr (kCanClampPagedTail) {
+                  if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                    prepared_pk.template set_seq_height_minus_one<0>(
+                        tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+                  }
+                }
                 prefetch(prefetch_k, prepared_pk);
               }
               prepared_pk += k_seq_delta(prefetch_tile_info.physical_row_delta);
@@ -1412,18 +1490,42 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
           if constexpr (!DisableVPrefetch) {
             if constexpr (kSkipTailKV) {
               if (K_next < pv_blk_k1) {
+                if constexpr (kCanClampPagedTail) {
+                  if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                    prepared_pv.template set_seq_height_minus_one<1>(
+                        tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+                  }
+                }
                 prefetch(prefetch_v, prepared_pv);
               }
             } else {
+              if constexpr (kCanClampPagedTail) {
+                if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                  prepared_pv.template set_seq_height_minus_one<1>(
+                      tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+                }
+              }
               prefetch(prefetch_v, prepared_pv);
             }
             prepared_pv += v_seq_delta(prefetch_tile_info.physical_row_delta);
           }
           if constexpr (kSkipTailKV) {
             if (K_next < pk_blk_k1) {
+              if constexpr (kCanClampPagedTail) {
+                if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                  prepared_pk.template set_seq_height_minus_one<0>(
+                      tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+                }
+              }
               prefetch(prefetch_k, prepared_pk);
             }
           } else {
+            if constexpr (kCanClampPagedTail) {
+              if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                prepared_pk.template set_seq_height_minus_one<0>(
+                    tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+              }
+            }
             prefetch(prefetch_k, prepared_pk);
           }
           prepared_pk += k_seq_delta(prefetch_tile_info.physical_row_delta);
@@ -1561,7 +1663,32 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     fill(tA_max, cutlass::platform::numeric_limits<ElementA>::lowest());
     clear(tA_sum);
 
-    if constexpr (preload_k) {
+    // Preload next-tile FP8 K across iterations on mixed-precision decode tiles 
+    constexpr bool kPreloadF8K =
+        F8kvF16mma && !BlockScale && kIsDecodeTile && DTiles == 1 && !StreamQ
+        && is_void_v<TiledCopyK_> && !BlhdGqa && (kMaxHeadSizeQK == 128)
+        && is_same_v<typename TensorK::element_type, cutlass::float_e4m3_t>
+        && is_same_v<typename TiledMMAQK::ValTypeB, cutlass::half_t>
+        && !DisableKVPrefetch
+        && (SG_Q == 8)
+        && ((BLK_K == 32 && ATOM_K == 1 && BLK_V == 128)
+            || (BLK_K == 64 && (SGPerWG::value <= 8 || BLK_V == 64))
+            || (BLK_K == 128 && SGPerWG::value <= 16 && (!MaskInvalidV || SGPerWG::value >= 16))
+            || (BLK_K == 256 && SGPerWG::value <= 16));
+    // Zero-SLM (ATOM_K == 1) tiles have small K fragments and no SLM reduction barrier,
+    // so issuing K[next] right after GEMM 1 hides its latency behind both softmax and GEMM 2.
+    constexpr bool kPreloadF8KEarly = kPreloadF8K && (ATOM_K == 1);
+    constexpr bool preload_k_op = kWideBGemmQK || kPreloadF8K;
+    constexpr int kWideBitsK = []() {
+      if constexpr (kPreloadF8K) {
+        return decltype(size<1>(typename TiledCopyK::Copy_Atom::ValLayoutDst{}))::value
+               * sizeof_bits_v<typename decltype(tKrK)::element_type>;
+      } else {
+        return 0;
+      }
+    }();
+
+    if constexpr (preload_k_op) {
       if (blk_k0 < sg_blk_k1) {
         copy(copy_k, prepared_k[0], tKrK);
         prepared_k[0] += k_seq_delta(initial_tile_info.physical_row_delta);
@@ -1589,12 +1716,17 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     }();
 
     // With one stage, shared KV needs GEMM 2's latency between the K prefetch and the next K load.
-    bool const stagger_k = preload_k && Stages == 1 && kv_shared_across_wgs;
+    bool const stagger_k = preload_k_op && Stages == 1 && kv_shared_across_wgs;
 
     constexpr bool preload_v = (cute::is_any_of_v<ElementQ, cutlass::float_e4m3_t, cutlass::float_e5m2_t>
                                 || QuantizeQ
                                 || (Stages == 1 && F8kvF16mma && ATOM_K == 1))
                             && BLK_V <= 64
+                            && !(kIsDecodeTile && PerTensorScale && !QuantizeQ && !BlockScale
+                                 && DTiles == 1 && !BlhdGqa
+                                 && kMaxHeadSizeQK == 128
+                                 && ((BLK_V == 64 && SG_Q == 16)
+                                     || (BLK_V <= 64 && VTiles == 1 && ATOM_K >= 8)))
                             && (StreamQ || SG_Q * kMaxHeadSizeQK < 8 * 512);
 
     // Defer V reorder/conversion out of preload_v in decode so copy_v overlaps softmax + rescale
@@ -1607,17 +1739,26 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     constexpr bool fp8_preload_v = kIsDecodeTile && DTiles == 1
                                 && PerTensorScale && !QuantizeQ && !BlockScale
                                 && !preload_v && kMaxHeadSizeQK == 128
+                                && !(SG_K >= 64 && SG_Q >= 16 && BLK_V > 64)
                                 && (BLK_Q == 8 || BLK_Q == 16 || BLK_Q == 24 || BLK_Q == 32 || BLK_Q == 40
-                                    || (BLK_Q == 64 && BLK_K == 128));
+                                    || BLK_Q == 48
+                                    || (BLK_Q == 64 && (BLK_K == 64 || BLK_K == 128 || BLK_K == 256)));
+
+    constexpr bool bf16_preload_v = kDecodePreloadVBase && !F8kvF16mma && !PerTensorScale && !BlockScale
+                                 && !preload_v && kMaxHeadSizeQK == 128
+                                 && sizeof_bits_v<typename TensorK::element_type> == 16
+                                 && BLK_Q == 8 && BLK_V == 64 && VTiles == 1
+                                 && ATOM_K == 8 && SG_K <= 32;
 
     // Mixed-precision (8-bit KV on 16-bit MMA) decode tiles
     constexpr bool mixed_preload_v = (kDecodePreloadVBase && F8kvF16mma && !preload_v
-                                   && ((BLK_Q == 8 && BLK_K >= 256)
+                                   && !(SG_Q >= 16 && BLK_K >= 256 && BLK_V >= 128)
+                                   && ((BLK_Q == 8 && (BLK_K >= 256 || (BLK_K == 128 && BLK_V == 64)))
                                        || (BLK_Q == 16 && ((BLK_K == 64 && VTiles == 1) || BLK_K >= 128))
                                        || (BLK_Q == 32 && ((BLK_K == 64 && VTiles == 1) || BLK_K >= 128))
                                        || (BLK_Q == 40 && BLK_K >= 64)
-                                       || (BLK_Q == 64 && BLK_K == 128)))
-                                  || fp8_preload_v;
+                                       || (BLK_Q == 64 && (BLK_K == 128 || BLK_K == 256))))
+                                  || fp8_preload_v || bf16_preload_v;
 
     cute::conditional_t<mixed_preload_v, std::array<decltype(tVrV), VTiles>, cute::tuple<>> tVrV_blk;
 
@@ -1625,17 +1766,18 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     constexpr bool kGuardUnmaskedPrefetchK =
         kSkipTailKV && mixed_preload_v && !(BLK_K >= 256 && ATOM_Q * ATOM_K >= 32);
 
-    // When KV prefetch is disabled and either ATOM_Q == 1 or F8kvF16mma Q16xKV256 
+    // When KV prefetch is disabled and either ATOM_Q == 1 or F8kvF16mma Q16xKV>=256,
     // subgroups have no cross-SG mainloop dependency so WG barriers are unnecessary.
     constexpr bool kEffectiveSubgroupBarrier = SubgroupBarrier
-        || (DisableKVPrefetch && (ATOM_Q == 1 || (F8kvF16mma && BLK_Q == 16 && BLK_K == 256)));
+        || (DisableKVPrefetch && (ATOM_Q == 1 || (F8kvF16mma && BLK_Q == 16 && BLK_K >= 256)));
 
     /* Main loop body */
-    auto mainloop_body = [&](auto is_masked_block, int K,
+    auto mainloop_body = [&](auto is_masked_block, auto clamp_tail_tag, int K,
                  PagedKVTileInfo const& tile_info,
                  PagedKVTileInfo const& next_tile_info,
                  PagedKVTileInfo const& prefetch_tile_info) {
       constexpr bool IsMaskedBlock = decltype(is_masked_block)::value;
+      constexpr bool ClampTail = decltype(clamp_tail_tag)::value;
       /* Split barrier to keep threads together */
       constexpr auto barrier_scope = (kEffectiveSubgroupBarrier || (CausalMask && IsMaskedBlock && ATOM_Q > 1))
                                    ? ScopeSubgroup : ScopeWorkgroup;
@@ -1644,22 +1786,46 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
       int const k_base = tile_info.base;
       int const K_next = K + Stages;
       if constexpr (!DisableKVPrefetch && !DisableVPrefetch) {
-        if constexpr (kSkipTailKV && IsMaskedBlock) {
+        if constexpr (kSkipTailKV && (IsMaskedBlock || ClampTail)) {
           if (K_next < pv_blk_k1) {
+            if constexpr (kCanClampPagedTail && ClampTail) {
+              if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                prepared_pv.template set_seq_height_minus_one<1>(
+                    tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+              }
+            }
             prefetch(prefetch_v, prepared_pv);
           }
         } else {
+          if constexpr (kCanClampPagedTail && ClampTail) {
+            if (clamp_tail_prefetch && K_next == total_blk - 1) {
+              prepared_pv.template set_seq_height_minus_one<1>(
+                  tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+            }
+          }
           prefetch(prefetch_v, prepared_pv);
         }
         prepared_pv += v_seq_delta(prefetch_tile_info.physical_row_delta);
       }
       if constexpr (!DisableKVPrefetch) {
         if (stagger_k) {
-          if constexpr (kSkipTailKV && IsMaskedBlock) {
+          if constexpr (kSkipTailKV && (IsMaskedBlock || ClampTail)) {
             if (K_next < pk_blk_k1) {
+              if constexpr (kCanClampPagedTail && ClampTail) {
+                if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                  prepared_pk.template set_seq_height_minus_one<0>(
+                      tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+                }
+              }
               prefetch(prefetch_k, prepared_pk);
             }
           } else {
+            if constexpr (kCanClampPagedTail && ClampTail) {
+              if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                prepared_pk.template set_seq_height_minus_one<0>(
+                    tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+              }
+            }
             prefetch(prefetch_k, prepared_pk);
           }
           prepared_pk += k_seq_delta(prefetch_tile_info.physical_row_delta);
@@ -1673,7 +1839,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
       /* GEMM 1: S = K * Q */
       CUTLASS_PRAGMA_UNROLL
       for (int D = 0; D < DTiles; D++) {
-        if constexpr (!preload_k) {
+        if constexpr (!preload_k_op) {
           copy(copy_k, prepared_k[D], tKrK);
         }
         if constexpr (mixed_preload_v) {
@@ -1686,9 +1852,15 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
         if constexpr (StreamQ) {
           copy(copy_q, prepared_q[D], tQrQ);
         }
-        if constexpr (!preload_k) {
+        if constexpr (!preload_k_op) {
           prepared_k[D] += k_seq_delta(tile_info.physical_row_delta);
-          fmha_reorder_operand<kShareKOperand>(tKrK, tSrK);
+        }
+        if constexpr (!kWideBGemmQK && !kStreamF8K) {
+          if constexpr (kPreloadF8K) {
+            cute::reorder<kWideBitsK>(tKrK, tSrK);
+          } else {
+            fmha_reorder_operand<kShareKOperand>(tKrK, tSrK);
+          }
         }
         if constexpr (StreamQ) {
           convert_q(tQrQ, tSrQ_arr[0]);
@@ -1705,7 +1877,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
 
           auto [gemm_qm_offsets, gemm_kn_offsets, gemm_qk_offsets, gemm_kk_offsets] = get<4>(scale_context_qk);
 
-          if constexpr (preload_k) {
+          if constexpr (kWideBGemmQK) {
             auto& fragment_scaleQ_d = scaleQ_arr_ctx[D];
             using scaleQSize = decltype(size(fragment_scaleQ_d));
             auto& fragment_scaleK = scaleK_arr_ctx[D];
@@ -1749,13 +1921,26 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
             }
           }
         } else {
-          if constexpr (preload_k) {
+          if constexpr (kWideBGemmQK) {
             for_each(make_seq<kAtomsPerD>{}, [&](auto k) {
               constexpr int KAtom = decltype(k)::value;
               gemm_qk_wide_b<KAtom == 0, KAtom>(tSrQ_D(_,_,k), tKrK, tSrS);
             });
           } else {
-            if (D == 0) {
+            if constexpr (kStreamF8K) {
+              auto tSrK_buf1 = make_tensor<typename MmaOperandK::value_type>(take<0,2>(FullLayoutK{}));
+              for_each(make_seq<kAtomsPerDK>{}, [&](auto k_tag) {
+                constexpr int k = decltype(k_tag)::value;
+                auto& dst_k = (k % 2 == 0) ? tSrK : tSrK_buf1;
+                constexpr int k_lo = k * kStrideK;
+                cute::reorder_slice<k_lo, k_lo + kSliceElemsK, kWideBitsK>(tKrK, dst_k, FullDLayoutK{});
+                if (D == 0 && k == 0) {
+                  cute::gemm(mma_qk_without_acc, tSrQ_D(_, _, k), dst_k, tSrS);
+                } else {
+                  cute::gemm(mma_qk, tSrQ_D(_, _, k), dst_k, tSrS);
+                }
+              });
+            } else if (D == 0) {
               cute::gemm(mma_qk_without_acc, tSrQ_D(_, _, 0), tSrK(_, _, 0), tSrS);
               CUTLASS_PRAGMA_UNROLL
               for (int k = 1; k < kAtomsPerD; k++) {
@@ -1768,17 +1953,36 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
         }
       }
 
+      if constexpr (kPreloadF8KEarly) {
+        if (!IsMaskedBlock || K + 1 < sg_blk_k1) {
+          copy(copy_k, prepared_k[0], tKrK);
+          prepared_k[0] += k_seq_delta(next_tile_info.physical_row_delta);
+        }
+      }
+
       if constexpr (PagedKV) {
         advance_tile_window(K);
       }
 
       if constexpr (!DisableKVPrefetch) {
         if (!stagger_k) {
-          if constexpr (kSkipTailKV && (IsMaskedBlock || kGuardUnmaskedPrefetchK)) {
+          if constexpr (kSkipTailKV && (IsMaskedBlock || ClampTail || kGuardUnmaskedPrefetchK)) {
             if (K_next < pk_blk_k1) {
+              if constexpr (kCanClampPagedTail && ClampTail) {
+                if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                  prepared_pk.template set_seq_height_minus_one<0>(
+                      tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+                }
+              }
               prefetch(prefetch_k, prepared_pk);
             }
           } else {
+            if constexpr (kCanClampPagedTail && ClampTail) {
+              if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                prepared_pk.template set_seq_height_minus_one<0>(
+                    tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+              }
+            }
             prefetch(prefetch_k, prepared_pk);
           }
           prepared_pk += k_seq_delta(prefetch_tile_info.physical_row_delta);
@@ -1801,10 +2005,10 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
         }
       }
       if constexpr (CausalMask && IsMaskedBlock) {
-        // On small-Q decode tiles (BLK_Q <= 16), when every packed row shares seq_coord == 0
+        // When every packed row shares seq_coord == 0 (seq_len_qo == 1),
         // causal masking reduces to col_idx >= seq_len, which k_rem_mask handles below without fast_div.
         bool causal_covered_by_rem = false;
-        if constexpr (BLK_Q <= 16 && !ShiftQRows) {
+        if constexpr ((BLK_Q <= 16 || SG_Q >= 16) && !ShiftQRows) {
           causal_covered_by_rem = (gqa_row_pos_mod == 1) && (discard_seq_coord == 0)
               && (seq_len_kv_cache + full_tile_offset + 1 == seq_len);
         }
@@ -1884,7 +2088,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
         prepared_v[0] += v_seq_delta(tile_info.physical_row_delta);
         if constexpr (!kDeferPreloadVReorder) {
           if constexpr (MaskInvalidV && IsMaskedBlock) reorder_v(K, 0);
-          else fmha_reorder_operand<kShareVOperand>(tVrV, tArV);
+          else if constexpr (!kStreamF8V) fmha_reorder_operand<kShareVOperand>(tVrV, tArV);
         }
       }
 
@@ -1965,7 +2169,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
       /* Apply softmax and scaling (tA rescaling fused into GEMM2 VTile loop) */
       reorder<kRoundP>(tSrS, tArP);
 
-      if constexpr (preload_k) {
+      if constexpr (preload_k_op && !kPreloadF8KEarly) {
         if (!stagger_k && (!IsMaskedBlock || K + 1 < sg_blk_k1)) {
           copy(copy_k, prepared_k[0], tKrK);
           prepared_k[0] += k_seq_delta(next_tile_info.physical_row_delta);
@@ -1986,20 +2190,24 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
         CUTLASS_PRAGMA_UNROLL
         for (int VV = 0; VV < VTiles; VV++) {
           if constexpr (mixed_preload_v) {
-            if constexpr (DoMaskV) {
-              if constexpr (kDirectMaskV8) mask_v_frag(tVrV_blk[VV], K, VV);
-              else reorder_v_frag(tVrV_blk[VV], K, VV);
-            } else {
-              reorder(tVrV_blk[VV], tArV);
+            if constexpr (!kStreamF8V) {
+              if constexpr (DoMaskV) {
+                if constexpr (kDirectMaskV8) mask_v_frag(tVrV_blk[VV], K, VV);
+                else reorder_v_frag(tVrV_blk[VV], K, VV);
+              } else {
+                reorder(tVrV_blk[VV], tArV);
+              }
             }
           } else if constexpr (!preload_v) {
             copy(copy_v, prepared_v[VV], tVrV);
             prepared_v[VV] += v_seq_delta(tile_info.physical_row_delta);
-            if constexpr (DoMaskV) {
-              if constexpr (kDirectMaskV8) mask_v_frag(tVrV, K, VV);
-              else reorder_v(K, VV);
-            } else {
-              fmha_reorder_operand<kShareVOperand>(tVrV, tArV);
+            if constexpr (!kStreamF8V) {
+              if constexpr (DoMaskV) {
+                if constexpr (kDirectMaskV8) mask_v_frag(tVrV, K, VV);
+                else reorder_v(K, VV);
+              } else {
+                fmha_reorder_operand<kShareVOperand>(tVrV, tArV);
+              }
             }
           }
 
@@ -2013,7 +2221,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
             for (int i = tArA.size() / VTiles - 1; i >= 0; i--)
               tArA(_,_,_,VV)(i) *= broadcast<0>(rescale, tArA, i);
           }
-          if constexpr (preload_k) {
+          if constexpr (preload_k_op && !kPreloadF8KEarly) {
             if (stagger_k && VV == 0 && (!IsMaskedBlock || K + 1 < sg_blk_k1)) {
               copy(copy_k, prepared_k[0], tKrK);
               prepared_k[0] += k_seq_delta(next_tile_info.physical_row_delta);
@@ -2029,11 +2237,13 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
             }
           }
           if constexpr (kDeferPreloadVReorder) {
-            if constexpr (DoMaskV) {
-              if constexpr (kDirectMaskV8) mask_v_frag(tVrV, K, VV);
-              else reorder_v(K, VV);
-            } else {
-              fmha_reorder_operand<kShareVOperand>(tVrV, tArV);
+            if constexpr (!kStreamF8V) {
+              if constexpr (DoMaskV) {
+                if constexpr (kDirectMaskV8) mask_v_frag(tVrV, K, VV);
+                else reorder_v(K, VV);
+              } else {
+                fmha_reorder_operand<kShareVOperand>(tVrV, tArV);
+              }
             }
             if (VV + 1 < VTiles) {
               int next_vv = VV + 1;
@@ -2056,6 +2266,19 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
             auto zipped_v = make_zip_tensor(tArV, scaleV_view, gemm_v_offsets, gemm_vk_offsets);
 
             cute::gemm(mma_pv, zipped_p, zipped_v, tArA(_,_,_,VV));
+          } else if constexpr (kStreamF8V) {
+            auto& src_v = [&]() -> auto const& {
+              if constexpr (mixed_preload_v) return tVrV_blk[VV];
+              else return tVrV;
+            }();
+            auto tArV_buf1 = make_tensor<typename MmaOperandV::value_type>(take<0,2>(FullLayoutV{}));
+            for_each(make_seq<kAtomsPerKV>{}, [&](auto k_tag) {
+              constexpr int k = decltype(k_tag)::value;
+              auto& dst_v = (k % 2 == 0) ? tArV : tArV_buf1;
+              constexpr int k_lo = k * kStrideV;
+              cute::reorder_slice<k_lo, k_lo + kSliceElemsV>(src_v, dst_v, FullDLayoutV{});
+              cute::gemm(mma_pv, tArP(_, _, k), dst_v, tArA(_, _, _, VV));
+            });
           } else {
             cute::gemm(mma_pv, tArP, tArV, tArA(_,_,_,VV));
           }
@@ -2066,7 +2289,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
               copy(copy_v, prepared_v[next_vv], tVrV);
               prepared_v[next_vv] += v_seq_delta(tile_info.physical_row_delta);
               if constexpr (DoMaskV) reorder_v(K, next_vv);
-              else fmha_reorder_operand<kShareVOperand>(tVrV, tArV);
+              else if constexpr (!kStreamF8V) fmha_reorder_operand<kShareVOperand>(tVrV, tArV);
             }
           }
         }
@@ -2097,7 +2320,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     };
 
     // mainloop_body advances the window, so pass copies of this iteration's entries.
-    auto run_mainloop_body = [&](auto is_masked_block, int K) {
+    auto run_mainloop_body = [&](auto is_masked_block, auto clamp_tail_tag, int K) {
       PagedKVTileInfo tile_info{K, kv_stride};
       PagedKVTileInfo next_tile_info{K + 1, kv_stride};
       PagedKVTileInfo prefetch_tile_info{K + Stages, kv_stride};
@@ -2106,7 +2329,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
         next_tile_info = window_tile_info(1);
         prefetch_tile_info = window_tile_info(Stages);
       }
-      mainloop_body(is_masked_block, K, tile_info, next_tile_info, prefetch_tile_info);
+      mainloop_body(is_masked_block, clamp_tail_tag, K, tile_info, next_tile_info, prefetch_tile_info);
     };
 
     int masked_k0 = total_blk - 1;
@@ -2130,11 +2353,26 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     }
 
     int K = blk_k0;
-    for (int const unmasked_k1 = cute::min(sg_blk_k1, masked_k0); K < unmasked_k1; K++) {
-      run_mainloop_body(std::false_type{}, K);
-    }
-    for (; K < sg_blk_k1; K++) {
-      run_mainloop_body(std::true_type{}, K);
+    if constexpr (kCanClampPagedTail) {
+      int const unmasked_limit = tail_is_partial
+          ? cute::min(masked_k0, cute::max(total_blk - 1 - Stages, 0))
+          : masked_k0;
+      for (int const unmasked_k1 = cute::min(sg_blk_k1, unmasked_limit); K < unmasked_k1; K++) {
+        run_mainloop_body(std::false_type{}, std::false_type{}, K);
+      }
+      for (int const peel_k1 = cute::min(sg_blk_k1, masked_k0); K < peel_k1; K++) {
+        run_mainloop_body(std::false_type{}, std::true_type{}, K);
+      }
+      for (; K < sg_blk_k1; K++) {
+        run_mainloop_body(std::true_type{}, std::true_type{}, K);
+      }
+    } else {
+      for (int const unmasked_k1 = cute::min(sg_blk_k1, masked_k0); K < unmasked_k1; K++) {
+        run_mainloop_body(std::false_type{}, std::false_type{}, K);
+      }
+      for (; K < sg_blk_k1; K++) {
+        run_mainloop_body(std::true_type{}, std::false_type{}, K);
+      }
     }
     if constexpr (kSkipTailKV) {
       if (K < blk_k1) {
@@ -2160,18 +2398,42 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
         if constexpr (!DisableVPrefetch) {
           if constexpr (kSkipTailKV) {
             if (K_next < pv_blk_k1) {
+              if constexpr (kCanClampPagedTail) {
+                if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                  prepared_pv.template set_seq_height_minus_one<1>(
+                      tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+                }
+              }
               prefetch(prefetch_v, prepared_pv);
             }
           } else {
+            if constexpr (kCanClampPagedTail) {
+              if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                prepared_pv.template set_seq_height_minus_one<1>(
+                    tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+              }
+            }
             prefetch(prefetch_v, prepared_pv);
           }
           prepared_pv += v_seq_delta(prefetch_tile_info.physical_row_delta);
         }
         if constexpr (kSkipTailKV) {
           if (K_next < pk_blk_k1) {
+            if constexpr (kCanClampPagedTail) {
+              if (clamp_tail_prefetch && K_next == total_blk - 1) {
+                prepared_pk.template set_seq_height_minus_one<0>(
+                    tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+              }
+            }
             prefetch(prefetch_k, prepared_pk);
           }
         } else {
+          if constexpr (kCanClampPagedTail) {
+            if (clamp_tail_prefetch && K_next == total_blk - 1) {
+              prepared_pk.template set_seq_height_minus_one<0>(
+                  tile_row(prefetch_tile_info) + tail_valid_rows - 1);
+            }
+          }
           prefetch(prefetch_k, prepared_pk);
         }
         prepared_pk += k_seq_delta(prefetch_tile_info.physical_row_delta);
