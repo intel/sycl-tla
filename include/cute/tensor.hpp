@@ -55,6 +55,7 @@
 #include <cute/algorithm/axpby.hpp>
 #include <cute/algorithm/gemm.hpp>
 #include <cute/algorithm/reorder.hpp>
+#include <cute/algorithm/dequantize.hpp>
 #include <cute/quantization/quantize.hpp>
 #include <cute/quantization/dequantize.hpp>
 #include <cute/convolution/conv1d.hpp>
