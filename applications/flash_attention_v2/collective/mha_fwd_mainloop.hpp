@@ -31,6 +31,7 @@
 
 #pragma once
 #include <array>
+#include <cstring>
 #include <type_traits>
 
 #include "cutlass/cutlass.h"
@@ -42,6 +43,7 @@
 #include "cute/atom/mma_atom.hpp"
 #include "cute/util/sycl_vec.hpp"
 #include "utils/mha_varlen.hpp"
+#include "utils/mha_pair_mask.hpp"
 #include "utils/mha_port.hpp"
 
 namespace MHA_NAMESPACE {
@@ -914,12 +916,38 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     auto reorder_v_frag = [&](auto& src_v, int logical_block, int vtile) {
       if constexpr (MaskInvalidV) {
         if ((logical_block + 1) * BLK_K > seq_len) {
+          auto thread_coords = thr_copy_v.partition_D(gV_split(_,_,vtile,logical_block));
+          using VLoadElement = typename std::remove_reference_t<decltype(src_v)>::value_type;
+          constexpr int bits = sizeof_bits_v<VLoadElement>;
+          static_assert(bits == 8 || bits == 16);
+          using VRaw = uint_bit_t<bits>;
+          constexpr int kVals = decltype(size(tVrV.tensor()))::value;
+          // Same element type and register order in the copy and MMA fragments: mask the load
+          // fragment in place, then the reorder is a plain copy (or none when the two share storage).
+          // 16-bit only: IGC keeps 8-bit vectors one byte per word, so a byte mask costs repacking.
+          using CoordLayout = decltype(thread_coords.layout());
+          constexpr bool kFusedMask = bits == 16 && fmha_has_same_layout<decltype(tVrV), decltype(tArV)>
+              && is_same_v<decltype(coalesce(tVrV.tensor().layout())), Layout<Int<kVals>, _1>>
+              && is_same_v<decltype(coalesce(tArV.tensor().layout())), Layout<Int<kVals>, _1>>
+              && detail::pair_mask_grfs<VRaw, kVals> != 0
+              && detail::value_pairs_share_row<CoordLayout>(std::make_index_sequence<kVals / 2>{});
           if constexpr (kDirectMaskV8) {
             mask_v_frag(src_v, logical_block, vtile);
+          } else if constexpr (kFusedMask) {
+            using Vec = intel::vector_t<VRaw, kVals>;
+            Vec v;
+            std::memcpy(&v, raw_pointer_cast(src_v.data()), sizeof(Vec));
+            intel::vector_t<VRaw, kVals / 2> m;
+            CUTLASS_PRAGMA_UNROLL
+            for (int j = 0; j < kVals / 2; ++j) {
+              m[j] = VRaw(VRaw(0) - VRaw(int(get<1>(thread_coords(2 * j))) < seq_len));
+            }
+            detail::apply_pair_mask<VRaw, kVals>(v, m);
+            std::memcpy(raw_pointer_cast(src_v.data()), &v, sizeof(Vec));
+            fmha_reorder_operand<kShareVOperand>(src_v, tArV);
           } else {
             // Matching operands share the load storage, so mask that storage in place.
             // Other layouts retain a separate masked fragment for the register reorder.
-            using VLoadElement = typename std::remove_reference_t<decltype(src_v)>::value_type;
             // Define whole packed words before the native register reorder.
             auto words = recast<uint32_t>(make_tensor(src_v.data(), src_v.layout()));
             auto masked_words = [&]() {
