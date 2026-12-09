@@ -28,7 +28,18 @@ runs:
         git clone --depth=1 --branch "$DPCTL_REF" ${{ inputs.DPCTL_URL }} $DPCTL_PATH
         pushd $DPCTL_PATH
         source ${{ inputs.VENV_PATH }}/bin/activate
-        pip install --no-cache-dir numpy cython scikit-build cmake ninja pytest versioneer
+        # build_locally.py builds without build isolation, so the build
+        # backend's requirements must be preinstalled in the venv
+        if grep -q 'scikit_build_core' pyproject.toml; then
+          # scikit-build-core based dpctl (master after the setup.py removal)
+          pip install --no-cache-dir "numpy>=2.0" "cython>=3.1" \
+            "scikit-build-core>=1.0" "setuptools-scm>=8" "cython-cmake>=0.2" \
+            "cmake>=3.29" ninja pytest
+        else
+          # setuptools + scikit-build based dpctl (releases up to 0.24.0dev1)
+          pip install --no-cache-dir numpy cython "scikit-build<1.0" cmake \
+            ninja pytest versioneer
+        fi
         python scripts/build_locally.py --c-compiler=$(which $CC) \
           --cxx-compiler=$(which $CXX) \
           --compiler-root=$(dirname `which $CXX`) \
