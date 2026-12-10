@@ -258,6 +258,8 @@ struct Params {
   int const* cu_seqlens_q = nullptr;
   int const* cu_seqlens_kv = nullptr;
   int const* cu_seqlens_kv_cache = nullptr;
+  // Varlen KV lengths read directly; replaces cu_seqlens_kv when set.
+  int const* seqused_kv = nullptr;
   float* partial_o = nullptr;
   float* partial_max = nullptr;
   float* partial_sum = nullptr;
@@ -273,6 +275,11 @@ struct Params {
   int pages_per_seq = 0;
   int splits = 1;
   float softmax_scale = 1.0f;
+
+  int varlen_kv_len(int b) const {
+    return (seqused_kv != nullptr ? seqused_kv[b] : cu_seqlens_kv[b + 1] - cu_seqlens_kv[b])
+        + (cu_seqlens_kv_cache != nullptr ? cu_seqlens_kv_cache[b + 1] - cu_seqlens_kv_cache[b] : 0);
+  }
 };
 
 template <int Hkv, int G, int D = 256, class ElementQ = cutlass::bfloat16_t, bool IsVarLen = false,
@@ -352,8 +359,9 @@ public:
       return fmha_reject(args, "BLHD flat decode requires valid KV pool rows");
     }
     if constexpr (IsVarLen) {
-      if (args.page_size <= 0 || args.cu_seqlens_q == nullptr || args.cu_seqlens_kv == nullptr) {
-        return fmha_reject(args, "BLHD flat varlen decode requires paged KV and cumulative lengths");
+      if (args.page_size <= 0 || args.cu_seqlens_q == nullptr
+          || (args.cu_seqlens_kv == nullptr && args.seqused_kv == nullptr)) {
+        return fmha_reject(args, "BLHD flat varlen decode requires paged KV and KV lengths");
       }
       if (args.stride_q.batch != kHq * kD || args.stride_o.batch != kHq * kD) {
         return fmha_reject(args, "BLHD flat varlen decode requires packed Q/O batch strides");
@@ -376,6 +384,7 @@ public:
     p_.cu_seqlens_q = args.cu_seqlens_q;
     p_.cu_seqlens_kv = args.cu_seqlens_kv;
     p_.cu_seqlens_kv_cache = args.cu_seqlens_kv_cache;
+    p_.seqused_kv = args.seqused_kv;
     p_.pages_per_seq = args.page_size > 0 ? (kv_len + args.page_size - 1) / args.page_size : 1;
     p_.max_pages_per_seq = args.page_table != nullptr ? args.max_pages_per_seq : p_.pages_per_seq;
     p_.q_batch_stride = args.stride_q.batch > 0 ? int64_t(args.stride_q.batch) : int64_t(kHq) * kD;
@@ -416,6 +425,7 @@ public:
     p_.cu_seqlens_q = args.cu_seqlens_q;
     p_.cu_seqlens_kv = args.cu_seqlens_kv;
     p_.cu_seqlens_kv_cache = args.cu_seqlens_kv_cache;
+    p_.seqused_kv = args.seqused_kv;
   }
 
   void run() override {
@@ -448,11 +458,7 @@ public:
         int const my_kv = kReduceK ? (my_sub % kKvSgs) : 0;
         int const q_row0 = my_h * G + my_q * 4;
 
-        int const kv_len_b = IsVarLen
-            ? ((p.cu_seqlens_kv[b + 1] - p.cu_seqlens_kv[b])
-               + (p.cu_seqlens_kv_cache != nullptr
-                      ? (p.cu_seqlens_kv_cache[b + 1] - p.cu_seqlens_kv_cache[b]) : 0))
-            : p.kv_len;
+        int const kv_len_b = IsVarLen ? p.varlen_kv_len(b) : p.kv_len;
         int const ntiles_total = (kv_len_b + kTileK - 1) / kTileK;
         int const tiles_per_split = (ntiles_total + p.splits - 1) / p.splits;
         int const t_start = sp * tiles_per_split;
@@ -474,9 +480,7 @@ public:
           if (p.kv_pool_rows == 0) {
             int local_pages = 0;
             for (int i = lane; i < b; i += 16) {
-              int const len_i = (p.cu_seqlens_kv[i + 1] - p.cu_seqlens_kv[i])
-                  + (p.cu_seqlens_kv_cache != nullptr
-                         ? (p.cu_seqlens_kv_cache[i + 1] - p.cu_seqlens_kv_cache[i]) : 0);
+              int const len_i = p.varlen_kv_len(i);
               local_pages += (len_i + p.page_size - 1) / p.page_size;
             }
             page_offset_b = sycl::reduce_over_group(sg, local_pages, sycl::plus<int>());

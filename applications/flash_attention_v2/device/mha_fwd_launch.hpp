@@ -232,6 +232,7 @@ public:
       shape.seq_len_qo.cumulative_length = const_cast<int*>(args.cu_seqlens_q);
       shape.seq_len_kv.cumulative_length = const_cast<int*>(args.cu_seqlens_kv);
       shape.seq_len_kv_cache.cumulative_length = const_cast<int*>(args.cu_seqlens_kv_cache);
+      shape.seq_len_kv.lengths = const_cast<int*>(args.seqused_kv);
       // Varlen kernels rebuild the block-scale strides from each sequence's shape, so the packed
       // batch below only sizes the placeholder scaleQ; batch * max length bounds the Q rows.
       scale_batch = 1;
@@ -419,6 +420,9 @@ public:
       params_->kernel.scaleK = external_ptr<ElementScale>(args.block_scale_k);
       params_->kernel.scaleV = external_ptr<ElementScale>(args.block_scale_v);
     }
+    if constexpr (isVarLen) {
+      params_->kernel.shape.seq_len_kv.lengths = const_cast<int*>(args.seqused_kv);
+    }
   }
 
   // Launches attention followed by the reduction when multiple partitions are active;
@@ -448,7 +452,7 @@ private:
     int const dim = args.head_size_qk;
     if (args.queue == nullptr || !args.queue->is_in_order()
         || args.q == nullptr || args.k == nullptr || args.v == nullptr || args.o == nullptr
-        || args.cu_seqlens_q == nullptr || args.cu_seqlens_kv == nullptr
+        || args.cu_seqlens_q == nullptr || (args.cu_seqlens_kv == nullptr && args.seqused_kv == nullptr)
         || (BlockScale && (args.block_scale_k == nullptr || args.block_scale_v == nullptr
             || (!F8kvF16mma && args.block_scale_q == nullptr)))
         || (args.page_table != nullptr && (args.page_size <= 0 || args.max_pages_per_seq <= 0))

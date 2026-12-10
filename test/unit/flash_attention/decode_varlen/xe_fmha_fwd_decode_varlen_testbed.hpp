@@ -322,6 +322,15 @@ public:
           }
         }
       }
+      // Per-request KV lengths read directly (no cumulative lengths) must give the output of the
+      // cumulative-length launch bit for bit, also when the rows past each length are poisoned.
+      {
+        std::vector<uint8_t> out;
+        ASSERT_EQ(launch(c, args, placement, q_raw, k_raw, v_raw, cu_q, cu_kv, cu_cache,
+                         /*causal=*/false, /*poison=*/true, out, /*use_seqused_kv=*/true), 0)
+            << "seqused_kv";
+        EXPECT_TRUE(out == clean) << "seqused_kv: output differs from the cu_seqlens_kv output";
+      }
       if (layout != Layout::NonPaged) {
         if (paged_output.empty()) {
           paged_output = clean;
@@ -373,7 +382,7 @@ public:
     d_pages.copy_from_host(pages.data());
     std::size_t const bytes = std::size_t(16) * 2 * HeadDim * 2;
     cutlass::DeviceAllocation<uint8_t> q(bytes), o(bytes), k(bytes), v(bytes);
-    for (int malformed = 0; malformed < 5; ++malformed) {
+    for (int malformed = 0; malformed < 6; ++malformed) {
       auto args = valid;
       args.q = q.get();
       args.o = o.get();
@@ -391,6 +400,7 @@ public:
         case 2: ++args.stride_o.head; break;
         case 3: ++args.stride_k.seq; break;
         case 4: args.page_table = d_pages.get(); args.max_pages_per_seq = 0; break;
+        case 5: args.cu_seqlens_kv = nullptr; break;  // neither cu_seqlens_kv nor seqused_kv
       }
       std::string reason;
       args.error_message = &reason;
@@ -435,7 +445,7 @@ private:
              std::vector<std::vector<uint32_t>> const& v_raw,
              std::vector<int> const& cu_q, std::vector<int> const& cu_kv,
              std::vector<int> const& cu_cache, bool causal, bool poison,
-             std::vector<uint8_t>& out) {
+             std::vector<uint8_t>& out, bool use_seqused_kv = false) {
     int const batch = int(c.kv_total.size());
     int const heads_q = c.num_heads_kv * c.group;
 
@@ -487,6 +497,8 @@ private:
     d_cu_q.copy_from_host(cu_q.data());
     d_cu_kv.copy_from_host(cu_kv.data());
     d_cu_cache.copy_from_host(cu_cache.data());
+    cutlass::DeviceAllocation<int> d_seqused(batch);
+    d_seqused.copy_from_host(c.kv_new.data());
     cutlass::DeviceAllocation<int> d_pages(std::max<std::size_t>(placement.page_table.size(), 1));
     if (!placement.page_table.empty()) {
       d_pages.copy_from_host(placement.page_table.data());
@@ -502,7 +514,11 @@ private:
       args.block_scale_v = d_scale_v.get();
     }
     args.cu_seqlens_q = d_cu_q.get();
-    args.cu_seqlens_kv = d_cu_kv.get();
+    if (use_seqused_kv) {
+      args.seqused_kv = d_seqused.get();
+    } else {
+      args.cu_seqlens_kv = d_cu_kv.get();
+    }
     args.cu_seqlens_kv_cache = d_cu_cache.get();
     args.page_size = placement.page_size;
     if (!placement.page_table.empty()) {
