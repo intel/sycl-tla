@@ -331,7 +331,7 @@ int fmha_fwd_dispatch_parts(FmhaFwdArguments const& args,
 // NHD ([tokens, heads, dim]) when the sequence stride spans all heads; zero (unset) strides
 // and every other layout count as HND ([heads, tokens, dim]).
 inline bool fmha_is_nhd(FmhaFwdStride const& stride, int num_heads) {
-  return stride.seq > 0 && stride.seq >= num_heads * stride.head;
+  return stride.seq > 0 && int64_t(stride.seq) >= int64_t(num_heads) * stride.head;
 }
 
 // Decode packs single-token Q/O head-major, so recover its logical layout from K. A one-head,
