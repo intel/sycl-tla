@@ -317,7 +317,7 @@ struct XeFmhaFwdPrefillVarlen<256> {
 
       int64_t const original_wgs = ((int64_t(args.seq_len_qo) + 511) / 512) *
           args.num_heads_q * args.batch;
-      if (fmha_blhd_layout(args) && args.num_heads_q > args.num_heads_kv &&
+      if (args.num_heads_q > args.num_heads_kv &&
           original_wgs > query_sm_count(*args.queue)) {
         // Smaller KV tiles favor head reuse; retain the original tile for MHA.
         if (args.is_causal)

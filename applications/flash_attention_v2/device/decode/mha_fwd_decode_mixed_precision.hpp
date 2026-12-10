@@ -42,7 +42,7 @@
 #pragma once
 
 #include "device/mha_fwd_entry.hpp"
-#include "device/decode/mha_fwd_decode_blhd_flat.hpp"
+#include "device/decode/mha_fwd_decode_blhd_flat_config.hpp"
 #include "utils/mha_port.hpp"
 
 namespace MHA_NAMESPACE::device {
@@ -610,6 +610,8 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
          : (args.is_causal ? FMHA_RUN_ONE(QK, PV, OUT, SGL, true)                                         \
                   : FMHA_RUN_ONE(QK, PV, OUT, SGL, false)))
 
+    // No flat-SLM BLHD kernel here: for bf16 Q + fp8 KV on the fp8 MMA it is slower than the
+    // packed BLHD kernel at head size 128 (Hkv 4, GQA 4/8/16).
 #if INTEL_TARGET_XE35
     if constexpr (!kFp8Mma && !BlockScale) {
       if (!fmha_blhd_layout(args)) {
@@ -1013,9 +1015,9 @@ struct XeFmhaFwdDecodeMixedPrecision<256> {
                              ElementMma>{},                                                                        \
             XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>>{})
 
-    // Packed BLHD (GQA group in the Q rows) is only instantiated for the fp8 MMA here; the other MMAs
-    // keep the one-head-per-work-group BLHD kernel.
-    const bool blhd_packed = kFp8Mma && fmha_blhd_layout(args)
+    // Packed BLHD (GQA group in the Q rows) is instantiated for bf16 Q with the fp8 or the bf16 MMA (much
+    // faster than the one-head-per-work-group BLHD kernel for the latter); fp16 Q and MX formats keep it.
+    const bool blhd_packed = (kFp8Mma || dtype::is_qbf16_kvfp8_mmabf16<D>) && fmha_blhd_layout(args)
         && MHA_NAMESPACE::kernel::fmha_blhd_gqa_packable(gqa_group, q_len);
 
     #define FMHA_RUN_ONE_BLHD(QK, PV, OUT, SGL, CAUSAL)                                                            \
@@ -1060,6 +1062,11 @@ struct XeFmhaFwdDecodeMixedPrecision<256> {
         // fmha-split-label: blhd_flat_hkv2_g8
         if (args.num_heads_kv == 2 && gqa_group == 8)
           return visit(XeFmhaFwdBlhdFlatDecodeConfig<2, 8>{});
+      }
+    } else if constexpr (dtype::is_qbf16_kvfp8_mmabf16<D>) {
+      if (fmha_blhd_flat_bf16_decode_eligible(args)) {
+        // fmha-split-label: blhd_flat_bf16_hkv4_g4
+        return visit(XeFmhaFwdBlhdFlatDecodeConfig<4, 4, 256, cutlass::bfloat16_t, true>{});
       }
     }
 #endif

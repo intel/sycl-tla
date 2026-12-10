@@ -37,6 +37,7 @@
 #pragma once
 
 #include "device/mha_fwd_entry.hpp"
+#include "device/decode/mha_fwd_decode_blhd_flat_config.hpp"
 #include "utils/mha_port.hpp"
 
 namespace MHA_NAMESPACE::device {
@@ -718,6 +719,24 @@ struct XeFmhaFwdDecodeBase<128> {
 
     constexpr bool kFp8E4M3 = std::is_same_v<D, dtype::Fp8E4M3>;
 #if INTEL_TARGET_XE35
+    if constexpr (dtype::is_bf16<D>) {
+      // Single-token GQA 8/16 on NHD data: the persistent packed-GQA kernel, as for head size 256.
+      const bool short_gqa8 = gqa_group == 8 &&
+          ((base_units <= 4 && total_kv_len <= 1024) || (base_units <= 8 && kv_blocks == 1));
+      if (blhd && q_len == 1 && (gqa_group == 8 || gqa_group == 16) && !short_gqa8) {
+        #define FMHA_RUN_NHD128(QK, PV, OUT, SGL)                                              \
+          visit(XeFmhaFwdConfig<false, false, QK, PV, OUT, SGL, void, PipelineStages,          \
+                                ElementQ, ElementK, ElementV, float>{},                        \
+                XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, \
+                                  /*DisableGqaKVPrefetch=*/-1, /*BlhdLayout=*/true>{})
+        if (gqa_group == 8 && !(total_kv_len >= 4096 && base_units >= 256))
+          // fmha-split-label: rows8_bf16_nhd128
+          return FMHA_RUN_NHD128(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8);
+        // fmha-split-label: rows16_bf16_nhd128
+        return FMHA_RUN_NHD128(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16);
+        #undef FMHA_RUN_NHD128
+      }
+    }
     if constexpr (dtype::is_fp8<D>) {
       const bool fp8_k_fits_l2 = (1ll * base_units * total_kv_len) <= (256ll * 1024);
       const bool fp8_bu16      = !blhd && base_units >= 16 && base_units < 32;
@@ -1178,6 +1197,15 @@ struct XeFmhaFwdDecodeBase<256> {
                                  ElementQ, ElementK, ElementV, float, /*kGqaFusion=*/true>{},             \
                  XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>>{}))
     if constexpr (dtype::is_bf16<D>) {
+      if (fmha_blhd_flat_bf16kv_eligible(args)) {
+        using Bf = cutlass::bfloat16_t;
+        // fmha-split-label: blhd_flat_bf16kv_hkv4_g4
+        if (args.num_heads_kv == 4 && gqa_group == 4)
+          return visit(XeFmhaFwdBlhdFlatDecodeConfig<4, 4, 256, Bf, true, true>{});
+        // fmha-split-label: blhd_flat_bf16kv_hkv2_g8
+        if (args.num_heads_kv == 2 && gqa_group == 8)
+          return visit(XeFmhaFwdBlhdFlatDecodeConfig<2, 8, 256, Bf, true, true>{});
+      }
       if (tune_decode && gqa_group == 8 && total_rows <= 8 && base_units < 32 && total_kv >= 32768) {
         // fmha-split-label: rows8_bf16_small_split
         return FMHA_RUN_DYNAMIC(false, ShapeQK8Small, ShapePV8Small, ShapeOut8, SubgroupLayoutQK8Small);

@@ -102,6 +102,69 @@ inline __attribute__((always_inline)) void dpas_hf8_4x16x32_init(Vec4f& d, Vec2u
 #endif
 }
 
+inline __attribute__((always_inline)) void dpas_bf16_4x16x16(Vec4f& d, Vec2u const& a, Vec8u const& b) {
+#ifdef __SYCL_DEVICE_ONLY__
+  asm volatile(
+    "{\n"
+    ".decl DST     v_type=G type=f num_elts=64 alias=<%0,0>\n"
+    ".decl SRC1_UD v_type=G type=UD num_elts=128 alias=<%2,0>\n"
+    ".decl SRC2_UD v_type=G type=UD num_elts=32 alias=<%1,0>\n"
+    "dpas.bf.bf.8.4 (M1, 16) DST.0 DST.0 SRC1_UD.0 SRC2_UD(0,0)\n"
+    "}\n"
+    : "+rw"(d) : "rw"(a), "rw"(b)
+  );
+#else
+  (void)d; (void)a; (void)b;
+#endif
+}
+
+inline __attribute__((always_inline)) void dpas_bf16_4x16x16_init(Vec4f& d, Vec2u const& a, Vec8u const& b) {
+#ifdef __SYCL_DEVICE_ONLY__
+  asm volatile(
+    "{\n"
+    ".decl DST     v_type=G type=f num_elts=64 alias=<%0,0>\n"
+    ".decl SRC1_UD v_type=G type=UD num_elts=128 alias=<%2,0>\n"
+    ".decl SRC2_UD v_type=G type=UD num_elts=32 alias=<%1,0>\n"
+    "dpas.bf.bf.8.4 (M1, 16) DST.0 %%null.0 SRC1_UD.0 SRC2_UD(0,0)\n"
+    "}\n"
+    : "=rw"(d) : "rw"(a), "rw"(b)
+  );
+#else
+  (void)d; (void)a; (void)b;
+#endif
+}
+
+// Four e4m3 bytes of a lane -> two dwords of bf16 pairs (k, k+1), (k+2, k+3): the bf16 DPAS B order.
+inline __attribute__((always_inline)) Vec2u cvt_e4m3x4_to_bf16x4(uint32_t w) {
+#ifdef __SYCL_DEVICE_ONLY__
+  Vec2u out;
+  asm(
+    "{\n"
+    ".decl IN_B v_type=G type=B num_elts=64 alias=<%1,0>\n"
+    ".decl OUT_HF v_type=G type=HF num_elts=64 alias=<%0,0>\n"
+    ".decl OUT_UW v_type=G type=UW num_elts=64 alias=<%0,0>\n"
+    ".decl TMP_F v_type=G type=F num_elts=64 align=32\n"
+    ".decl TMP_UW v_type=G type=UW num_elts=128 alias=<TMP_F,0>\n"
+    "fcvt (M1_NM, 32) OUT_HF(0,0)<1> IN_B(0,0)<4;2,1>\n"
+    "fcvt (M1_NM, 32) OUT_HF(1,0)<1> IN_B(0,2)<4;2,1>\n"
+    "mov (M1_NM, 32) TMP_F(0,0)<1> OUT_HF(0,0)<1;1,0>\n"
+    "mov (M1_NM, 32) TMP_F(2,0)<1> OUT_HF(1,0)<1;1,0>\n"
+    "mov (M1_NM, 32) OUT_UW(0,0)<1> TMP_UW(0,1)<2;1,0>\n"
+    "mov (M1_NM, 32) OUT_UW(1,0)<1> TMP_UW(2,1)<2;1,0>\n"
+    "}\n"
+    : "=rw"(out) : "rw"(w)
+  );
+  return out;
+#else
+  (void)w;
+  return Vec2u{0u, 0u};
+#endif
+}
+
+inline __attribute__((always_inline)) uint32_t f32_to_bf16_bits(float f) {
+  return uint32_t(cutlass::bfloat16_t(f).raw());
+}
+
 inline __attribute__((always_inline)) cute::intel::uchar2 cvt_f32x2_to_e4m3x2(float f0, float f1) {
 #ifdef __SYCL_DEVICE_ONLY__
   cute::intel::uchar2 out;
@@ -212,9 +275,13 @@ struct Params {
   float softmax_scale = 1.0f;
 };
 
-template <int Hkv, int G, int D = 256, class ElementQ = cutlass::bfloat16_t, bool IsVarLen = false>
+template <int Hkv, int G, int D = 256, class ElementQ = cutlass::bfloat16_t, bool IsVarLen = false,
+          bool Bf16Mma = false, bool KvBf16 = false>
 class BlhdFlatDecodeOperation final : public FmhaFwdOperation {
   static_assert(D == 256 || D == 128);
+  static constexpr bool kKvBf16 = KvBf16;
+  static constexpr bool kBf16Mma = Bf16Mma || KvBf16;
+  static_assert(!kBf16Mma || std::is_same_v<ElementQ, cutlass::bfloat16_t>);
   static_assert((D == 256 && ((Hkv == 4 && (G == 16 || G == 4)) || (Hkv == 2 && G == 8))) ||
                 (D == 128 && Hkv == 4 && (G == 16 || G == 8 || G == 4)));
   static constexpr int kD = D;
@@ -237,6 +304,16 @@ class BlhdFlatDecodeOperation final : public FmhaFwdOperation {
   static constexpr int kTgPerMsg = kToksPerMsg / 4;
   static constexpr size_t kSlmKDwords = Hkv * kTileK * kSlmKStride;
   static constexpr size_t kSlmVDwords = Hkv * (kTileK / 4) * kD;
+  // bf16 KV: 2-byte rows, K and V time-share one SLM region (K rows, then V in VNNI-2 pairs of tokens).
+  static constexpr int kKvBytes = KvBf16 ? 2 : 1;
+  static constexpr int kSlmKStrideBf = kD / 2 + 4;
+  static constexpr int kColBlocksBf = kD / 32;
+  static constexpr int kColShiftBf = (kColBlocksBf == 8) ? 3 : 2;
+  static constexpr int kColMaskBf = kColBlocksBf - 1;
+  static constexpr int kMsgsBf = (Hkv * kTileK / 32) * kColBlocksBf / 16;
+  static constexpr size_t kSlmUnionDwords =
+      std::max<size_t>(size_t(Hkv) * kTileK * kSlmKStrideBf, size_t(Hkv) * (kTileK / 2) * kD);
+  static constexpr size_t kSlmTotalDwords = KvBf16 ? kSlmUnionDwords : kSlmKDwords + kSlmVDwords;
   static constexpr bool kFp8Q = std::is_same_v<ElementQ, cutlass::float_e4m3_t>;
 
   sycl::queue* queue_ = nullptr;
@@ -306,8 +383,8 @@ public:
     int64_t const default_kv_batch_stride = args.page_size > 0
         ? int64_t(p_.pages_per_seq) * args.page_size * Hkv * kD
         : int64_t(kv_len) * Hkv * kD;
-    p_.k_batch_stride = args.stride_k.batch > 0 ? int64_t(args.stride_k.batch) : default_kv_batch_stride;
-    p_.v_batch_stride = args.stride_v.batch > 0 ? int64_t(args.stride_v.batch) : default_kv_batch_stride;
+    p_.k_batch_stride = (args.stride_k.batch > 0 ? int64_t(args.stride_k.batch) : default_kv_batch_stride) * kKvBytes;
+    p_.v_batch_stride = (args.stride_v.batch > 0 ? int64_t(args.stride_v.batch) : default_kv_batch_stride) * kKvBytes;
 
     int const ntiles_total = (kv_len + kTileK - 1) / kTileK;
     int const target_wgs = (kD == 128) ? std::max(64, query_sm_count(*args.queue)) : 64;
@@ -350,7 +427,7 @@ public:
     int const tiles_per_page = p.page_size > 0 ? p.page_size / kTileK : 0;
 
     auto ev = queue_->submit([&](sycl::handler& h) {
-      sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(kSlmKDwords + kSlmVDwords), h);
+      sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(kSlmTotalDwords), h);
       auto props = syclex::properties{syclex::sub_group_size<16>, intelex::grf_size<512>};
       // Deprecated parallel_for(range, props, kernel). A functor with get(properties_tag) replaces it but changes
       // how kernel arguments are passed, so switch only after a strict performance comparison.
@@ -410,18 +487,29 @@ public:
         float const scale_k = p.descale_k != nullptr ? *p.descale_k : 1.0f;
         float const scale_v = p.descale_v != nullptr ? *p.descale_v : 1.0f;
         float const inv_scale_q = 1.0f / scale_q;
-        float const scale_log2e = p.softmax_scale * scale_q * scale_k * 1.4426950408889634074f;
+        // bf16 Q is not quantized for the bf16 MMA, so descale_q does not enter the score scale.
+        float const scale_log2e = p.softmax_scale * (kBf16Mma ? 1.0f : scale_q) * scale_k * 1.4426950408889634074f;
 
         // Load Q into DPAS A layout (quantizing bf16 -> fp8_e4m3 when needed).
-        Vec2u q_reg[kQkKs];
+        Vec2u q_reg[kBf16Mma ? kD / 16 : kQkKs];
         int const half = lane >> 3;
         int const g = lane & 7;
         int64_t const q_batch_off = IsVarLen
             ? int64_t(p.cu_seqlens_q[b]) * kHq * kD
             : int64_t(b) * p.q_batch_stride;
         ElementQ const* q_batch = p.Q + q_batch_off;
+        if constexpr (kBf16Mma) {
+          #pragma unroll
+          for (int kb = 0; kb < kD / 16; ++kb) {
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+              int const row = q_row0 + r * 2 + half;
+              q_reg[kb][r] = *reinterpret_cast<uint32_t const*>(q_batch + int64_t(row) * kD + kb * 16 + g * 2);
+            }
+          }
+        }
         #pragma unroll
-        for (int ks = 0; ks < kQkKs; ++ks) {
+        for (int ks = 0; ks < (kBf16Mma ? 0 : kQkKs); ++ks) {
           int const d0 = ks * 32 + g * 4;
           #pragma unroll
           for (int r = 0; r < 2; ++r) {
@@ -455,10 +543,10 @@ public:
         auto* slm_v4 = reinterpret_cast<sycl::vec<uint32_t, 4>*>(slm_v);
 
         int64_t const kv_b_off_k = (p.kv_pool_rows > 0) ? 0
-            : (IsVarLen ? int64_t(page_offset_b) * p.page_size * Hkv * kD
+            : (IsVarLen ? int64_t(page_offset_b) * p.page_size * Hkv * kD * kKvBytes
                         : int64_t(b) * p.k_batch_stride);
         int64_t const kv_b_off_v = (p.kv_pool_rows > 0) ? 0
-            : (IsVarLen ? int64_t(page_offset_b) * p.page_size * Hkv * kD
+            : (IsVarLen ? int64_t(page_offset_b) * p.page_size * Hkv * kD * kKvBytes
                         : int64_t(b) * p.v_batch_stride);
 
         bool const has_rem = (kv_len_b % kTileK) != 0;
@@ -471,7 +559,7 @@ public:
                 ? p.page_table[b * p.max_pages_per_seq + page_local]
                 : page_local;
             int64_t const row0 = int64_t(blk) * p.page_size + int64_t(tile_in_page) * kTileK;
-            int64_t const off = row0 * Hkv * kD;
+            int64_t const off = row0 * Hkv * kD * kKvBytes;
             kb = p.K + kv_b_off_k + off;
             vb = p.V + kv_b_off_v + off;
             int const valid_toks = (has_rem && t == ntiles_total - 1) ? (kv_len_b - t * kTileK) : kTileK;
@@ -485,6 +573,177 @@ public:
           }
         };
 
+        if constexpr (kKvBf16) {
+          constexpr int kHalfToks = kToksPerMsg / 2;
+          auto* slm_v2 = reinterpret_cast<sycl::vec<uint32_t, 2>*>(slm_k);
+
+          uint8_t const *k_base, *v_base;
+          int surf_rows, y_off;
+          get_tile_ptrs(t_start, k_base, v_base, surf_rows, y_off);
+          uint32_t kbuf[kMsgsBf][32];
+          #pragma unroll
+          for (int i = 0; i < kMsgsBf; ++i) {
+            int const m = sgi * kMsgsBf + i;
+            load_flat_2d_32x16<kD * 2>(k_base, surf_rows, (m & kColMaskBf) * 16,
+                                       y_off + (m >> kColShiftBf) * 32, kbuf[i]);
+          }
+
+          for (int tile = t_start; tile < t_end; ++tile) {
+            // The previous tile's PV still reads the V pairs held in this region.
+            if (tile > t_start) sycl::group_barrier(it.get_group());
+            #pragma unroll
+            for (int i = 0; i < kMsgsBf; ++i) {
+              int const m = sgi * kMsgsBf + i;
+              int const rb = m >> kColShiftBf, c = m & kColMaskBf;
+              #pragma unroll
+              for (int r = 0; r < 32; ++r) {
+                int const h_id = r & (Hkv - 1);
+                int const tok = rb * kToksPerMsg + (r / Hkv);
+                slm_k[(h_id * kTileK + tok) * kSlmKStrideBf + c * 16 + lane] = kbuf[i][r];
+              }
+            }
+
+            uint32_t vbuf[kMsgsBf][32];
+            #pragma unroll
+            for (int i = 0; i < kMsgsBf; ++i) {
+              int const m = sgi * kMsgsBf + i;
+              load_flat_2d_32x16<kD * 2>(v_base, surf_rows, (m & kColMaskBf) * 16,
+                                         y_off + (m >> kColShiftBf) * 32, vbuf[i]);
+            }
+
+            sycl::group_barrier(it.get_group());
+
+            Vec4f s_reg[kNs];
+            auto const* my_k4 = reinterpret_cast<sycl::vec<uint32_t, 4> const*>(slm_k + my_h * kTileK * kSlmKStrideBf);
+            #pragma unroll
+            for (int ns = 0; ns < kNs; ++ns) {
+              int const tok_idx = (kReduceK ? (my_kv * kNs + ns) : ns) * 16 + lane;
+              #pragma unroll
+              for (int kb = 0; kb < kD / 16; ++kb) {
+                auto lo = my_k4[tok_idx * (kSlmKStrideBf / 4) + kb * 2 + 0];
+                auto hi = my_k4[tok_idx * (kSlmKStrideBf / 4) + kb * 2 + 1];
+                Vec8u b_reg{lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
+                if (kb == 0) dpas_bf16_4x16x16_init(s_reg[ns], q_reg[kb], b_reg);
+                else         dpas_bf16_4x16x16(s_reg[ns], q_reg[kb], b_reg);
+              }
+            }
+
+            if (has_rem && tile == ntiles_total - 1) {
+              #pragma unroll
+              for (int ns = 0; ns < kNs; ++ns) {
+                int const gtok = tile * kTileK + (kReduceK ? (my_kv * kNs + ns) : ns) * 16 + lane;
+                if (gtok >= kv_len_b) {
+                  s_reg[ns] = Vec4f{-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+                }
+              }
+            }
+
+            float rescale[4];
+            bool any_rescale = false;
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+              float bmax = s_reg[0][m];
+              if constexpr (kNs == 2) {
+                bmax = sycl::fmax(s_reg[0][m], s_reg[1][m]);
+              } else if constexpr (kNs == 4) {
+                bmax = sycl::fmax(sycl::fmax(s_reg[0][m], s_reg[1][m]),
+                                  sycl::fmax(s_reg[2][m], s_reg[3][m]));
+              }
+              bmax = sycl::reduce_over_group(sg, bmax, sycl::maximum<float>());
+              float cand = bmax * scale_log2e;
+              float new_max = sycl::fmax(row_max[m], cand);
+              bool changed = (new_max > row_max[m]);
+              any_rescale = any_rescale || changed;
+              rescale[m] = (tile == t_start || row_max[m] == -INFINITY)
+                  ? 0.f : (changed ? sycl::native::exp2(row_max[m] - new_max) : 1.f);
+              row_max[m] = new_max;
+            }
+
+            Vec2u p_bf[kNs];
+            {
+              uint32_t pa[kNs], pb[kNs];
+              #pragma unroll
+              for (int ns = 0; ns < kNs; ++ns) { pa[ns] = 0u; pb[ns] = 0u; }
+              #pragma unroll
+              for (int m = 0; m < 4; ++m) {
+                float const rmax = row_max[m];
+                float psum_l = 0.f;
+                #pragma unroll
+                for (int ns = 0; ns < kNs; ++ns) {
+                  float const pv = (rmax == -INFINITY) ? 0.f : sycl::native::exp2(s_reg[ns][m] * scale_log2e - rmax);
+                  psum_l += pv;
+                  uint32_t const bits = f32_to_bf16_bits(pv);
+                  if (m < 2) pa[ns] |= bits << (m * 16);
+                  else       pb[ns] |= bits << ((m - 2) * 16);
+                }
+                float const psum = sycl::reduce_over_group(sg, psum_l, sycl::plus<float>());
+                row_sum[m] = row_sum[m] * rescale[m] + psum;
+              }
+              #pragma unroll
+              for (int ns = 0; ns < kNs; ++ns) {
+                uint32_t const a0 = sycl::select_from_group(sg, pa[ns], 2 * g);
+                uint32_t const b0 = sycl::select_from_group(sg, pa[ns], 2 * g + 1);
+                uint32_t const a1 = sycl::select_from_group(sg, pb[ns], 2 * g);
+                uint32_t const b1 = sycl::select_from_group(sg, pb[ns], 2 * g + 1);
+                p_bf[ns][0] = (half ? (a0 >> 16) : (a0 & 0xFFFFu)) | ((half ? (b0 >> 16) : (b0 & 0xFFFFu)) << 16);
+                p_bf[ns][1] = (half ? (a1 >> 16) : (a1 & 0xFFFFu)) | ((half ? (b1 >> 16) : (b1 & 0xFFFFu)) << 16);
+              }
+            }
+
+            if (tile > t_start && any_rescale) {
+              #pragma unroll
+              for (int n = 0; n < kNCols; ++n) {
+                #pragma unroll
+                for (int m = 0; m < 4; ++m) acc_o[n][m] *= rescale[m];
+              }
+            }
+
+            // Every subgroup is done reading K; V pairs (two tokens per dword pair) overwrite the region.
+            sycl::group_barrier(it.get_group());
+            #pragma unroll
+            for (int i = 0; i < kMsgsBf; ++i) {
+              int const m = sgi * kMsgsBf + i;
+              int const rb = m >> kColShiftBf, c = m & kColMaskBf;
+              #pragma unroll
+              for (int h_id = 0; h_id < Hkv; ++h_id) {
+                #pragma unroll
+                for (int tp = 0; tp < kHalfToks; ++tp) {
+                  int const r0 = 2 * tp * Hkv + h_id;
+                  uint32_t const w0 = vbuf[i][r0], w1 = vbuf[i][r0 + Hkv];
+                  sycl::vec<uint32_t, 2> o{(w0 & 0xFFFFu) | (w1 << 16), (w0 >> 16) | (w1 & 0xFFFF0000u)};
+                  int const row = h_id * (kTileK / 2) + rb * kHalfToks + tp;
+                  slm_v2[(row * kD) / 2 + c * 16 + lane] = o;
+                }
+              }
+            }
+
+            if (tile + 1 < t_end) {
+              get_tile_ptrs(tile + 1, k_base, v_base, surf_rows, y_off);
+              #pragma unroll
+              for (int i = 0; i < kMsgsBf; ++i) {
+                int const m = sgi * kMsgsBf + i;
+                load_flat_2d_32x16<kD * 2>(k_base, surf_rows, (m & kColMaskBf) * 16,
+                                           y_off + (m >> kColShiftBf) * 32, kbuf[i]);
+              }
+            }
+
+            sycl::group_barrier(it.get_group());
+
+            uint32_t const* my_v = slm_k + my_h * (kTileK / 2) * kD;
+            #pragma unroll
+            for (int ns = 0; ns < kNCols; ++ns) {
+              int const col = ns * 16 + lane;
+              #pragma unroll
+              for (int c = 0; c < kNs; ++c) {
+                int const base8 = ((kReduceK ? my_kv * kNs : 0) + c) * 8;
+                Vec8u b_reg;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) b_reg[k] = my_v[(base8 + k) * kD + col];
+                dpas_bf16_4x16x16(acc_o[ns], p_bf[c], b_reg);
+              }
+            }
+          }
+        } else {
         uint8_t const *k_base, *v_base;
         int surf_rows, y_off;
         get_tile_ptrs(t_start, k_base, v_base, surf_rows, y_off);
@@ -529,9 +788,23 @@ public:
             for (int ks = 0; ks < kQkKs; ++ks) {
               auto lo = my_k4[tok_idx * (kSlmKStride / 4) + ks * 2 + 0];
               auto hi = my_k4[tok_idx * (kSlmKStride / 4) + ks * 2 + 1];
+              if constexpr (kBf16Mma) {
+                Vec8u b_lo, b_hi;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                  Vec2u const cl = cvt_e4m3x4_to_bf16x4(lo[j]);
+                  Vec2u const ch = cvt_e4m3x4_to_bf16x4(hi[j]);
+                  b_lo[2 * j] = cl[0]; b_lo[2 * j + 1] = cl[1];
+                  b_hi[2 * j] = ch[0]; b_hi[2 * j + 1] = ch[1];
+                }
+                if (ks == 0) dpas_bf16_4x16x16_init(s_reg[ns], q_reg[0], b_lo);
+                else         dpas_bf16_4x16x16(s_reg[ns], q_reg[ks * 2], b_lo);
+                dpas_bf16_4x16x16(s_reg[ns], q_reg[ks * 2 + 1], b_hi);
+              } else {
               Vec8u b_reg{lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
               if (ks == 0) dpas_hf8_4x16x32_init(s_reg[ns], q_reg[ks], b_reg);
               else         dpas_hf8_4x16x32(s_reg[ns], q_reg[ks], b_reg);
+              }
             }
           }
 
@@ -567,11 +840,44 @@ public:
             row_max[m] = new_max;
           }
 
+          // bf16 MMA: P stays bf16 (A operand, 16 tokens per DPAS); row_sum accumulates the fp32 P.
+          Vec2u p_bf[kBf16Mma ? kNs : 1];
+          if constexpr (kBf16Mma) {
+            uint32_t pa[kNs], pb[kNs];
+            #pragma unroll
+            for (int ns = 0; ns < kNs; ++ns) { pa[ns] = 0u; pb[ns] = 0u; }
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+              float const rmax = row_max[m];
+              float psum_l = 0.f;
+              #pragma unroll
+              for (int ns = 0; ns < kNs; ++ns) {
+                float const pv = (rmax == -INFINITY) ? 0.f : sycl::native::exp2(s_reg[ns][m] * scale_log2e - rmax);
+                psum_l += pv;
+                uint32_t const bits = f32_to_bf16_bits(pv);
+                if (m < 2) pa[ns] |= bits << (m * 16);
+                else       pb[ns] |= bits << ((m - 2) * 16);
+              }
+              float const psum = sycl::reduce_over_group(sg, psum_l, sycl::plus<float>());
+              row_sum[m] = row_sum[m] * rescale[m] + psum;
+            }
+            // A layout: dword r of lane (g, half) = tokens 2g, 2g+1 of row r * 2 + half.
+            #pragma unroll
+            for (int ns = 0; ns < kNs; ++ns) {
+              uint32_t const a0 = sycl::select_from_group(sg, pa[ns], 2 * g);
+              uint32_t const b0 = sycl::select_from_group(sg, pa[ns], 2 * g + 1);
+              uint32_t const a1 = sycl::select_from_group(sg, pb[ns], 2 * g);
+              uint32_t const b1 = sycl::select_from_group(sg, pb[ns], 2 * g + 1);
+              p_bf[ns][0] = (half ? (a0 >> 16) : (a0 & 0xFFFFu)) | ((half ? (b0 >> 16) : (b0 & 0xFFFFu)) << 16);
+              p_bf[ns][1] = (half ? (a1 >> 16) : (a1 & 0xFFFFu)) | ((half ? (b1 >> 16) : (b1 & 0xFFFFu)) << 16);
+            }
+          }
+
           uint32_t p_col[kNs];
           #pragma unroll
           for (int ns = 0; ns < kNs; ++ns) p_col[ns] = 0;
           #pragma unroll
-          for (int m = 0; m < 4; ++m) {
+          for (int m = 0; m < (kBf16Mma ? 0 : 4); ++m) {
             float const rmax = row_max[m];
             if constexpr (kNs == 1) {
               float p0 = (rmax == -INFINITY) ? 0.f : sycl::native::exp2(s_reg[0][m] * scale_log2e - rmax + 8.f);
@@ -613,7 +919,7 @@ public:
 
           Vec2u p_reg[kPvKs];
           #pragma unroll
-          for (int ks = 0; ks < kPvKs; ++ks) {
+          for (int ks = 0; ks < (kBf16Mma ? 0 : kPvKs); ++ks) {
             uint32_t w_r0 = 0, w_r1 = 0;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -664,7 +970,19 @@ public:
           #pragma unroll
           for (int ns = 0; ns < kNCols; ++ns) {
             int const col = ns * 16 + lane;
-            if constexpr (kNs == 1) {
+            if constexpr (kBf16Mma) {
+              #pragma unroll
+              for (int c = 0; c < kNs; ++c) {
+                int const base4 = ((kReduceK ? my_kv * kNs : 0) + c) * 4;
+                Vec8u b_reg;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                  Vec2u const cv = cvt_e4m3x4_to_bf16x4(my_v[(base4 + k) * kD + col]);
+                  b_reg[2 * k] = cv[0]; b_reg[2 * k + 1] = cv[1];
+                }
+                dpas_bf16_4x16x16(acc_o[ns], p_bf[c], b_reg);
+              }
+            } else if constexpr (kNs == 1) {
               Vec8u b_reg{0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
               #pragma unroll
               for (int k = 0; k < 4; ++k) {
@@ -690,6 +1008,7 @@ public:
               }
             }
           }
+        }
         }
 
         if constexpr (kReduceK) {
@@ -825,68 +1144,6 @@ public:
 };
 
 } // namespace blhd_flat
-
-inline bool fmha_blhd_flat_packed_strides(FmhaFwdArguments const& args, int dim) {
-  if (args.stride_k.head != dim || args.stride_k.seq != args.num_heads_kv * dim) return false;
-  if ((args.stride_v.head != 0 || args.stride_v.seq != 0) &&
-      (args.stride_v.head != dim || args.stride_v.seq != args.num_heads_kv * dim)) return false;
-  if (args.stride_q.head != 0 && args.stride_q.head != dim) return false;
-  if (args.stride_o.head != 0 && args.stride_o.head != dim) return false;
-  return true;
-}
-
-inline bool fmha_blhd_flat_decode_common_eligible(
-    FmhaFwdArguments const& args, int dim, bool require_paged) {
-  if (!fmha_blhd_layout(args)) return false;
-  if (args.batch < 16) return false;
-  if (args.seq_len_qo != 1) return false;
-  if (args.head_size_qk != dim || args.head_size_vo != dim) return false;
-  if (require_paged) {
-    if (args.page_size < 64 || args.page_size % 64 != 0) return false;
-  } else if (args.page_size > 0 && (args.page_size < 64 || args.page_size % 64 != 0)) {
-    return false;
-  }
-  int const kv_len = args.seq_len_kv + args.seq_len_kv_cache;
-  if (kv_len < 512) return false;
-  if (args.num_heads_kv <= 0 || args.num_heads_q % args.num_heads_kv != 0) return false;
-  return fmha_blhd_flat_packed_strides(args, dim);
-}
-
-inline bool fmha_blhd_flat_decode_eligible(FmhaFwdArguments const& args) {
-  if (args.is_causal && args.seq_len_kv > 1) return false;
-  if (!fmha_blhd_flat_decode_common_eligible(args, 256, /*require_paged=*/false)) return false;
-  int const g = args.num_heads_q / args.num_heads_kv;
-  return (args.num_heads_kv == 4 && (g == 16 || g == 4)) ||
-         (args.num_heads_kv == 2 && g == 8);
-}
-
-template <int Hkv, int G, int D = 256, class ElementQ = cutlass::bfloat16_t>
-struct XeFmhaFwdBlhdFlatDecodeConfig {
-  using TileConfiguration = XeFmhaFwdBlhdFlatDecodeConfig;
-  static constexpr int kKvTileSize = blhd_flat::kTileK;
-  static constexpr bool kDisableGqaKVPrefetch = true;
-  static constexpr bool kKvDequantEnabled = false;
-  static constexpr bool kKvDequantOnly = false;
-  static constexpr bool kFullFp8Qkv = false;
-  struct Traits {
-    static constexpr bool kGqaFusion = true;
-  };
-
-  template <bool isVarLen, class Scheduler, bool DisableGqaKVPrefetch = true,
-            bool BlhdLayout = true, bool PagedKVOnly = false,
-            bool DisableSplitKVPrefetch = false, bool DecodeVarLen = false,
-            bool FastExp = false>
-  static cutlass::Status make_operation(FmhaFwdArguments const& args,
-                                        std::unique_ptr<FmhaFwdOperation>& operation) {
-    // fast_exp is not implemented for the flat decode kernel.
-    if constexpr (FastExp) return cutlass::Status::kErrorNotSupported;
-    auto op = std::make_unique<blhd_flat::BlhdFlatDecodeOperation<Hkv, G, D, ElementQ, isVarLen>>();
-    cutlass::Status status = op->initialize(args);
-    if (status != cutlass::Status::kSuccess) return status;
-    operation = std::move(op);
-    return cutlass::Status::kSuccess;
-  }
-};
 
 } // namespace MHA_NAMESPACE::device::detail
 

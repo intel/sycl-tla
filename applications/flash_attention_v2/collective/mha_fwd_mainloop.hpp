@@ -886,7 +886,9 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     }();
     // MaskInvalidV zeroes the V rows at or past seq_len, which only the last KV block holds;
     // the last block always runs the masked-block body, so only that body calls reorder_v.
-    constexpr bool kDirectMaskV8 = MaskInvalidV && !kStreamF8V
+    // Not for head size <= 128: there the direct masked-V path makes paged varlen FP8 decode return
+    // garbage for sequences after the first (icpx 2026.3 / IGC 2.39); the staged path is exact.
+    constexpr bool kDirectMaskV8 = kMaxHeadSizeQK > 128 && MaskInvalidV && !kStreamF8V
         && sizeof_bits_v<typename decltype(tVrV)::value_type> == 8
         && fmha_has_same_layout<decltype(tVrV), MmaOperandV>;
     auto mask_v_words = [&](auto& src_v, auto& dst_words, int logical_block, int vtile) {
@@ -2123,6 +2125,8 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
       /* Compute row-wise maxima for this block */
       auto tS_bmax = reduce<1, ReduceMode::Full, /*EnableFast64Rows=*/!CausalMask>(tSrS, sycl::maximum<void>{});
 
+      // Packed BLHD (BlhdGqa) keeps the conditional rescale for 16-bit K and the 16-bit MMA with fp8 KV:
+      // the unconditional one is slower for 16-row tiles (hdim128 bf16 Q + fp8 KV, GQA 16) and neutral otherwise.
       constexpr bool kUnconditionalRescale = !BlockScale
           && ((!BlhdGqa && Stages == 1 && (sizeof_bits_v<typename TensorK::element_type> == 16
                                            || (F8kvF16mma && kMaxHeadSizeQK <= 256)))

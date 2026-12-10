@@ -44,6 +44,7 @@
 #pragma once
 
 #include "device/mha_fwd_entry.hpp"
+#include "device/decode/mha_fwd_decode_blhd_flat_config.hpp"
 #include "utils/mha_port.hpp"
 
 namespace MHA_NAMESPACE::device {
@@ -653,24 +654,39 @@ struct XeFmhaFwdDecodeVarlen<256> {
          : FMHA_RUN_VARLEN(false, QK, PV, OUT, SGL, false))
 
     #define FMHA_RUN_PERHEAD(QK, PV, OUT, SGL)                                             \
-      visit(XeFmhaFwdConfig<false, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,       \
-                              ElementQ, ElementK, ElementV, ElementScale>{},               \
-            XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>,      \
-                              -1, true, true>{})
+      (fmha_blhd_layout(args)                                                              \
+         ? visit(XeFmhaFwdConfig<false, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,  \
+                                 ElementQ, ElementK, ElementV, ElementScale>{},            \
+                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>, \
+                                   -1, true, true>{})                                      \
+         : visit(XeFmhaFwdConfig<false, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,  \
+                                 ElementQ, ElementK, ElementV, ElementScale>{},            \
+                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>, \
+                                   -1, false, true>{}))
 
     // Packed Q rows = GQA group * Q length; decode varlen requires Q length = 1.
     const int total_rows = args.num_heads_q / args.num_heads_kv;
     int dispatch_rows = total_rows;
 
 #if INTEL_TARGET_XE35
+    // Other flat variants win only with uniform lengths and lose with random ones, which the host cannot tell apart.
+    if constexpr (dtype::is_qbf16_kvfp8_mmabf16<D> && std::is_same_v<typename D::ElementK, cutlass::float_e4m3_t>) {
+      if (fmha_blhd_flat_varlen_mmabf16_eligible(args))
+        // fmha-split-label: blhd_flat_varlen_mmabf16_hkv4_g4
+        return visit(XeFmhaFwdBlhdFlatDecodeConfig<4, 4, 256, cutlass::bfloat16_t, true>{});
+    }
+#endif
+
+#if INTEL_TARGET_XE35
     if constexpr (dtype::is_bf16<D>) {
       int64_t const total_kv = int64_t(args.seq_len_kv_cache) + args.seq_len_kv;
       int64_t const base_units = int64_t(args.batch) * args.num_heads_kv;
-      if (fmha_blhd_layout(args) && args.seq_len_qo == 1
+      if (args.seq_len_qo == 1
           && total_kv > 0 && (total_rows == 8 || total_rows == 16)) {
         // Keep the automatically padded page layout unchanged when no page size is supplied.
         bool const has_page_size = args.page_size > 0;
-        if (base_units <= 4 && total_kv <= (total_rows == 8 ? 256 : 128)) {
+        if (base_units <= 4 && total_kv <= (total_rows == 8 ? 256 : 128)
+            && (fmha_blhd_layout(args) || args.page_table != nullptr)) {
           // Reuse KV16 for short per-head loops instead of specializing KV32.
           if (total_kv <= 64)
             // fmha-split-label: perhead_bf16_short16
@@ -685,25 +701,25 @@ struct XeFmhaFwdDecodeVarlen<256> {
           if (total_kv <= 32) {
             if (total_rows == 8)
               // fmha-split-label: rows8_bf16_short16
-              return FMHA_RUN_VARLEN(false, ShapeQK8Short16, ShapePV8Short16,
-                                     ShapeOut8, SubgroupLayoutQK8Short, true);
+              return FMHA_RUN_Q(ShapeQK8Short16, ShapePV8Short16,
+                                     ShapeOut8, SubgroupLayoutQK8Short);
             // fmha-split-label: rows16_bf16_short16
-            return FMHA_RUN_VARLEN(false, ShapeQK16Short16, ShapePV16Short16,
-                                   ShapeOut16, SubgroupLayoutQK16Short, true);
+            return FMHA_RUN_Q(ShapeQK16Short16, ShapePV16Short16,
+                                   ShapeOut16, SubgroupLayoutQK16Short);
           }
           if (total_rows == 8)
             // fmha-split-label: rows8_bf16_short64
-            return FMHA_RUN_VARLEN(false, ShapeQK8Short64, ShapePV8Short64,
-                                   ShapeOut8, SubgroupLayoutQK8Short64, true);
+            return FMHA_RUN_Q(ShapeQK8Short64, ShapePV8Short64,
+                                   ShapeOut8, SubgroupLayoutQK8Short64);
           // fmha-split-label: rows16_bf16_short64
-          return FMHA_RUN_VARLEN(false, ShapeQK16Short64, ShapePV16Short64,
-                                 ShapeOut16, SubgroupLayoutQK16Short64, true);
+          return FMHA_RUN_Q(ShapeQK16Short64, ShapePV16Short64,
+                                 ShapeOut16, SubgroupLayoutQK16Short64);
         }
         if (has_page_size && total_rows == 16 && base_units >= 32
             && total_kv > 64 && total_kv <= 512) {
           // fmha-split-label: rows16_bf16_medium64
-          return FMHA_RUN_VARLEN(false, ShapeQK16Short64, ShapePV16Short64,
-                                 ShapeOut16, SubgroupLayoutQK16, true);
+          return FMHA_RUN_Q(ShapeQK16Short64, ShapePV16Short64,
+                                 ShapeOut16, SubgroupLayoutQK16);
         }
         if (total_rows == 8
             && ((total_kv <= 256 && base_units >= 1024
@@ -733,8 +749,13 @@ struct XeFmhaFwdDecodeVarlen<256> {
           MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, -1, true>;
       using HndSchedule = XeFmhaFwdSchedule<
           MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler>;
+      using ShortScheduleHnd = XeFmhaFwdSchedule<
+          MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>, 1, false, true>;
+      using Pv64ScheduleHnd = XeFmhaFwdSchedule<
+          MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, -1, false>;
 
-      if (nhd && rows > 1 && rows <= 32) {
+      // The per-head schedules build paged-KV kernels only, so BHLD needs a page table.
+      if (rows > 1 && rows <= 32 && (nhd || args.page_table != nullptr)) {
         int const cores = query_sm_count(*args.queue);
         int64_t const total_kv = int64_t(args.seq_len_kv) + args.seq_len_kv_cache;
         if (total_kv <= 128) {
@@ -742,28 +763,36 @@ struct XeFmhaFwdDecodeVarlen<256> {
           if (rows <= 16 && int64_t(args.batch) * args.num_heads_q <= 2 * cores) {
             if (rows <= 8)
               // fmha-split-label: mixed_head8
-              return visit(Selector::MixedConfig<D, 8, 64>{}, ShortSchedule{});
+              return nhd ? visit(Selector::MixedConfig<D, 8, 64>{}, ShortSchedule{})
+                         : visit(Selector::MixedConfig<D, 8, 64>{}, ShortScheduleHnd{});
             // fmha-split-label: mixed_head16
-            return visit(Selector::MixedConfig<D, 16, 64>{}, ShortSchedule{});
+            return nhd ? visit(Selector::MixedConfig<D, 16, 64>{}, ShortSchedule{})
+                       : visit(Selector::MixedConfig<D, 16, 64>{}, ShortScheduleHnd{});
           }
           if (rows <= 8)
             // fmha-split-label: mixed_short8
-            return visit(Selector::MixedConfig<D, 8, 64, true>{}, ShortSchedule{});
+            return nhd ? visit(Selector::MixedConfig<D, 8, 64, true>{}, ShortSchedule{})
+                       : visit(Selector::MixedConfig<D, 8, 64, true>{}, ShortScheduleHnd{});
           if (rows <= 16)
             // fmha-split-label: mixed_short16
-            return visit(Selector::MixedConfig<D, 16, 64, true>{}, ShortSchedule{});
+            return nhd ? visit(Selector::MixedConfig<D, 16, 64, true>{}, ShortSchedule{})
+                       : visit(Selector::MixedConfig<D, 16, 64, true>{}, ShortScheduleHnd{});
           // fmha-split-label: mixed_short32
-          return visit(Selector::MixedConfig<D, 32, 64, true>{}, ShortSchedule{});
+          return nhd ? visit(Selector::MixedConfig<D, 32, 64, true>{}, ShortSchedule{})
+                     : visit(Selector::MixedConfig<D, 32, 64, true>{}, ShortScheduleHnd{});
         }
         if (int64_t(args.batch) * args.num_heads_kv <= cores) {
           if (rows <= 8)
             // fmha-split-label: mixed_pv64_8
-            return visit(Selector::MixedConfig<D, 8, 64>{}, NhdSchedule{});
+            return nhd ? visit(Selector::MixedConfig<D, 8, 64>{}, NhdSchedule{})
+                       : visit(Selector::MixedConfig<D, 8, 64>{}, Pv64ScheduleHnd{});
           if (rows <= 16)
             // fmha-split-label: mixed_pv64_16
-            return visit(Selector::MixedConfig<D, 16, 64>{}, NhdSchedule{});
+            return nhd ? visit(Selector::MixedConfig<D, 16, 64>{}, NhdSchedule{})
+                       : visit(Selector::MixedConfig<D, 16, 64>{}, Pv64ScheduleHnd{});
           // fmha-split-label: mixed_pv64_32
-          return visit(Selector::MixedConfig<D, 32, 64>{}, NhdSchedule{});
+          return nhd ? visit(Selector::MixedConfig<D, 32, 64>{}, NhdSchedule{})
+                     : visit(Selector::MixedConfig<D, 32, 64>{}, Pv64ScheduleHnd{});
         }
       }
 

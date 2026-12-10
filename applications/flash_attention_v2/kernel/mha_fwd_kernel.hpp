@@ -1675,22 +1675,23 @@ public:
     };
 
 #if INTEL_TARGET_XE35
-    constexpr bool kNonCausalBf16BlhdD256 = CollectiveMainloop::BlhdGqa && !CollectiveMainloop::CausalMask &&
+    constexpr bool kNonCausalBf16Blhd = CollectiveMainloop::BlhdGqa && !CollectiveMainloop::CausalMask &&
         is_same_v<ElementQ, bfloat16_t> && is_same_v<ElementK, bfloat16_t> && is_same_v<ElementV, bfloat16_t> &&
-        get<1>(TileShapeO{}) == 256;
+        (get<1>(TileShapeO{}) == 256 || get<1>(TileShapeO{}) == 128);
 #else
-    constexpr bool kNonCausalBf16BlhdD256 = false;
+    constexpr bool kNonCausalBf16Blhd = false;
 #endif
+    // 16-bit Q with 8-bit KV keeps the subgroup barrier: the workgroup barrier gains nothing there.
     constexpr bool kNonCausalFp8Decode = !CollectiveMainloop::CausalMask && !BlockScale &&
         sizeof_bits_v<ElementQ> == 8 && sizeof_bits_v<ElementK> == 8 && sizeof_bits_v<ElementV> == 8;
     // Non-causal packed decode has the same KV iteration range in every subgroup of a WG.
-    constexpr bool kWorkgroupBarrier = (kNonCausalBf16BlhdD256 || kNonCausalFp8Decode) &&
+    constexpr bool kWorkgroupBarrier = (kNonCausalBf16Blhd || kNonCausalFp8Decode) &&
         get<0>(TileShapeQK{}) <= 16;
     // Q8 and shorter-KV tile families regress with the constant-prefix code path.
-    constexpr bool kSinglePageDecodeOffset = kNonCausalBf16BlhdD256 &&
+    constexpr bool kSinglePageDecodeOffset = kNonCausalBf16Blhd &&
         get<0>(TileShapeQK{}) == 16 && get<1>(TileShapeQK{}) >= 64;
     // Short-KV tiles retain division: the shift path increases their latency.
-    constexpr bool kPowerOfTwoPageDivision = (kNonCausalBf16BlhdD256 || kNonCausalFp8Decode) &&
+    constexpr bool kPowerOfTwoPageDivision = (kNonCausalBf16Blhd || kNonCausalFp8Decode) &&
         get<0>(TileShapeQK{}) <= 16 && get<1>(TileShapeQK{}) >= 128;
 
     [[maybe_unused]] ScaleTensors scales = ScaleTensors::make_null();
