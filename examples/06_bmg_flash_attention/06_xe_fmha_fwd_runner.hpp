@@ -1500,9 +1500,9 @@ struct FmhaFwdExampleRunner {
       verify_replica = replica_of(options.warmup - 1);
     }
 
-    if (options.verify == 0){
+    if (options.verify == cutlass::VerifyMode::None) {
       std::cout << "Disposition is skipped." << std::endl;
-    } else {
+    } else if (options.verify == cutlass::VerifyMode::Device) {
       // Use results from warmup runs to verify correctness.
       if (options.warmup == 0) {
         std::cerr << "[ERROR] Verify depends on warmup's calculation results, before set --verify = 1 please make sure --warmup > 0." << std::endl;
@@ -1527,6 +1527,21 @@ struct FmhaFwdExampleRunner {
       compat::wait();
       cute_time = timer.seconds() / options.iterations;
       verify_replica = replica_of(options.warmup + options.iterations - 1);
+    }
+
+    // --verify=2|host: check the most recent result on the host after the timed loop, so the
+    // host reference does not sit between warmup and timing.
+    if (options.verify == cutlass::VerifyMode::Host) {
+      if (options.warmup + options.iterations == 0) {
+        std::cerr << "[ERROR] --verify=host needs --warmup > 0 or --iterations > 0." << std::endl;
+        return cutlass::Status::kErrorInternal;
+      }
+      bool passed = verify(shape, options.is_causal, options.softmax_scale,
+               options.layout == "blhd", /*verify_on_device=*/false);
+      std::cout << "Disposition: " << (passed ? "Passed" : "Failed") << std::endl;
+      if (!passed) {
+        return cutlass::Status::kErrorInternal;
+      }
     }
 
     if (options.iterations > 0) {
@@ -1913,8 +1928,8 @@ struct SequenceParallelRunner
     compat::wait();
 
     bool full_passed = true, lse_passed = true, sp_passed = true;
-    if (options.verify != 0) {
-      constexpr bool verify_on_device = true;
+    if (options.verify != cutlass::VerifyMode::None) {
+      bool const verify_on_device = options.verify != cutlass::VerifyMode::Host;
       std::vector<ElementO> O_full_host(O_full.size());
       std::vector<float>    lse_full_host(lse_full.size());
       std::vector<ElementO> partial_O_host(partial_O.size());

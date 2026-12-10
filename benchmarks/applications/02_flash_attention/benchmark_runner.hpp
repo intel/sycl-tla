@@ -48,6 +48,7 @@
 #include "cutlass/util/reference/device/gemm_complex.h"
 #include "cutlass/util/reference/device/tensor_compare.h"
 #include "cutlass/util/reference/host/gemm_complex.h"
+#include "cutlass/util/verify_mode.hpp"
 #include "../examples/common/sycl_common.hpp"
 #include "../benchmarks/applications/common.hpp"
 
@@ -57,12 +58,8 @@ using namespace cute;
 
 namespace cutlass::benchmark {
 
-// Verification mode enum
-enum class VerifyMode {
-  None = 0,           // No verification (skip both device and host)
-  Device = 1,         // Device verification - uses reference::device::GemmComplex
-  Host = 2            // Host verification - uses reference::host::GemmComplex
-};
+// --verify=0|none, 1|device, 2|host (shared with the examples).
+using VerifyMode = cutlass::VerifyMode;
 
 // Command line options parsing
 struct FMHAOptions {
@@ -108,19 +105,11 @@ struct FMHAOptions {
       return;
     }
 
-    // Parse verification mode. Default to device verification.
-    std::string default_verify = "device";
-    std::string verify_str = default_verify;
-    cmd.get_cmd_line_argument("verify", verify_str, default_verify);
-    if (verify_str == "none") {
-      verify_mode = VerifyMode::None;
-    } else if (verify_str == "device") {
-      verify_mode = VerifyMode::Device;
-    } else if (verify_str == "host") {
-      verify_mode = VerifyMode::Host;
-    } else {
-      std::cerr << "[WARNING] Unsupported verify mode, switch to default mode. " << std::endl;
-      verify_mode = VerifyMode::None;
+    // --verify=<0|none|1|device|2|host>, default device: the examples' shared parser; any other
+    // value is an error.
+    if (!cutlass::parse_verify_mode(cmd, verify_mode)) {
+      error = true;
+      return;
     }
   }
 

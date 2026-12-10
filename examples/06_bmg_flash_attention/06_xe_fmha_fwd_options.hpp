@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "cutlass/util/command_line.h"
+#include "cutlass/util/verify_mode.hpp"
 
 enum class FmhaCacheFlushMode {
   Disabled = 0,
@@ -64,7 +65,8 @@ struct Options {
   bool check_kv_dequant = false;
   std::string layout;
 
-  int batch, num_heads_q, num_heads_kv, seq_len_qo, seq_len_kv, seq_len_kv_cache, page_size, head_size_qk, head_size_vo, iterations, warmup, verify;
+  int batch, num_heads_q, num_heads_kv, seq_len_qo, seq_len_kv, seq_len_kv_cache, page_size, head_size_qk, head_size_vo, iterations, warmup;
+  cutlass::VerifyMode verify;
   int seq_chunk_len = 0;  // KV chunk length for the sequence-parallel (LSE) example; <= 0 = one chunk
   int page_pool_pages = 0;
   int kv_compression_ratio = 1;
@@ -77,7 +79,7 @@ struct Options {
 
   Options()
       : help(false), error(false), is_causal(false), varlen(false), use_paged_kv(true), cache_flush_mode(FmhaCacheFlushMode::RotateBuffers), batch(32), num_heads_q(16), num_heads_kv(16), seq_len_qo(512), head_size_qk(128),
-        seq_len_kv(0), seq_len_kv_cache(0), page_size(0), head_size_vo(128), iterations(100), warmup(100), verify(1), softmax_scale(1.f), scheduler("Individual"), layout("bhld") {}
+        seq_len_kv(0), seq_len_kv_cache(0), page_size(0), head_size_vo(128), iterations(100), warmup(100), verify(cutlass::VerifyMode::Device), softmax_scale(1.f), scheduler("Individual"), layout("bhld") {}
 
   // Parses the command line
   void parse(int argc, char const **args, int default_seq_len_qo, int default_head_dim) {
@@ -147,7 +149,10 @@ struct Options {
     }
     cmd.get_cmd_line_argument("iterations", iterations, 100);
     cmd.get_cmd_line_argument("warmup", warmup, 1);
-    cmd.get_cmd_line_argument("verify", verify, 1);
+    if (!cutlass::parse_verify_mode(cmd, verify)) {
+      error = true;
+      return;
+    }
     int cache_flush = static_cast<int>(FmhaCacheFlushMode::RotateBuffers);
     cmd.get_cmd_line_argument("cache_flush", cache_flush, cache_flush);
     if (cache_flush == static_cast<int>(FmhaCacheFlushMode::Disabled)) {
@@ -317,7 +322,7 @@ struct Options {
         << "                              explicit inkernel/prepass modes override auto.\n"
         << "  --check_kv_dequant          Compare conversion modes (tolerance when tiles differ or scales are folded)\n"
         << "  --fast_exp                  Schraudolph 2^x softmax for full fp8 QKV prefill (fp8 only)\n"
-        << "  --verify=<int>              Specify whether to verify.\n\n";
+        << "  --verify=<0|1|2>            0|none, 1|device (default), 2|host\n";
     return out;
   }
 };
