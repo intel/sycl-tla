@@ -46,6 +46,7 @@
 // <device> is the device facts the model reads (gemm_tile_rules.hpp), as the SYCL device of the
 // measurements being scored reports them: --xe-cores N --eus-per-xe-core N, both required,
 // and --llc-bytes N (global_mem_cache_size; left out = unknown, as the launcher treats a 0).
+// The device's class, where it is not the default: --device-class a (DeviceFacts::device_class).
 // dtype is a name of tile_solver::kDtypeNames. A header line is skipped.
 
 #include <algorithm>
@@ -263,6 +264,8 @@ void parse_positive(char const* text, T* out) {
 // Takes the device flags and their values out of argv, leaving the program name and the
 // positional arguments. A device flag with a missing or non-positive value leaves its fact 0, so
 // the facts are invalid and main() prints the usage.
+bool g_bad_device_flag = false;  // a --device-class value that is not a class name: main() exits 2
+
 ts::DeviceFacts take_device_flags(int& argc, char** argv) {
   ts::DeviceFacts device;
   int out = 1;
@@ -272,6 +275,12 @@ ts::DeviceFacts take_device_flags(int& argc, char** argv) {
     if (std::strcmp(flag, "--xe-cores") == 0) parse_positive(value, &device.xe_cores);
     else if (std::strcmp(flag, "--eus-per-xe-core") == 0) parse_positive(value, &device.eus_per_xe_core);
     else if (std::strcmp(flag, "--llc-bytes") == 0) parse_positive(value, &device.llc_bytes);
+    else if (std::strcmp(flag, "--device-class") == 0) {
+      if (!ts::parse_device_class(value, &device.device_class)) {
+        std::fprintf(stderr, "--device-class %s: expected a or default\n", value);
+        g_bad_device_flag = true;
+      }
+    }
     else { argv[out++] = argv[i]; continue; }
     ++i;
   }
@@ -285,10 +294,12 @@ int main(int argc, char** argv) {
   ts::DeviceFacts const device = take_device_flags(argc, argv);
   bool const list_mode = argc >= 2 && std::strcmp(argv[1], "list") == 0;
   bool const check_mode = argc >= 2 && std::strcmp(argv[1], "check") == 0;
-  if (argc < 2 || (!list_mode && ((argc < 3 && !check_mode) || !device.valid()))) {
+  if (g_bad_device_flag || argc < 2 || (!list_mode && ((argc < 3 && !check_mode) || !device.valid()))) {
     std::fprintf(stderr,
-                 "usage: %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] select|cost|time <rows.csv> [reps]\n"
-                 "       %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] check [rows.csv]\n"
+                 "usage: %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] [--device-class a]"
+                 " select|cost|time <rows.csv> [reps]\n"
+                 "       %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] [--device-class a]"
+                 " check [rows.csv]\n"
                  "       %s list\n", argv[0], argv[0], argv[0]);
     return 2;
   }

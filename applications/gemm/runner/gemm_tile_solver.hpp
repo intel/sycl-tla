@@ -241,12 +241,15 @@ inline double predict_tile_cost(Dtype dt, int64_t m, int64_t n, int64_t k, Tile 
                           wk * b_fragments * (1.0 + kMisalignedTouchCost * b_misaligned)) * d.scale_touch_factor +
                          prefetch + (d.block_scaled ? kScaleTouchesPerKStep : 0.0);
 
-  // One K step on the XeCore: the largest of its four limits.
+  // One K step on the XeCore: the largest of its four limits. The two cache rates follow the
+  // device's balance (DeviceFacts::balance()).
+  double const l1_touches_per_dpas = kL1TouchesPerDpas * device.balance().l1_rate;
+  double const l2_lines_per_dpas = kL2LinesPerDpas * device.balance().l2_rate;
   double const dpas_issue = sub_groups * wgs_on_core / eus * dpas;
-  double const l1 = sub_groups * wgs_on_core * touches / kL1TouchesPerDpas;
-  double const chain = std::max(kLoadToDpasChainDpas + dpas + sub_groups * touches / kL1TouchesPerDpas,
+  double const l1 = sub_groups * wgs_on_core * touches / l1_touches_per_dpas;
+  double const chain = std::max(kLoadToDpasChainDpas + dpas + sub_groups * touches / l1_touches_per_dpas,
                                 sub_groups / eus * dpas);
-  double const l2 = wgs_on_core * (wm + wn) * wk * eb / (kL2LinesPerDpas * kLineBytes);
+  double const l2 = wgs_on_core * (wm + wn) * wk * eb / (l2_lines_per_dpas * kLineBytes);
   double step = std::max({dpas_issue, l1, chain, l2});
   if (d.scalar_scale_a_slowdown_per_k_group > 0.0) {
     // Ramps in from kScalarScaleABusyStart of the XeCores busy to all busy.
@@ -258,7 +261,7 @@ inline double predict_tile_cost(Dtype dt, int64_t m, int64_t n, int64_t k, Tile 
   double const compute = waves * (k_steps * step + epilogue);
 
   // DRAM bytes per DPAS issue, and the cost per byte of a `bytes`-long segment (segment law).
-  double const dram_rate = kDramLinesPerDpasPerXeCore * kLineBytes * xe_cores;
+  double const dram_rate = kDramLinesPerDpasPerXeCore * device.balance().dram_rate * kLineBytes * xe_cores;
   auto const cost_per_byte = [&](double bytes) {
     double const segment = std::max(bytes, kMinDramSegmentBytes);
     return (1.0 + kDramSegmentOverheadBytes / segment) /

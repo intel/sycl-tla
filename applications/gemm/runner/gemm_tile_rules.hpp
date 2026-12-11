@@ -35,7 +35,8 @@
     The solver predicts a relative cost of every compiled tile of a gemm type at a problem shape
     and picks the lowest. This header holds everything that prediction depends on:
 
-      DeviceFacts       what the device reports at run time (XeCores, EUs, last-level cache);
+      DeviceFacts       what the device reports at run time (XeCores, EUs, last-level cache), and
+                        its balance where it differs from the one the coefficients were chosen at;
       architecture      structural facts of the Xe dense-GEMM kernel, each with its derivation;
       coefficients      the balance ratios of the cost model, in DPAS issues: round values chosen
                         against tile-level timings of the stock kernel; each says what it scales;
@@ -50,12 +51,57 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
 namespace cutlass::benchmark::tile_solver {
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 // What the device reports at run time
 /////////////////////////////////////////////////////////////////////////////////////////////////
+
+/// The device classes the model carries a balance for. kDefault is the balance the coefficients
+/// below were chosen at; which class a device is is decided where the facts are read
+/// (gemm_launch.hpp), the model only follows it.
+enum class DeviceClass { kDefault = 0, kA = 1 };
+
+/// The PCI device id of the devices in class kA; every other id is kDefault. No device query
+/// reports the class, so the id is the only fact that tells it.
+inline constexpr unsigned kDeviceClassAPciId = 0x674c;
+
+inline constexpr DeviceClass device_class_from_pci_device_id(unsigned pci_device_id) {
+  return pci_device_id == kDeviceClassAPciId ? DeviceClass::kA : DeviceClass::kDefault;
+}
+
+/// Parses a class name, "a" / "A" or "default", the one parser of the environment override
+/// (gemm_launch.hpp) and the host tool's --device-class. Returns false and leaves *out alone for
+/// any other text.
+inline bool parse_device_class(char const* text, DeviceClass* out) {
+  if (text == nullptr) return false;
+  if ((text[0] == 'a' || text[0] == 'A') && text[1] == '\0') { *out = DeviceClass::kA; return true; }
+  if (std::string_view(text) == "default") { *out = DeviceClass::kDefault; return true; }
+  return false;
+}
+
+/// Rates of a class relative to the coefficients below: the L1 touches and the L2 lines an XeCore
+/// serves per DPAS issue (scaling kL1TouchesPerDpas and kL2LinesPerDpas) and the DRAM lines per
+/// XeCore (scaling kDramLinesPerDpasPerXeCore).
+struct Balance {
+  double l1_rate;
+  double l2_rate;
+  double dram_rate;
+};
+
+/// Per class, the scale applied to kL1TouchesPerDpas, kL2LinesPerDpas and kDramLinesPerDpasPerXeCore.
+/// Class A's rates are round fractions (3/8, 3/8, 1/2): the cache and DRAM service per DPAS issue of a
+/// device that serves fewer touches and lines per issue than the default balance, chosen against
+/// tile-level timings like the default coefficients.
+/// The load-to-DPAS chain latency and the epilogue store rate are not scaled: only these three
+/// rates were fitted per class, so the other terms keep the default coefficients.
+inline constexpr Balance kBalances[] = {
+    {1.0, 1.0, 1.0},          // kDefault
+    {3.0 / 8.0, 3.0 / 8.0, 1.0 / 2.0},  // kA
+};
+static_assert(sizeof(kBalances) / sizeof(kBalances[0]) == 2, "kBalances needs one row per DeviceClass");
 
 /// Device facts the model reads, by API query (gemm_launch.hpp) or the host tool's flags. No part
 /// defaults: 0 = not reported. A missing XeCore or EU count skips the solver (the type's default
@@ -64,10 +110,14 @@ struct DeviceFacts {
   int xe_cores = 0;            // XeCores (gpu_slices * gpu_subslices_per_slice)
   int eus_per_xe_core = 0;     // EUs per XeCore (max_compute_units / xe_cores)
   double llc_bytes = 0.0;      // last-level cache bytes (global_mem_cache_size)
+  // Class of the device, which no device query reports as such: selects its Balance.
+  DeviceClass device_class = DeviceClass::kDefault;
 
   bool valid() const { return xe_cores > 0 && eus_per_xe_core > 0; }
+  Balance const& balance() const { return kBalances[int(device_class)]; }
   bool operator==(DeviceFacts const& o) const {
-    return xe_cores == o.xe_cores && eus_per_xe_core == o.eus_per_xe_core && llc_bytes == o.llc_bytes;
+    return xe_cores == o.xe_cores && eus_per_xe_core == o.eus_per_xe_core && llc_bytes == o.llc_bytes &&
+           device_class == o.device_class;
   }
 };
 

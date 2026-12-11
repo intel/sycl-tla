@@ -83,6 +83,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <string>
@@ -329,6 +330,12 @@ inline benchmark::tile_solver::DeviceFacts query_device_facts(int device_id) {
   bool const divides = facts.xe_cores > 0 && compute_units % facts.xe_cores == 0;
   facts.eus_per_xe_core = divides ? compute_units / facts.xe_cores : 0;
   facts.llc_bytes = double(dev.get_info<sycl::info::device::global_mem_cache_size>());
+  // The class comes from the PCI device id (device_class_from_pci_device_id). An experiment on
+  // another class uses the offline tool's --device-class option.
+  if (dev.has(sycl::aspect::ext_intel_device_id)) {
+    facts.device_class = benchmark::tile_solver::device_class_from_pci_device_id(
+        dev.get_info<sycl::ext::intel::info::device::device_id>());
+  }
   return facts;
 }
 
