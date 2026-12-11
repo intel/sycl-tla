@@ -604,11 +604,16 @@ public:
         compat::experimental::launch_policy policy{
           sycl_grid, sycl_block, launch_props, kernel_props
         };
+        using KernelName = std::conditional_t<
+            cute::is_same_v<DispatchPolicy, MainloopDeviceAgnostic>,
+            sycl::detail::auto_name, GemmKernel>;
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-        auto event = compat::experimental::launch<device_kernel<GemmKernel>, GemmKernel>(policy, q, params);
+        auto event = compat::experimental::launch<device_kernel<GemmKernel>, KernelName>(
+            policy, q, params);
         EventManager::getInstance().addEvent(event);
 #else
-        compat::experimental::launch<device_kernel<GemmKernel>, GemmKernel, false>(policy, q, params);
+        compat::experimental::launch<device_kernel<GemmKernel>, KernelName, false>(
+            policy, q, params);
 #endif
 #endif // !defined(SYCL_EXT_ONEAPI_WORK_GROUP_SCRATCH_MEMORY)
 #else
