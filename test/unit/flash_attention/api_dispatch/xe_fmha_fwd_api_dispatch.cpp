@@ -646,7 +646,7 @@ TEST(XE_FMHA_Fwd_Api, d256_nhd_varlen_measured_packed_tiles) {
       TileCase{8, 2048, 64, 256, 16, 128, 16},
       TileCase{8, 2048, 128, 64, 8, 128, 8},
       TileCase{8, 128, 4096, 256, 16, 128, 16},
-      TileCase{8, 64, 4096, 256, 8, 128, 8}}) {
+      TileCase{8, 64, 4096, 256, 8, 64, 4}}) {
     SCOPED_TRACE(testing::Message() << "group=" << c.group << " batch=" << c.batch
         << " length=" << c.length << " page_size=" << c.page_size);
     FmhaFwdArguments args;

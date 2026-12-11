@@ -543,7 +543,8 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
   static constexpr int kMaxBlock2DRows = (1 << 24) - 1;
   // True: one SIMD16 page-table load covers 16 tiles; False: covers 16 pages with a scalar in-page step.
   // Sub-tile paging needs the per-tile lookup: its tiles span several pages.
-  static constexpr bool kPerTilePageLookup = kSubTilePaging || !(Stages > 1 && preload_k);
+  // Decode tiles use per-tile lookup even with 2 pipeline stages to avoid scalar step overhead.
+  static constexpr bool kPerTilePageLookup = kSubTilePaging || kIsDecodeTile || !(Stages > 1 && preload_k);
 
   enum class InactivePrefetch {
     Barrier,  // Lockstep on work-group barriers;
