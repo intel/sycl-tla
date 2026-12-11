@@ -756,7 +756,9 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
       } else if constexpr (ShiftQRows) {
         return domain_offset(make_coord(q_pos_base, 0), make_identity_tensor(Q_2D.shape()));
       } else {
-        return make_identity_tensor(Q_2D.shape());
+        // Nonzero only for a decode Q base moved back to 64 B (fmha_align_head_base).
+        return domain_offset(make_coord(head_window.q_row_offset, head_window.q_head_offset),
+                             make_identity_tensor(Q_2D.shape()));
       }
     }();
     auto cK = [&]() {                                           // (k,d)

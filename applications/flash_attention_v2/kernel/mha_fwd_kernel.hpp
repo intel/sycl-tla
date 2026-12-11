@@ -1273,15 +1273,19 @@ public:
         const int64_t q_group_off = int64_t(head_kv) * g * stride<2>(Q.layout());
         const int64_t o_group_off = int64_t(head_kv) * g * stride<2>(O.layout());
         const int64_t q_offset = int64_t(idx_b_l) * stride<3>(Q.layout()) + q_group_off;
+        AlignedHeadWindowOffsets q_window;
         auto q_view = [&]() {
           if constexpr (CollectiveMainloop::BlhdGqa) {
             return fmha_blhd_gqa_view(Q.data() + q_offset, q_rows, int(s.head_size_qk),
                                       stride<1>(Q.layout()));
           } else {
-            return make_tensor(
+            auto view = make_tensor(
                 Q.data() + q_offset,
                 make_layout(make_shape(total_rows, int(s.head_size_qk)),
                             make_stride(int(stride<0>(Q.layout())), stride<1>(Q.layout()))));
+            // Block 2D needs a 64 B base (e.g. FP8 head size 96 puts odd heads at 32 B).
+            return fmha_align_head_base<1>(view, int(s.head_size_qk), q_window.q_row_offset,
+                                           q_window.q_head_offset);
           }
         }();
         const int64_t o_offset = int64_t(idx_b_l) * stride<3>(O.layout()) + o_group_off;
@@ -1313,7 +1317,9 @@ public:
                 scale_k, scale_v, scale_q,
                 scales.Q(_,_,head_kv,idx_b_l),
                 scales.K(_,_,head_kv,idx_b_l),
-                scales.V(_,_,head_kv,idx_b_l));
+                scales.V(_,_,head_kv,idx_b_l),
+                /*compute_sg_active=*/true,
+                q_window);
 
         if constexpr (!is_empty_v<MainloopSharedStorage> && !is_empty_v<EpilogueSharedStorage>) {
           sycl::group_barrier(get_work_group<3>());
@@ -1910,16 +1916,20 @@ public:
       const int64_t q_group_off = int64_t(head_kv) * head_group_q * stride<2>(Q.layout());
       const FmhaBlhdGqaRows q_rows = fmha_blhd_gqa_rows(
           head_group_q, q_len, int(stride<0>(Q.layout())), int(stride<2>(Q.layout())));
+      AlignedHeadWindowOffsets q_window;
       auto make_gqa_view_q = [&]() {
         int64_t offset = int64_t(tensor_batch) * stride<3>(Q.layout()) + q_group_off;
         if constexpr (CollectiveMainloop::BlhdGqa) {
           return fmha_blhd_gqa_view(Q.data() + offset, q_rows, int(s.head_size_qk),
                                     stride<1>(Q.layout()));
         } else {
-          return make_tensor(
+          auto q_view = make_tensor(
             Q.data() + offset,
             make_layout(make_shape(total_rows_q, int(s.head_size_qk)),
                         make_stride(int(stride<0>(Q.layout())), stride<1>(Q.layout()))));
+          // Block 2D needs a 64 B base (e.g. FP8 head size 96 puts odd heads at 32 B).
+          return fmha_align_head_base<1>(q_view, int(s.head_size_qk), q_window.q_row_offset,
+                                         q_window.q_head_offset);
         }
       };
 
@@ -1940,9 +1950,11 @@ public:
       // Adjacent Q tiles of one KV head stream the same KV blocks.
       bool const kv_shared_across_wgs = total_rows_q > int(get<0>(typename CollectiveMainloop::TileShapeQK{}));
       constexpr bool kSubgroupBarrier = is_var_len && CollectiveMainloop::PagedKV && !kWorkgroupBarrier;
+      // Built before the mainloop call: it sets q_window, which the call reads.
+      auto const gqa_view_q = make_gqa_view_q();
       auto run_mainloop = [&, kv_len = kv_len, cache_len = cache_len](auto mask_invalid_v) {
         mainloop.template operator()<DisableKVPrefetch_, false, decltype(mask_invalid_v)::value, kSubgroupBarrier>(
-            make_gqa_view_q(),
+            gqa_view_q,
             slice_2d_wide(K, head_kv, tensor_batch),
             slice_2d_wide(V, head_kv, tensor_batch),
             tArA, tA_max, tA_sum_partial,
@@ -1954,7 +1966,7 @@ public:
             scales.K(_,_,head_kv,tensor_batch),
             scales.V(_,_,head_kv,tensor_batch),
             /*compute_sg_active=*/true,
-            /*head_window=*/{},
+            q_window,
             kv_shared_across_wgs);
       };
       if constexpr (is_var_len) {
@@ -1963,7 +1975,7 @@ public:
         // Called directly rather than through run_mainloop, whose by-value captures make IGC spill
         // registers in the FP8 hdim128 variable-length kernels; keep the arguments in sync with run_mainloop.
         mainloop.template operator()<DisableKVPrefetch_, false, /*MaskInvalidV=*/CollectiveMainloop::PagedKV, kSubgroupBarrier>(
-            make_gqa_view_q(),
+            gqa_view_q,
             slice_2d_wide(K, head_kv, tensor_batch),
             slice_2d_wide(V, head_kv, tensor_batch),
             tArA, tA_max, tA_sum_partial,
@@ -1975,7 +1987,7 @@ public:
             scales.K(_,_,head_kv,tensor_batch),
             scales.V(_,_,head_kv,tensor_batch),
             /*compute_sg_active=*/true,
-            /*head_window=*/{},
+            q_window,
             kv_shared_across_wgs);
       } else {
         run_mainloop(C<false>{});
