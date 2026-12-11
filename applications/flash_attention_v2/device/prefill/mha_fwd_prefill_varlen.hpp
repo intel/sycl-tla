@@ -36,7 +36,7 @@
 */
 #pragma once
 
-#include "device/mha_fwd_entry.hpp"
+#include "device/prefill/mha_fwd_prefill_mixed_precision.hpp"
 #include "utils/mha_port.hpp"
 
 namespace MHA_NAMESPACE::device {
@@ -65,6 +65,16 @@ struct XeFmhaFwdPrefillVarlen<64> {
     constexpr bool BlockScale = D::BlockScale;
 
     constexpr bool kMixed = dtype::is_qfp16_kvfp8_mmafp16<D>;
+#if INTEL_TARGET_XE35
+    if constexpr (dtype::supports_kv_dequant<D>) {
+      if (fmha_use_kv_dequant<typename D::ElementMma, D::BlockScale>(args)) {
+        // fmha-split-label: kv_preconverted
+        return fmha_fwd_prefill_select_kv_dequant<64, D>(args, visit);
+      }
+    }
+#endif
+    // Keep 128x64x32 on varlen d64: on Xe35 CRI, 256x64x32 + varlen cu_seqlens arithmetic
+    // reduces subgroup occupancy relative to 128x64x32.
     using ShapeQK = Shape<_128, _64, _32>;
     using ShapePV = Shape<_128, _32, _64>;
     using ShapeOut = Shape<_128, _64>;
@@ -72,10 +82,12 @@ struct XeFmhaFwdPrefillVarlen<64> {
 
     constexpr int PipelineStages = 2;
 
-    using FMHACausal = XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+    using BaseCausal = XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
                                        void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>;
-    using FMHANonCausal = XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+    using BaseNonCausal = XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
                                           void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>;
+    using FMHACausal = std::conditional_t<kMixed, XeFmhaFwdPrefillMmaOpts<BaseCausal, D>, BaseCausal>;
+    using FMHANonCausal = std::conditional_t<kMixed, XeFmhaFwdPrefillMmaOpts<BaseNonCausal, D>, BaseNonCausal>;
     if (args.is_causal)
       return visit(FMHACausal{});
     return visit(FMHANonCausal{});
@@ -186,18 +198,26 @@ struct XeFmhaFwdPrefillVarlen<128> {
 
 #if INTEL_TARGET_XE35
     if constexpr (!kMixed && !kMx) {
-      using ShapeQK = std::conditional_t<dtype::is_fp8<D>, Shape<_512, _64, _128>, Shape<_512, _64, _64>>;
+      using QKTileK = std::conditional_t<D::kv_storage_16bit, _64, _128>;
+      using ShapeQK = Shape<_512, _64, QKTileK>;
       using ShapePV = Shape<_512, _64, _64>;
       using ShapeOut = Shape<_512, _128>;
       using SubgroupLayoutQK = Layout<Shape<_32, _1, _1>>;
-      using ShapeQK_Causal = Shape<_256, _64, _64>;
+
+      using ShapeQK_Causal = Shape<_256, _64, QKTileK>;
       using ShapePV_Causal = Shape<_256, _64, _64>;
       using ShapeOut_Causal = Shape<_256, _128>;
       using SubgroupLayoutQK_Causal = Layout<Shape<_16, _1, _1>>;
-      using ShapeQK4 = Shape<_128, _64, _64>;
-      using ShapePV4 = Shape<_128, _64, _64>;
-      using ShapeOut4 = Shape<_128, _128>;
-      using SubgroupLayoutQK4 = Layout<Shape<_8, _1, _1>>;
+
+      using ShapeQK8 = Shape<_64, _32, QKTileK>;
+      using ShapePV8 = Shape<_64, _64, _32>;
+      using ShapeOut8 = Shape<_64, _128>;
+      using SubgroupLayoutQK8 = Layout<Shape<_8, _1, _1>>;
+
+      using ShapeQK128 = Shape<_128, _64, QKTileK>;
+      using ShapePV128 = Shape<_128, _64, _64>;
+      using ShapeOut128 = Shape<_128, _128>;
+      using SubgroupLayoutQK128 = Layout<Shape<_8, _1, _1>>;
 
       using FMHACausal = XeFmhaFwdConfig<true, BlockScale, ShapeQK_Causal, ShapePV_Causal, ShapeOut_Causal,
                                          SubgroupLayoutQK_Causal, void, PipelineStages,
@@ -205,24 +225,118 @@ struct XeFmhaFwdPrefillVarlen<128> {
       using FMHANonCausal = XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut,
                                             SubgroupLayoutQK, void, PipelineStages,
                                             ElementQ, ElementK, ElementV, ElementScale>;
-      using FMHACausal4 = XeFmhaFwdConfig<true, BlockScale, ShapeQK4, ShapePV4, ShapeOut4,
-                                          SubgroupLayoutQK4, void, PipelineStages,
+      using FMHACausal8 = XeFmhaFwdConfig<true, BlockScale, ShapeQK8, ShapePV8, ShapeOut8,
+                                          SubgroupLayoutQK8, void, 1,
                                           ElementQ, ElementK, ElementV, ElementScale>;
-      using FMHANonCausal4 = XeFmhaFwdConfig<false, BlockScale, ShapeQK4, ShapePV4, ShapeOut4,
-                                             SubgroupLayoutQK4, void, PipelineStages,
+      using FMHANonCausal8 = XeFmhaFwdConfig<false, BlockScale, ShapeQK8, ShapePV8, ShapeOut8,
+                                             SubgroupLayoutQK8, void, 1,
                                              ElementQ, ElementK, ElementV, ElementScale>;
+      using FMHACausal128 = XeFmhaFwdConfig<true, BlockScale, ShapeQK128, ShapePV128, ShapeOut128,
+                                            SubgroupLayoutQK128, void, PipelineStages,
+                                            ElementQ, ElementK, ElementV, ElementScale>;
+      using HeadPackedScheduler = MHA_NAMESPACE::kernel::XeFHMAHeadPackedTileScheduler<true, FMHACausal128::SGTileQ>;
+      constexpr int PackedTileQ = get<0>(ShapeQK128{});
+
       const int num_xe_cores = query_sm_count(*args.queue);
       const int num_q_tiles_256 = (args.seq_len_qo + 255) / 256;
       const int total_wgs_256 = num_q_tiles_256 * args.num_heads_q * args.batch;
-      const bool use_small = args.seq_len_qo < 512 || total_wgs_256 < 2 * num_xe_cores;
+      const bool use_small = (args.seq_len_kv_cache + args.seq_len_kv - 576) * args.num_heads_q <= 11840 ||
+                             total_wgs_256 < 2 * num_xe_cores;
 
       if (args.is_causal) {
-        if (use_small)
-          return visit(FMHACausal4{});
+        if constexpr (D::kv_storage_16bit || dtype::is_fp8<D>) {
+          bool const packs_heads = args.num_heads_q % args.num_heads_kv == 0
+              && HeadPackedScheduler::max_heads_per_tile(args.num_heads_q / args.num_heads_kv, PackedTileQ) > 1
+              && args.seq_len_qo <= 256
+              && HeadPackedScheduler::num_work_groups(args.batch, args.num_heads_q, args.num_heads_kv,
+                                                      args.seq_len_qo, PackedTileQ) >= 2 * num_xe_cores;
+          if (packs_heads) {
+            // fmha-split-label: causal128_headpacked
+            return visit(FMHACausal128{}, XeFmhaFwdSchedule<HeadPackedScheduler>{});
+          }
+          if (args.seq_len_qo > 256 && args.seq_len_qo <= 2048) {
+            int const rows = causal_prefill_tile_rows(dtype::is_fp8<D>, args, num_xe_cores);
+            if (rows == 64) {
+              return visit(FMHACausal8{});
+            }
+            if (rows == 128) {
+              return visit(FMHACausal128{});
+            }
+            return visit(FMHACausal{});
+          }
+        }
+        if (use_small) {
+          return visit(FMHACausal8{});
+        }
         return visit(FMHACausal{});
       }
-      if (args.seq_len_qo < 512)
-        return visit(FMHANonCausal4{});
+      if (use_small) {
+        return visit(FMHANonCausal8{});
+      }
+      return visit(FMHANonCausal{});
+    }
+    else if constexpr (kMixed) {
+      if constexpr (dtype::supports_kv_dequant<D>) {
+        if (fmha_use_kv_dequant<typename D::ElementMma, D::BlockScale>(args)) {
+          // fmha-split-label: kv_preconverted
+          return fmha_fwd_prefill_select_kv_dequant<128, D>(args, visit);
+        }
+      }
+
+      using ShapeQK = Shape<_512, _64, _64>;
+      using ShapePV = Shape<_512, _64, _64>;
+      using ShapeOut = Shape<_512, _128>;
+      using SubgroupLayoutQK = Layout<Shape<_32, _1, _1>>;
+
+      using ShapeQK_Causal = Shape<_256, _64, _64>;
+      using ShapePV_Causal = Shape<_256, _32, _64>;
+      using ShapeOut_Causal = Shape<_256, _128>;
+      using SubgroupLayoutQK_Causal = Layout<Shape<_16, _1, _1>>;
+
+      using ShapeQK128 = Shape<_128, _64, _64>;
+      using ShapePV128 = Shape<_128, _64, _64>;
+      using ShapeOut128 = Shape<_128, _128>;
+      using SubgroupLayoutQK128 = Layout<Shape<_8, _1, _1>>;
+
+      using ShapeQK8 = Shape<_64, _64, _64>;
+      using ShapePV8 = Shape<_64, _64, _64>;
+      using ShapeOut8 = Shape<_64, _128>;
+      using SubgroupLayoutQK8 = Layout<Shape<_8, _1, _1>>;
+
+      using FMHANonCausal = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut,
+                                                                    SubgroupLayoutQK, void, PipelineStages,
+                                                                    ElementQ, ElementK, ElementV, ElementScale>, D>;
+      using FMHACausal = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK_Causal, ShapePV_Causal, ShapeOut_Causal,
+                                                                 SubgroupLayoutQK_Causal, void, PipelineStages,
+                                                                 ElementQ, ElementK, ElementV, ElementScale>, D>;
+      using FMHACausal8 = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK8, ShapePV8, ShapeOut8,
+                                                                  SubgroupLayoutQK8, void, PipelineStages,
+                                                                  ElementQ, ElementK, ElementV, ElementScale>, D>;
+      using FMHACausal128 = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK128, ShapePV128, ShapeOut128,
+                                                                    SubgroupLayoutQK128, void, PipelineStages,
+                                                                    ElementQ, ElementK, ElementV, ElementScale>, D>;
+
+      const int num_xe_cores = query_sm_count(*args.queue);
+      const int num_heads = args.num_heads_q * args.batch;
+      const int total_wgs_256 = ceil_div(args.seq_len_qo, 256) * num_heads;
+      const int total_wgs_128 = ceil_div(args.seq_len_qo, 128) * num_heads;
+      const int total_kv = args.seq_len_kv_cache + args.seq_len_kv;
+      const int kv_cache = total_kv - std::min(args.seq_len_qo, args.seq_len_kv);
+      const bool use_256 = args.seq_len_qo >= 4096 ||
+                           (kv_cache >= 2 * args.seq_len_qo && args.seq_len_qo > 128 &&
+                            (total_wgs_256 % (2 * num_xe_cores) == 0 || total_wgs_256 >= 4 * num_xe_cores)) ||
+                           (args.seq_len_qo >= 512 && kv_cache >= args.seq_len_qo && total_wgs_256 == 2 * num_xe_cores);
+      const bool use_64 = !use_256 && (total_wgs_128 <= 128 || (total_wgs_128 <= 160 && args.seq_len_qo < 512));
+
+      if (args.is_causal) {
+        if (use_256) {
+          return visit(FMHACausal{});
+        }
+        if (use_64) {
+          return visit(FMHACausal8{});
+        }
+        return visit(FMHACausal128{});
+      }
       return visit(FMHANonCausal{});
     }
     else
@@ -233,9 +347,9 @@ struct XeFmhaFwdPrefillVarlen<128> {
 #else
       constexpr bool kMxLarge = false;
 #endif
-      // Mixed: 128x32x32; MXFP8 on CRI: 512x64x64; other MX: 128x64x32; otherwise (non-CRI): 256x32x32.
+      // Mixed (non-CRI): 128x32x32; MXFP8 on CRI: 512x64x128; other MX: 128x64x32; otherwise (non-CRI): 256x32x32.
       using ShapeQK = std::conditional_t<kMixed, Shape<_128, _32, _32>,
-                      std::conditional_t<kMxLarge, Shape<_512, _64, _64>,
+                      std::conditional_t<kMxLarge, Shape<_512, _64, _128>,
                       std::conditional_t<kMx, Shape<_128, _64, _32>, Shape<_256, _32, _32>>>>;
       using ShapePV = std::conditional_t<kMixed, Shape<_128, _32, _32>,
                       std::conditional_t<kMxLarge, Shape<_512, _64, _64>,

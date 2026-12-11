@@ -98,6 +98,7 @@ inline bool fmha_use_kv_dequant(FmhaFwdArguments const& args) {
 struct FmhaKvDequantWorkspace {
   DeviceBuffer<uint16_t> k, v;
   DeviceBuffer<int> pages;
+  DeviceBuffer<int> pages_before;
 
   template <class T>
   static void grow(DeviceBuffer<T>& buffer, sycl::queue const& queue, std::size_t count) {
@@ -132,21 +133,31 @@ private:
     if (paged) {
       FmhaKvDequantWorkspace::grow(ws.pages, *args.queue, std::size_t(args.batch) * args.max_pages_per_seq);
     }
+    bool const is_varlen = args.cu_seqlens_kv != nullptr;
+    if (is_varlen && !(paged && args.kv_pool_rows > 0) && args.batch > 1) {
+      FmhaKvDequantWorkspace::grow(ws.pages_before, *args.queue, std::size_t(args.batch));
+    }
     params_ = {};
     params_.out_k = ws.k.get();
     params_.out_v = ws.v.get();
     params_.out_pages = ws.pages.get();
+    params_.pages_before = ws.pages_before.get();
     params_.stride_k = args.stride_k;
     params_.stride_v = args.stride_v;
+    params_.cu_seqlens_kv = args.cu_seqlens_kv;
+    params_.cu_seqlens_kv_cache = args.cu_seqlens_kv_cache;
     params_.batch = args.batch;
     params_.heads = args.num_heads_kv;
     params_.length = length;
     params_.dim_k = args.head_size_qk;
     params_.dim_v = args.head_size_vo;
     params_.rows = rows;
-    params_.page_size = args.page_size;
+    params_.page_size = is_varlen
+        ? (args.page_size > 0 ? args.page_size : kernel::paged_kv_rows(length, kv_tile_size))
+        : args.page_size;
     params_.max_pages = args.max_pages_per_seq;
     params_.pool_rows = args.kv_pool_rows;
+    params_.kv_nhd = is_varlen && fmha_is_nhd(args.stride_k, args.num_heads_kv);
     int const source_rows = args.kv_pool_rows > 0 ? args.kv_pool_rows
         : (paged ? kernel::paged_kv_rows(length, args.page_size) : sequence_rows);
     params_.source_scale_rows = kernel::fmha_scale_kv_rows(source_rows);
@@ -193,6 +204,8 @@ public:
     p.k = static_cast<uint8_t const*>(args_.k);
     p.v = static_cast<uint8_t const*>(args_.v);
     p.pages = args_.page_table;
+    p.cu_seqlens_kv = args_.cu_seqlens_kv;
+    p.cu_seqlens_kv_cache = args_.cu_seqlens_kv_cache;
     if constexpr (ApplyBlockScale) {
       p.scale_k = static_cast<uint8_t const*>(args_.block_scale_k);
       p.scale_v = static_cast<uint8_t const*>(args_.block_scale_v);

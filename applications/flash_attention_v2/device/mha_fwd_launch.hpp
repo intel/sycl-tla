@@ -200,6 +200,8 @@ public:
       // Ordinary varlen kernels rebuild Q/O and K/V strides from each request's layout.
       if constexpr (!IsPersistent) {
         if constexpr (DecodeVarLen) {
+          // validate_decode_varlen() already checked that Q/O are contiguous single-token
+          // [batch, heads, 1, dim] tensors and that K/V rows match fmha_blhd_layout(args).
           shape.qo_nhd = false;
           shape.kv_nhd = fmha_blhd_layout(args);
         } else {
@@ -209,8 +211,6 @@ public:
           if (fmha_is_nhd(args.stride_o, args.num_heads_q) != qo_nhd ||
               fmha_is_nhd(args.stride_v, args.num_heads_kv) != kv_nhd) {
             unsupported = "Varlen Q/O and K/V must each use one layout (NHD or HND)";
-          } else if ((qo_nhd || kv_nhd) && BlockScale) {
-            unsupported = "NHD varlen layout does not support block scales";
           }
           if (unsupported != nullptr) {
             if (args.error_message != nullptr) {
@@ -365,7 +365,9 @@ public:
       bool const full_v_tile = int(get<1>(typename FMHAKernel::TileShapeO{})) == shape.head_size_vo;
       bool const one_wg_grid =
           fmha_decode_one_wg_per_xecore(shape.batch, shape.num_heads_kv, kv_len_total) ||
-          (kv_len_total > 4096 && shape.batch * shape.num_heads_kv >= 64);
+          (kv_len_total > 4096 && shape.batch * shape.num_heads_kv >= 64) ||
+          (CollectiveMainloop::BlhdGqa && shape.num_heads_kv >= 2 &&
+           kv_len_total > 16384 && shape.batch * shape.num_heads_kv > 32);
       if (full_v_tile && shape.head_size_qk == 128 && step_32kb && long_enough_for_cap && one_wg_grid) {
         // Temporary workaround: Using >50% of the 384 KB SLM restricts execution to one work-group per XeCore for rapid feature enablement.
         // Note that expanding smem consumes L1 cache resources as a trade-off.

@@ -260,7 +260,7 @@ struct XeFmhaFwdConfig {
     constexpr bool PacksGqa = kGqaFusion ||
       is_same_v<Scheduler, MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler>;
     constexpr bool BlhdGqa = BlhdLayout && PacksGqa;
-    if (isVarLen && fmha_blhd_layout(args) != BlhdLayout) {
+    if (isVarLen && PacksGqa && fmha_blhd_layout(args) != BlhdLayout) {
       return fmha_reject(args, std::string("This varlen kernel is built for --layout=") +
                                (BlhdLayout ? "blhd" : "bhld") + " only");
     }
@@ -373,12 +373,24 @@ struct XeFmhaFwdConfig {
       // Partial-tile launches whose inactive subgroups can exit early run a separate instantiation.
       using EarlyExitKernel = MHA_NAMESPACE::kernel::XeFMHAFwdKernel<
           ProblemShapeType, CollectiveMainloop, CollectiveEpilogue, SchedulerSpec, true>;
-      constexpr bool kMayExitEarly = !isVarLen && Causal && EarlyExitKernel::kIndependentSubgroups
+      constexpr bool kMayExitEarly = Causal && EarlyExitKernel::kIndependentSubgroups
                                   && !SchedulerSpec::kHeadPacked;
       if constexpr (kMayExitEarly) {
-        ProblemShapeType const shape{{}, args.batch, args.num_heads_q, args.num_heads_kv,
-                                     args.seq_len_qo, args.seq_len_kv, args.seq_len_kv_cache,
-                                     args.head_size_qk, args.head_size_vo};
+        ProblemShapeType shape{};
+        shape.batch = args.batch;
+        shape.num_heads_q = args.num_heads_q;
+        shape.num_heads_kv = args.num_heads_kv;
+        if constexpr (isVarLen) {
+          shape.seq_len_qo = MHA_NAMESPACE::VariableLength{args.seq_len_qo};
+          shape.seq_len_kv = MHA_NAMESPACE::VariableLength{args.seq_len_kv};
+          shape.seq_len_kv_cache = MHA_NAMESPACE::VariableLength{args.seq_len_kv_cache};
+        } else {
+          shape.seq_len_qo = args.seq_len_qo;
+          shape.seq_len_kv = args.seq_len_kv;
+          shape.seq_len_kv_cache = args.seq_len_kv_cache;
+        }
+        shape.head_size_qk = args.head_size_qk;
+        shape.head_size_vo = args.head_size_vo;
         return EarlyExitKernel::inactive_early_exit_applies(shape, hw_info)
             ? make_launcher(std::true_type{})
             : make_launcher(std::false_type{});
@@ -407,9 +419,12 @@ struct XeFmhaFwdConfig {
       // paged-KV metadata: by batch stride for internally built buffers, or from the sequence's
       // page of a caller page table (single-page KV, see FMHAFwdMainloop::Arguments::ptr_page_table).
       // Block-scaled KV keeps the paged kernel; its scale tensors are not re-based per page.
-      bool const single_page_kv = !isVarLen && args.page_size > 0
+      constexpr bool kIsDecodeVarLen = isVarLen && (DecodeVarLen
+          || is_same_v<Scheduler, MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler>);
+      bool const single_page_kv = (!isVarLen || kIsDecodeVarLen) && args.page_size > 0
           && args.page_size >= args.seq_len_kv_cache + args.seq_len_kv
-          && !(external_pages && BlockScale);
+          && !(external_pages && BlockScale)
+          && (!isVarLen || !external_pages || args.kv_pool_rows > 0 || args.max_pages_per_seq == 1);
       if (args.page_size == 0 || single_page_kv) {
         return make_operation_mode<isVarLen, false, Scheduler, DisableGqaKVPrefetch, BlhdLayout,
                                    DisableSplitKVPrefetch, DecodeVarLen, FastExp>(args, operation);

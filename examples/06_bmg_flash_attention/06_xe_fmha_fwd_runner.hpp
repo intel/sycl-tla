@@ -1361,7 +1361,7 @@ struct FmhaFwdExampleRunner {
     auto select_args = [&](auto&& visit) { return select(args, visit); };
     packs_gqa_q = cutlass::mha::device::detail::fmha_fwd_packs_gqa_q(select_args);
     int kv_tile_size = cutlass::mha::device::detail::fmha_fwd_kv_tile_size(select_args);
-    if constexpr (!isVarLen) {
+    if constexpr (!DecodeVarLen) {
       if (options.check_kv_dequant) {
         // Both modes read the same source allocation; pad it for both KV tile sizes.
         auto check_args = args;
@@ -1377,7 +1377,7 @@ struct FmhaFwdExampleRunner {
       }
     }
     ProblemShapeType shape = initialize(options, kv_tile_size, args);
-    if constexpr (!isVarLen && cutlass::mha::device::detail::dtype::supports_kv_dequant<Format>) {
+    if constexpr (!DecodeVarLen && cutlass::mha::device::detail::dtype::supports_kv_dequant<Format>) {
       bool const use_prepass = select_args([&](auto config, auto...) {
         return decltype(config)::kKvDequantEnabled &&
             cutlass::mha::device::detail::fmha_use_kv_dequant<typename Traits::ElementMma, BlockScale>(args);
@@ -1402,8 +1402,8 @@ struct FmhaFwdExampleRunner {
     }
 
     if (options.check_kv_dequant) {
-      // Only the selected fixed-length prefill configuration enables the two storage paths.
-      bool const eligible = !isVarLen && select_args([](auto config, auto...) {
+      // Only the selected prefill configuration enables the two storage paths.
+      bool const eligible = !DecodeVarLen && select_args([](auto config, auto...) {
         return decltype(config)::kKvDequantEnabled;
       });
       if (eligible) {

@@ -47,6 +47,7 @@
 
 #include "flash_attention_v2/device/mha_fwd_entry.hpp"
 #include "flash_attention_v2/device/decode/mha_fwd_decode_base.hpp"
+#include "flash_attention_v2/device/decode/mha_fwd_decode_mixed_precision.hpp"
 #include "flash_attention_v2/device/decode/mha_fwd_decode_varlen.hpp"
 #include "flash_attention_v2/device/prefill/mha_fwd_prefill_varlen.hpp"
 #include "06_xe_fmha_fwd_dispatch.hpp"
@@ -101,6 +102,7 @@ template <class Format>
 struct RecordingConfig {
   struct Traits {
     static constexpr bool BlockScale = Format::BlockScale;
+    static constexpr bool kGqaFusion = false;
   };
   static constexpr bool kDisableGqaKVPrefetch = false;
   static constexpr bool kKvDequantEnabled = false;
@@ -1084,3 +1086,58 @@ TEST(XE_FMHA_Fwd_Api, device_buffer_lives_in_the_context_of_its_queue) {
   EXPECT_EQ(buffer.get(), nullptr);
   EXPECT_EQ(buffer.size(), 0u);
 }
+
+TEST(XE_FMHA_Fwd_Api, layout_detection_avoids_int32_stride_overflow) {
+  // Large HND head stride where num_heads * stride.head overflows int32 into a negative value.
+  FmhaFwdStride const large_hnd{/*seq=*/128, /*head=*/(1 << 29), /*batch=*/0};
+  EXPECT_FALSE(detail::fmha_is_nhd(large_hnd, 8));
+
+  FmhaFwdArguments args;
+  args.num_heads_q = 64;
+  args.num_heads_kv = 8;
+  args.seq_len_qo = 1;
+  args.stride_q = {128, 128, 64 * 128};
+  args.stride_k = large_hnd;
+  EXPECT_FALSE(detail::fmha_blhd_layout(args));
+}
+
+#if INTEL_TARGET_XE35
+TEST(XE_FMHA_Fwd_Api, d128_nhd_decode_selects_expected_kv_tiles) {
+  sycl::queue queue{sycl::property::queue::in_order{}};
+  auto kv_tile = [](auto config, auto...) { return decltype(config)::kKvTileSize; };
+
+  // Block-scaled mixed precision (q=4, total_rows=32) keeps KV=256 above 10240 on strided NHD,
+  // while non-block-scaled fp16 Q + fp8 KV switches to KV=128 to avoid L2 thrashing.
+  FmhaFwdArguments args = make_args(queue, "fp16");
+  args.batch = 16;
+  args.num_heads_q = 64;
+  args.num_heads_kv = 8;
+  args.seq_len_qo = 4;
+  args.seq_len_kv = 4;
+  args.seq_len_kv_cache = 12288;
+  args.head_size_qk = args.head_size_vo = 128;
+  args.is_causal = true;
+  args.stride_q = nhd_stride(64, 4, 128);
+  args.stride_k = nhd_stride(8, 12292, 128);
+  EXPECT_EQ((detail::XeFmhaFwdDecodeMixedPrecision<128>::select<
+                 detail::dtype::Qfp16KvMxFp8E4M3MmaFp16>(args, kv_tile)), 256);
+  EXPECT_EQ((detail::XeFmhaFwdDecodeMixedPrecision<128>::select<
+                 detail::dtype::Qfp16KvFp8E4M3MmaFp16>(args, kv_tile)), 128);
+
+  // Varlen d128 strided NHD switches to KV=256 for large grids (base_units >= 256) above 8192.
+  FmhaFwdArguments varlen_args = make_args(queue, "fp16");
+  varlen_args.batch = 32;
+  varlen_args.num_heads_q = 64;
+  varlen_args.num_heads_kv = 8;
+  varlen_args.seq_len_qo = 1;
+  varlen_args.seq_len_kv = 1;
+  varlen_args.seq_len_kv_cache = 12288;
+  varlen_args.head_size_qk = varlen_args.head_size_vo = 128;
+  varlen_args.stride_q = {128, 128, 64 * 128};
+  varlen_args.stride_k = nhd_stride(8, 12289, 128);
+  EXPECT_EQ((detail::XeFmhaFwdDecodeVarlen<128>::select<
+                 detail::dtype::Qfp16KvFp8E4M3MmaFp16>(varlen_args, kv_tile)), 256);
+  EXPECT_EQ((detail::XeFmhaFwdDecodeVarlen<128>::select<
+                 detail::dtype::Qfp16KvMxFp8E4M3MmaFp16>(varlen_args, kv_tile)), 256);
+}
+#endif

@@ -380,6 +380,7 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
     using ShapeOut8_V64       = Shape<_8,  _64>;
     using ShapePV16_V64_KV256 = Shape<_16, _64, _256>;
     using ShapeOut16_V64      = Shape<_16, _64>;
+    using ShapePV32_V64_KV128 = Shape<_32, _64, _128>;
     using ShapePV32_V64       = Shape<_32, _64, KVTileSize32>;
     using ShapeOut32_V64      = Shape<_32, _64>;
     using ShapeQK8KV512       = Shape<_8,  _512, _128>;
@@ -431,27 +432,43 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
     constexpr int PipelineStages = 1;
     constexpr int SmallGridPrefetchStages = 1;
 
-    const int total_rows = (args.num_heads_q / args.num_heads_kv) * args.seq_len_qo;
+    const int gqa_group = args.num_heads_q / args.num_heads_kv;
+    const int total_rows = gqa_group * args.seq_len_qo;
     const int base_units = args.batch * args.num_heads_kv;
-    const int kv_len_early = args.seq_len_kv + args.seq_len_kv_cache;
-    const bool lockstep_q_split = !kFp8Mma && !fmha_blhd_layout(args)
+    const int kv_len = args.seq_len_kv + args.seq_len_kv_cache;
+    // Packed BLHD keeps the GQA group in the Q rows (GQA-fused or split-K). Q is loaded by atoms of
+    // kBlhdQCopyRows rows that must stay inside one run of logical rows evenly spaced in memory: the
+    // heads of a position when the group is a multiple of that, else the positions of a head, which
+    // needs one position or a multiple (see fmha_blhd_gqa_rows).
+    const bool blhd_packed = fmha_blhd_layout(args)
+        && MHA_NAMESPACE::kernel::fmha_blhd_gqa_packable(gqa_group, args.seq_len_qo);
+    const bool use_packed_gqa = !fmha_blhd_layout(args) || blhd_packed;
+    const bool lockstep_q_split = !kFp8Mma && use_packed_gqa
         && base_units >= 8 && base_units < 32 && total_rows > 8 && total_rows <= 64
-        && !(total_rows <= 16 && kv_len_early > 512)
-        && (kv_len_early <= 2048 || total_rows > 48);
+        && !(total_rows <= 16 && kv_len > 512)
+        && kv_len <= 2048;
     const bool use_split = !lockstep_q_split
         && fmha_mixed_precision_decode_use_split(args, int(KVTileSize::value));
 
-    #define FMHA_RUN_ONE(QK, PV, OUT, SGL, CAUSAL)                                                                 \
-      visit(XeFmhaFwdMmaOpts<XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,           \
+    #define FMHA_RUN_ONE_MODE(QK, PV, OUT, SGL, CAUSAL, STAGES, SCHED, DIS_PF, BLHD)                               \
+      visit(XeFmhaFwdMmaOpts<XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, STAGES,                   \
                                              ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/true>,     \
                              ElementMma>{},                                                                        \
-            XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>>{})
+            XeFmhaFwdSchedule<SCHED, DIS_PF, BLHD>{})
 
-    #define FMHA_RUN_SPLIT(QK, PV, OUT, SGL, CAUSAL)                                                               \
+    #define FMHA_RUN_ONE(QK, PV, OUT, SGL, CAUSAL)                                                                 \
+      FMHA_RUN_ONE_MODE(QK, PV, OUT, SGL, CAUSAL, PipelineStages,                                                  \
+                        MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>, -1, false)
+
+    #define FMHA_RUN_ONE_BLHD(QK, PV, OUT, SGL, CAUSAL)                                                            \
+      FMHA_RUN_ONE_MODE(QK, PV, OUT, SGL, CAUSAL, PipelineStages,                                                  \
+                        MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>, -1, true)
+
+    #define FMHA_RUN_SPLIT_MODE(QK, PV, OUT, SGL, CAUSAL, BLHD)                                                    \
       visit(XeFmhaFwdMmaOpts<XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,           \
                                              ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/false>,    \
                              ElementMma>{},                                                                        \
-            XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler>{})
+            XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, -1, BLHD>{})
 
     #define FMHA_RUN_BLHD(QK, PV, OUT, SGL, CAUSAL)                                                                \
       visit(XeFmhaFwdMmaOpts<XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,           \
@@ -459,67 +476,32 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
                              ElementMma>{},                                                                        \
             XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>>{})
 
-    #define FMHA_RUN_Q(QK, PV, OUT, SGL)                                                                  \
-      (fmha_blhd_layout(args)                                                               \
-         ? (args.is_causal ? FMHA_RUN_BLHD(QK, PV, OUT, SGL, true)                                        \
-                  : FMHA_RUN_BLHD(QK, PV, OUT, SGL, false))                                               \
-         : use_split                                                                                      \
-         ? (args.is_causal ? FMHA_RUN_SPLIT(QK, PV, OUT, SGL, true)                                       \
-                  : FMHA_RUN_SPLIT(QK, PV, OUT, SGL, false))                                              \
-         : (args.is_causal ? FMHA_RUN_ONE(QK, PV, OUT, SGL, true)                                         \
-                  : FMHA_RUN_ONE(QK, PV, OUT, SGL, false)))
+    #define FMHA_RUN_Q_SCHED(QK, PV, OUT, SGL, SCHED)                                                              \
+      (blhd_packed                                                                                                 \
+         ? (use_split                                                                                              \
+              ? (args.is_causal ? FMHA_RUN_SPLIT_MODE(QK, PV, OUT, SGL, true, true)                                \
+                                : FMHA_RUN_SPLIT_MODE(QK, PV, OUT, SGL, false, true))                              \
+              : (args.is_causal ? FMHA_RUN_ONE_MODE(QK, PV, OUT, SGL, true, PipelineStages, SCHED, -1, true)       \
+                                : FMHA_RUN_ONE_MODE(QK, PV, OUT, SGL, false, PipelineStages, SCHED, -1, true)))    \
+         : fmha_blhd_layout(args)                                                                                  \
+         ? (args.is_causal ? FMHA_RUN_BLHD(QK, PV, OUT, SGL, true)                                                 \
+                           : FMHA_RUN_BLHD(QK, PV, OUT, SGL, false))                                               \
+         : use_split                                                                                               \
+         ? (args.is_causal ? FMHA_RUN_SPLIT_MODE(QK, PV, OUT, SGL, true, false)                                    \
+                           : FMHA_RUN_SPLIT_MODE(QK, PV, OUT, SGL, false, false))                                  \
+         : (args.is_causal ? FMHA_RUN_ONE_MODE(QK, PV, OUT, SGL, true, PipelineStages, SCHED, -1, false)           \
+                           : FMHA_RUN_ONE_MODE(QK, PV, OUT, SGL, false, PipelineStages, SCHED, -1, false)))
 
-    const int kv_len = args.seq_len_kv + args.seq_len_kv_cache;
-
-    // Packed BLHD keeps the GQA group in the Q rows (GQA-fused or split-K). Q is loaded by atoms of
-    // kBlhdQCopyRows rows that must stay inside one run of logical rows evenly spaced in memory: the
-    // heads of a position when the group is a multiple of that, else the positions of a head, which
-    // needs one position or a multiple (see fmha_blhd_gqa_rows).
-    const int gqa_group = args.num_heads_q / args.num_heads_kv;
-    const bool blhd_packed = fmha_blhd_layout(args)
-        && MHA_NAMESPACE::kernel::fmha_blhd_gqa_packable(gqa_group, args.seq_len_qo);
-
-    #define FMHA_RUN_ONE_BLHD(QK, PV, OUT, SGL, CAUSAL)                                                            \
-      visit(XeFmhaFwdMmaOpts<XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,           \
-                                             ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/true>,     \
-                             ElementMma>{},                                                                        \
-            XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>,                              \
-                              /*DisableGqaKVPrefetch=*/-1, /*BlhdLayout=*/true>{})
-
-    #define FMHA_RUN_SPLIT_BLHD(QK, PV, OUT, SGL, CAUSAL)                                                          \
-      visit(XeFmhaFwdMmaOpts<XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,           \
-                                             ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/false>,    \
-                             ElementMma>{},                                                                        \
-            XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler,                      \
-                              /*DisableGqaKVPrefetch=*/-1, /*BlhdLayout=*/true>{})
-
-    // GQA-fused or split-K, causal or not.
-    #define FMHA_RUN_PACKED_BLHD(QK, PV, OUT, SGL)                                                                 \
-      (use_split                                                                                                   \
-         ? (args.is_causal ? FMHA_RUN_SPLIT_BLHD(QK, PV, OUT, SGL, true)                                           \
-                  : FMHA_RUN_SPLIT_BLHD(QK, PV, OUT, SGL, false))                                                  \
-         : (args.is_causal ? FMHA_RUN_ONE_BLHD(QK, PV, OUT, SGL, true)                                             \
-                  : FMHA_RUN_ONE_BLHD(QK, PV, OUT, SGL, false)))
-
-    #undef FMHA_RUN_Q
-    #define FMHA_RUN_Q(QK, PV, OUT, SGL)                                                                  \
-      (blhd_packed                                                                                        \
-         ? FMHA_RUN_PACKED_BLHD(QK, PV, OUT, SGL)                                                         \
-         : fmha_blhd_layout(args)                                                           \
-         ? (args.is_causal ? FMHA_RUN_BLHD(QK, PV, OUT, SGL, true)                                        \
-                  : FMHA_RUN_BLHD(QK, PV, OUT, SGL, false))                                               \
-         : use_split                                                                                      \
-         ? (args.is_causal ? FMHA_RUN_SPLIT(QK, PV, OUT, SGL, true)                                       \
-                  : FMHA_RUN_SPLIT(QK, PV, OUT, SGL, false))                                              \
-         : (args.is_causal ? FMHA_RUN_ONE(QK, PV, OUT, SGL, true)                                         \
-                  : FMHA_RUN_ONE(QK, PV, OUT, SGL, false)))
-
+    #define FMHA_RUN_Q(QK, PV, OUT, SGL)                                                                           \
+      FMHA_RUN_Q_SCHED(QK, PV, OUT, SGL, MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>)
 
     constexpr bool kMixedPreloadV = !kFp8Mma;
-    const bool mixed_preload_v = kMixedPreloadV && !fmha_blhd_layout(args) && !use_split;
+    const bool mixed_preload_v = kMixedPreloadV && use_packed_gqa && !use_split;
     const bool lone_last_wg16 = mixed_preload_v && total_rows > 8 && total_rows <= 16
         && cute::ceil_div(args.batch * args.num_heads_kv, query_sm_count(*args.queue)) % 2 == 1;
-    const bool rows24_as_32 = mixed_preload_v && total_rows > 16 && total_rows <= 24 && kv_len > 2048;
+    const bool rows24_as_32 = mixed_preload_v && total_rows > 16 && total_rows <= 24
+        && (!fmha_blhd_layout(args) || kv_len <= 4096)
+        && (kv_len > 2048 || (!lockstep_q_split && base_units >= 64));
 
     const int short_q_tiles = cute::ceil_div(32, cute::max(1, base_units));
     const int short_target_rows = cute::max(cute::max(8, args.seq_len_qo), cute::ceil_div(total_rows, short_q_tiles));
@@ -529,17 +511,18 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
 
     const bool target_is_q8  = (!lockstep_q_split && total_rows <= 8) || short_q8;
     const bool target_is_q16 = (!lockstep_q_split && total_rows > 8 && total_rows <= 16) || short_q16;
-    const bool short_kv256 = !kFp8Mma && !use_split && !fmha_blhd_layout(args)
+    const bool short_kv256 = !kFp8Mma && !use_split && use_packed_gqa
         && (target_is_q8 || target_is_q16) && kv_len <= 512;
     const bool small_grid_kv256 = !kFp8Mma && !use_split
-        && (!fmha_blhd_layout(args) || blhd_packed)
+        && use_packed_gqa
         && base_units <= 32
         && ((target_is_q8 && kv_len > 1024)
             || (target_is_q16 && ((base_units < 32 && kv_len > 1024) || kv_len > 4096)));
     const bool one_wg_per_xecore = (!kFp8Mma && total_rows <= 16 && !lockstep_q_split
-        && (!fmha_blhd_layout(args) || blhd_packed)
+        && use_packed_gqa
         && fmha_decode_one_wg_per_xecore(args.batch, args.num_heads_kv, kv_len)
-        && kv_len > (total_rows <= 8 ? 4096 : lone_last_wg16 ? 6144 : 16384))
+        && kv_len > (total_rows <= 8 ? 4096 : lone_last_wg16 ? 6144
+                     : (blhd_packed && args.num_heads_kv >= 2 ? 8192 : 16384)))
         || small_grid_kv256 || short_kv256;
 
     using DefaultScheduler = MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>;
@@ -549,72 +532,45 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
             false, false, false, false, /*DisablePrefetchV=*/true,
             /*DisableKVPrefetch=*/false, /*InterleaveCausalQTiles=*/false>,
         DefaultScheduler>;
-
-    #define FMHA_RUN_ONE_SCHED(QK, PV, OUT, SGL, CAUSAL, SCHED)                                                    \
-      visit(XeFmhaFwdMmaOpts<XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,           \
-                                             ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/true>,     \
-                             ElementMma>{},                                                                        \
-            XeFmhaFwdSchedule<SCHED>{})
-
-    #define FMHA_RUN_Q_SCHED(QK, PV, OUT, SGL, SCHED)                                                     \
-      (blhd_packed                                                                                        \
-         ? FMHA_RUN_PACKED_BLHD(QK, PV, OUT, SGL)                                                         \
-         : (!kFp8Mma && fmha_blhd_layout(args))                                                           \
-         ? (args.is_causal ? FMHA_RUN_BLHD(QK, PV, OUT, SGL, true)                                        \
-                  : FMHA_RUN_BLHD(QK, PV, OUT, SGL, false))                                               \
-         : use_split                                                                                      \
-         ? (args.is_causal ? FMHA_RUN_SPLIT(QK, PV, OUT, SGL, true)                                       \
-                  : FMHA_RUN_SPLIT(QK, PV, OUT, SGL, false))                                              \
-         : (args.is_causal ? FMHA_RUN_ONE_SCHED(QK, PV, OUT, SGL, true, SCHED)                            \
-                  : FMHA_RUN_ONE_SCHED(QK, PV, OUT, SGL, false, SCHED)))
-
     using CoLocateScheduler = MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<
         false, false, false, false, false, true, false, /*CoLocateQV=*/true>;
 
     #define FMHA_RUN_ONE_PREFETCH(QK, PV, OUT, SGL, CAUSAL)                                                        \
-      visit(XeFmhaFwdMmaOpts<XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, SmallGridPrefetchStages,  \
-                                             ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/true>,     \
-                             ElementMma>{},                                                                        \
-            XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>,                              \
-                              /*DisableGqaKVPrefetch=*/0>{})
+      (blhd_packed                                                                                                 \
+         ? FMHA_RUN_ONE_MODE(QK, PV, OUT, SGL, CAUSAL, SmallGridPrefetchStages, DefaultScheduler, 0, true)         \
+         : FMHA_RUN_ONE_MODE(QK, PV, OUT, SGL, CAUSAL, SmallGridPrefetchStages, DefaultScheduler, 0, false))
 
     #define FMHA_RUN_ONE_COLOCATE_PREFETCH(QK, PV, OUT, SGL, CAUSAL)                                               \
-      visit(XeFmhaFwdMmaOpts<XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, SmallGridPrefetchStages,  \
-                                             ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/true>,     \
-                             ElementMma>{},                                                                        \
-            XeFmhaFwdSchedule<CoLocateScheduler, /*DisableGqaKVPrefetch=*/0>{})
+      (blhd_packed                                                                                                 \
+         ? FMHA_RUN_ONE_MODE(QK, PV, OUT, SGL, CAUSAL, SmallGridPrefetchStages, CoLocateScheduler, 0, true)        \
+         : FMHA_RUN_ONE_MODE(QK, PV, OUT, SGL, CAUSAL, SmallGridPrefetchStages, CoLocateScheduler, 0, false))
 
     #define FMHA_RUN_ONE_COLOCATE_NOPREFETCH(QK, PV, OUT, SGL, CAUSAL)                                             \
-      visit(XeFmhaFwdMmaOpts<XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,           \
-                                             ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/true>,     \
-                             ElementMma>{},                                                                        \
-            XeFmhaFwdSchedule<CoLocateScheduler, /*DisableGqaKVPrefetch=*/1>{})
+      (blhd_packed                                                                                                 \
+         ? FMHA_RUN_ONE_MODE(QK, PV, OUT, SGL, CAUSAL, PipelineStages, CoLocateScheduler, 1, true)                 \
+         : FMHA_RUN_ONE_MODE(QK, PV, OUT, SGL, CAUSAL, PipelineStages, CoLocateScheduler, 1, false))
 
-    const bool kv_prefetch_small_grid = !kFp8Mma && !BlockScale && !use_split
-        && !fmha_blhd_layout(args) && base_units <= 32 && kv_len <= 4096;
+    #define FMHA_RUN_ONE_MAYBE_BLHD(QK, PV, OUT, SGL, CAUSAL)                                                      \
+      (blhd_packed ? FMHA_RUN_ONE_BLHD(QK, PV, OUT, SGL, CAUSAL)                                                   \
+                   : FMHA_RUN_ONE(QK, PV, OUT, SGL, CAUSAL))
 
-    #define FMHA_RUN_KV256(QK, PV, OUT, SGL)                                                              \
-      (blhd_packed                                                                                        \
-         ? (args.is_causal ? FMHA_RUN_ONE_BLHD(QK, PV, OUT, SGL, true)                                    \
-                  : FMHA_RUN_ONE_BLHD(QK, PV, OUT, SGL, false))                                           \
-         : kv_prefetch_small_grid                                                                         \
-         ? (args.is_causal ? FMHA_RUN_ONE_PREFETCH(QK, PV, OUT, SGL, true)                                \
-                  : FMHA_RUN_ONE_PREFETCH(QK, PV, OUT, SGL, false))                                       \
-         : (args.is_causal ? FMHA_RUN_ONE(QK, PV, OUT, SGL, true)                                         \
-                  : FMHA_RUN_ONE(QK, PV, OUT, SGL, false)))
+    const bool kv_prefetch_small_grid = !kFp8Mma && !use_split && use_packed_gqa
+        && ((!BlockScale && base_units <= 32 && kv_len <= 4096)
+            || (blhd_packed && args.num_heads_kv >= 2 && base_units >= 64
+                && (one_wg_per_xecore || kv_len > 4096)));
 
-    #define FMHA_RUN_BHLD(QK, PV, OUT, SGL)                                                               \
-      (kv_prefetch_small_grid                                                                             \
-         ? (args.is_causal ? FMHA_RUN_ONE_PREFETCH(QK, PV, OUT, SGL, true)                                \
-                  : FMHA_RUN_ONE_PREFETCH(QK, PV, OUT, SGL, false))                                       \
-         : (args.is_causal ? FMHA_RUN_ONE(QK, PV, OUT, SGL, true)                                         \
-                  : FMHA_RUN_ONE(QK, PV, OUT, SGL, false)))
+    #define FMHA_RUN_KV_PREFETCH(QK, PV, OUT, SGL)                                                                      \
+      (kv_prefetch_small_grid                                                                                      \
+         ? (args.is_causal ? FMHA_RUN_ONE_PREFETCH(QK, PV, OUT, SGL, true)                                         \
+                           : FMHA_RUN_ONE_PREFETCH(QK, PV, OUT, SGL, false))                                       \
+         : (args.is_causal ? FMHA_RUN_ONE_MAYBE_BLHD(QK, PV, OUT, SGL, true)                                       \
+                           : FMHA_RUN_ONE_MAYBE_BLHD(QK, PV, OUT, SGL, false)))
 
     // No flat-SLM BLHD kernel here: for bf16 Q + fp8 KV on the fp8 MMA it is slower than the
     // packed BLHD kernel at head size 128 (Hkv 4, GQA 4/8/16).
 #if INTEL_TARGET_XE35
     if constexpr (!kFp8Mma && !BlockScale) {
-      if (!fmha_blhd_layout(args)) {
+      if (use_packed_gqa) {
         const bool mixed_k_fits_l2 = (1ll * base_units * kv_len) <= (256ll * 1024);
         const bool mixed_bu16      = base_units >= 16 && base_units < 32;
         if (kv_len > 256 && kv_len <= 512) {
@@ -697,82 +653,97 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
 #endif
 
     if constexpr (kMixedPreloadV) {
-      const bool q16_use_8sg = !BlockScale && mixed_preload_v && !lockstep_q_split
-          && total_rows > 8 && total_rows <= 16
-          && ((base_units >= 64 && kv_len > 512 && kv_len <= 2048)
-              || (base_units >= 128 && kv_len <= 512));
-      if constexpr (!BlockScale) {
-        // fmha-split-label: rows16_8sg
-        if (q16_use_8sg)
+      if constexpr (BlockScale) {
+        const bool q8_use_4sg = mixed_preload_v && !lockstep_q_split
+            && total_rows <= 8 && base_units >= 64 && kv_len > 512 && kv_len <= 2064;
+        // fmha-split-label: rows8_4sg
+        if (q8_use_4sg)
           return args.is_causal
-            ? FMHA_RUN_ONE(ShapeQK16FullD, ShapePV16_V128, ShapeOut16, SubgroupLayoutQK16_8SG, true)
-            : FMHA_RUN_ONE(ShapeQK16FullD, ShapePV16_V128, ShapeOut16, SubgroupLayoutQK16_8SG, false);
+            ? FMHA_RUN_ONE_MAYBE_BLHD(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8_4SG, true)
+            : FMHA_RUN_ONE_MAYBE_BLHD(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8_4SG, false);
       }
+      const bool q16_use_8sg = mixed_preload_v && !lockstep_q_split
+          && total_rows > 8 && total_rows <= 16
+          && base_units >= 64 && kv_len <= (BlockScale ? 1536 : 2048);
+      // fmha-split-label: rows16_8sg
+      if (q16_use_8sg)
+        return args.is_causal
+          ? FMHA_RUN_ONE_MAYBE_BLHD(ShapeQK16FullD, ShapePV16_V128, ShapeOut16, SubgroupLayoutQK16_8SG, true)
+          : FMHA_RUN_ONE_MAYBE_BLHD(ShapeQK16FullD, ShapePV16_V128, ShapeOut16, SubgroupLayoutQK16_8SG, false);
       // fmha-split-label: rows16kv256_preload_v
       if (mixed_preload_v && one_wg_per_xecore && target_is_q16)
-        return FMHA_RUN_BHLD(ShapeQK16KV256FullD, ShapePV16KV256_V128, ShapeOut16, SubgroupLayoutQK16);
+        return FMHA_RUN_KV_PREFETCH(ShapeQK16KV256FullD, ShapePV16KV256_V128, ShapeOut16, SubgroupLayoutQK16);
       // fmha-split-label: rows16_preload_v
       if (mixed_preload_v && ((total_rows > 8 && total_rows <= 16 && !lockstep_q_split && (lone_last_wg16 || kv_len <= 2560)) || short_q16))
-        return FMHA_RUN_BHLD(ShapeQK16FullD, ShapePV16, ShapeOut16, SubgroupLayoutQK16);
+        return FMHA_RUN_KV_PREFETCH(ShapeQK16FullD, ShapePV16, ShapeOut16, SubgroupLayoutQK16);
     }
 
     // fmha-split-label: rows8kv256
     if (one_wg_per_xecore && target_is_q8)
-      return FMHA_RUN_KV256(ShapeQK8KV256, ShapePV8KV256, ShapeOut8, SubgroupLayoutQK8);
+      return FMHA_RUN_KV_PREFETCH(ShapeQK8KV256, ShapePV8KV256, ShapeOut8, SubgroupLayoutQK8);
     // fmha-split-label: rows16kv256
     if (one_wg_per_xecore && target_is_q16)
-      return FMHA_RUN_KV256(ShapeQK16KV256, ShapePV16KV256, ShapeOut16, SubgroupLayoutQK16);
+      return FMHA_RUN_KV_PREFETCH(ShapeQK16KV256, ShapePV16KV256, ShapeOut16, SubgroupLayoutQK16);
     if (total_rows <= 8 || short_q8)
       return kv_prefetch_small_grid
-        ? FMHA_RUN_BHLD(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8)
-        : FMHA_RUN_Q(ShapeQK8,  ShapePV8,  ShapeOut8,  SubgroupLayoutQK8);
+        ? FMHA_RUN_KV_PREFETCH(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8)
+        : FMHA_RUN_Q(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8);
     else if (total_rows <= 16)
       return FMHA_RUN_Q(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16);
     else if (!kFp8Mma && total_rows <= 24 && !rows24_as_32)
       return FMHA_RUN_Q(ShapeQK24, ShapePV24, ShapeOut24, SubgroupLayoutQK24);
     else if (total_rows <= 32 || short_q32) {
-      const bool q32_use_4sg = !kFp8Mma && !BlockScale && !use_split && !fmha_blhd_layout(args)
+      const bool q32_use_4sg = !kFp8Mma && !use_split && use_packed_gqa
           && !short_q32 && base_units >= 128 && kv_len <= 512;
-      const bool q32_use_8sg = !kFp8Mma && !BlockScale && !use_split && !fmha_blhd_layout(args)
+      const bool q32_use_8sg = !kFp8Mma && !use_split && use_packed_gqa
           && !short_q32 && !q32_use_4sg && base_units >= 64 && kv_len <= 4096;
-      const bool q32_use_16sg = !kFp8Mma && !BlockScale && !use_split && !fmha_blhd_layout(args)
+      const bool q32_use_16sg = !kFp8Mma && !BlockScale && !use_split && use_packed_gqa
           && !short_q32 && base_units == 32 && kv_len > 512;
-      if constexpr (!kFp8Mma && !BlockScale) {
+      if constexpr (!kFp8Mma) {
         // fmha-split-label: rows32_4sg
         if (q32_use_4sg)
           return args.is_causal
-            ? FMHA_RUN_ONE(ShapeQK32_4SG, ShapePV32_4SG, ShapeOut32, SubgroupLayoutQK32_4SG, true)
-            : FMHA_RUN_ONE(ShapeQK32_4SG, ShapePV32_4SG, ShapeOut32, SubgroupLayoutQK32_4SG, false);
+            ? FMHA_RUN_ONE_MAYBE_BLHD(ShapeQK32_4SG, ShapePV32_4SG, ShapeOut32, SubgroupLayoutQK32_4SG, true)
+            : FMHA_RUN_ONE_MAYBE_BLHD(ShapeQK32_4SG, ShapePV32_4SG, ShapeOut32, SubgroupLayoutQK32_4SG, false);
         // fmha-split-label: rows32_8sg
         if (q32_use_8sg)
           return args.is_causal
-            ? FMHA_RUN_ONE(ShapeQK32_8SG, ShapePV32_8SG, ShapeOut32, SubgroupLayoutQK32_8SG, true)
-            : FMHA_RUN_ONE(ShapeQK32_8SG, ShapePV32_8SG, ShapeOut32, SubgroupLayoutQK32_8SG, false);
+            ? FMHA_RUN_ONE_MAYBE_BLHD(ShapeQK32_8SG, ShapePV32_8SG, ShapeOut32, SubgroupLayoutQK32_8SG, true)
+            : FMHA_RUN_ONE_MAYBE_BLHD(ShapeQK32_8SG, ShapePV32_8SG, ShapeOut32, SubgroupLayoutQK32_8SG, false);
+      }
+      if constexpr (!kFp8Mma && !BlockScale) {
         // fmha-split-label: rows32_16sg
         if (q32_use_16sg)
           return args.is_causal
-            ? FMHA_RUN_ONE(ShapeQK32_16SG, ShapePV32_16SG, ShapeOut32, SubgroupLayoutQK32_16SG, true)
-            : FMHA_RUN_ONE(ShapeQK32_16SG, ShapePV32_16SG, ShapeOut32, SubgroupLayoutQK32_16SG, false);
+            ? FMHA_RUN_ONE_MAYBE_BLHD(ShapeQK32_16SG, ShapePV32_16SG, ShapeOut32, SubgroupLayoutQK32_16SG, true)
+            : FMHA_RUN_ONE_MAYBE_BLHD(ShapeQK32_16SG, ShapePV32_16SG, ShapeOut32, SubgroupLayoutQK32_16SG, false);
+        // On non-block-scaled strided NHD (Hkv >= 2) beyond L2 (> 10K), 32-SG KV=256 thrashes cache;
+        // KV=128 V=64 (32 SGs/WG = 1 WG/XeCore) restores full HBM bandwidth. BlockScale keeps KV=256.
+        // fmha-split-label: rows32_blhd_kv128
+        if (blhd_packed && !use_split && args.num_heads_kv >= 2 && kv_len > 10240)
+          return args.is_causal
+            ? FMHA_RUN_ONE_MODE(ShapeQK32_16SG, ShapePV32_V64_KV128, ShapeOut32, SubgroupLayoutQK32, true, PipelineStages, Q32Scheduler, -1, true)
+            : FMHA_RUN_ONE_MODE(ShapeQK32_16SG, ShapePV32_V64_KV128, ShapeOut32, SubgroupLayoutQK32, false, PipelineStages, Q32Scheduler, -1, true);
       }
       // fmha-split-label: rows32
       return FMHA_RUN_Q_SCHED(ShapeQK32, ShapePV32, ShapeOut32, SubgroupLayoutQK32, Q32Scheduler);
     }
     else if (!kFp8Mma && total_rows <= 40) {
-      const bool q40_use_5sg = !BlockScale && !use_split && !fmha_blhd_layout(args)
+      const bool q40_use_5sg = !BlockScale && !use_split && use_packed_gqa
           && base_units >= 128 && kv_len <= 512;
-      const bool q40_use_10sg = !BlockScale && !use_split && !fmha_blhd_layout(args)
+      const bool q40_use_10sg = !BlockScale && !use_split && use_packed_gqa
           && !q40_use_5sg && base_units == 64;
       if constexpr (!kFp8Mma && !BlockScale) {
         // fmha-split-label: rows40_5sg
         if (q40_use_5sg)
           return args.is_causal
-            ? FMHA_RUN_ONE(ShapeQK40_5SG, ShapePV40_5SG, ShapeOut40, SubgroupLayoutQK40_5SG, true)
-            : FMHA_RUN_ONE(ShapeQK40_5SG, ShapePV40_5SG, ShapeOut40, SubgroupLayoutQK40_5SG, false);
+            ? FMHA_RUN_ONE_MAYBE_BLHD(ShapeQK40_5SG, ShapePV40_5SG, ShapeOut40, SubgroupLayoutQK40_5SG, true)
+            : FMHA_RUN_ONE_MAYBE_BLHD(ShapeQK40_5SG, ShapePV40_5SG, ShapeOut40, SubgroupLayoutQK40_5SG, false);
         // fmha-split-label: rows40_10sg
         if (q40_use_10sg)
           return args.is_causal
-            ? FMHA_RUN_ONE(ShapeQK40_10SG, ShapePV40_10SG, ShapeOut40, SubgroupLayoutQK40_10SG, true)
-            : FMHA_RUN_ONE(ShapeQK40_10SG, ShapePV40_10SG, ShapeOut40, SubgroupLayoutQK40_10SG, false);
+            ? FMHA_RUN_ONE_MAYBE_BLHD(ShapeQK40_10SG, ShapePV40_10SG, ShapeOut40, SubgroupLayoutQK40_10SG, true)
+            : FMHA_RUN_ONE_MAYBE_BLHD(ShapeQK40_10SG, ShapePV40_10SG, ShapeOut40, SubgroupLayoutQK40_10SG, false);
       }
       // fmha-split-label: rows40
       return args.seq_len_kv_cache == 384
@@ -784,20 +755,18 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
     else
       return FMHA_RUN_Q(ShapeQK64, ShapePV64, ShapeOut64, SubgroupLayoutQK64);
 
+    #undef FMHA_RUN_KV_PREFETCH
+    #undef FMHA_RUN_ONE_MAYBE_BLHD
     #undef FMHA_RUN_ONE_COLOCATE_NOPREFETCH
     #undef FMHA_RUN_ONE_COLOCATE_PREFETCH
     #undef FMHA_RUN_ONE_PREFETCH
-    #undef FMHA_RUN_BHLD
-    #undef FMHA_RUN_KV256
-    #undef FMHA_RUN_Q_SCHED
-    #undef FMHA_RUN_ONE_SCHED
-    #undef FMHA_RUN_PACKED_BLHD
-    #undef FMHA_RUN_SPLIT_BLHD
-    #undef FMHA_RUN_ONE_BLHD
     #undef FMHA_RUN_Q
+    #undef FMHA_RUN_Q_SCHED
     #undef FMHA_RUN_BLHD
-    #undef FMHA_RUN_SPLIT
+    #undef FMHA_RUN_SPLIT_MODE
+    #undef FMHA_RUN_ONE_BLHD
     #undef FMHA_RUN_ONE
+    #undef FMHA_RUN_ONE_MODE
   }
 };
 

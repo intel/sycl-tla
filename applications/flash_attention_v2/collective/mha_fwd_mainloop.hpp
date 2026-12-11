@@ -508,7 +508,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
   // For single-stage BF16 hdim128 decode on 8-way ReduceK (BLK_K >= 128, SG_Q == 8) and
   // 32-SG Q64 tiles, reducing row sums horizontally inside the mainloop
   static constexpr bool kFullSumInMainloop =
-      SG_Q == 8 && !PerTensorScale && !BlockScale && !BlhdGqa
+      SG_Q == 8 && !PerTensorScale && !BlockScale
       && kMaxHeadSizeQK == 128
       && ((kIsDecodeTile && !F8kvF16mma
            && sizeof_bits_v<typename TensorK::element_type> == 16
@@ -872,7 +872,14 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     constexpr int kStrideV     = decltype(stride<2>(FullLayoutV{}))::value;
     constexpr int kSliceElemsV = decltype(size(take<0,2>(FullLayoutV{})))::value;
 
-    constexpr bool kStreamF8V = F8kvF16mma && kIsDecodeTile && !BlockScale && !MaskInvalidV
+    constexpr bool kClampPagedTailV = MaskInvalidV && PagedKV && kIsDecodeTile
+        && !AlignedHeadWindow && !BlockScale && is_void_v<TiledCopyV_>
+        && (sizeof_bits_v<typename TensorV::element_type> >= 8)
+        && (decltype(TiledCopyV::get_y_mode())::value == 1)
+        && !TiledCopyV::nontrivial_tiled_strides;
+    constexpr bool kSoftwareMaskV = MaskInvalidV && !kClampPagedTailV;
+
+    constexpr bool kStreamF8V = F8kvF16mma && kIsDecodeTile && !BlockScale && !kSoftwareMaskV
         && !kShareVOperand && !(Stages == 1 && ATOM_K == 1 && BLK_V <= 64)
         && (kStrideV == kSliceElemsV)
         && (((BLK_K >= 512) && (SG_K * BLK_V >= 8192))
@@ -884,11 +891,11 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
         return fmha_make_mma_operand<kShareVOperand>(tVrV, thr_mma_pv.partition_sg_fragment_B(gV_split(_,_,0,0)));
       }
     }();
-    // MaskInvalidV zeroes the V rows at or past seq_len, which only the last KV block holds;
+    // kSoftwareMaskV zeroes the V rows at or past seq_len, which only the last KV block holds;
     // the last block always runs the masked-block body, so only that body calls reorder_v.
     // Not for head size <= 128: there the direct masked-V path makes paged varlen FP8 decode return
     // garbage for sequences after the first (icpx 2026.3 / IGC 2.39); the staged path is exact.
-    constexpr bool kDirectMaskV8 = kMaxHeadSizeQK > 128 && MaskInvalidV && !kStreamF8V
+    constexpr bool kDirectMaskV8 = kMaxHeadSizeQK > 128 && kSoftwareMaskV && !kStreamF8V
         && sizeof_bits_v<typename decltype(tVrV)::value_type> == 8
         && fmha_has_same_layout<decltype(tVrV), MmaOperandV>;
     auto mask_v_words = [&](auto& src_v, auto& dst_words, int logical_block, int vtile) {
@@ -916,7 +923,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
       mask_v_words(src_v, words_dst, logical_block, vtile);
     };
     auto reorder_v_frag = [&](auto& src_v, int logical_block, int vtile) {
-      if constexpr (MaskInvalidV) {
+      if constexpr (kSoftwareMaskV) {
         if ((logical_block + 1) * BLK_K > seq_len) {
           auto thread_coords = thr_copy_v.partition_D(gV_split(_,_,vtile,logical_block));
           using VLoadElement = typename std::remove_reference_t<decltype(src_v)>::value_type;
@@ -1356,7 +1363,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     constexpr bool kSkipTailKV = (ATOM_K > 1) && !BlockScale;
 
     constexpr bool kCanClampPagedTail = PagedKV && kIsDecodeTile && !DisableKVPrefetch
-        && !AlignedHeadWindow && !BlockScale && !MaskInvalidV && (!F8kvF16mma || BLK_K >= 256);
+        && !AlignedHeadWindow && !BlockScale && !kSoftwareMaskV && (!F8kvF16mma || BLK_K >= 256);
     int const tail_valid_rows = seq_len - (total_blk - 1) * BLK_K;
     bool const tail_is_partial = (tail_valid_rows > 0) && (tail_valid_rows < BLK_K);
     int const prefetch_piece_row0 = kSubTilePaging ? (prefetch_piece * kSubTilePageRows) : 0;
@@ -1611,6 +1618,43 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
         auto  copy_iter_scaleQ = get<1>(get<0>(scale_context_qk));
         const int q_atom = get<1>(thr_mma_qk.thr_vmnk_);
         const int q_coord_sc = q_pos_base + get<0>(blk_qv) * BLK_Q + q_atom * SG_Q;
+        if constexpr (BlhdGqa) {
+          if (gqa_row_pos_div > 1 && gqa_row_pos_mod > 1) {
+            constexpr int kScaleBlockW = decltype(size<1>(
+                typename cute::remove_cvref_t<decltype(tiled_copy_scaleQ)>::BlockShape{}))::value;
+            constexpr int kScaleGroups = cute::ceil_div(SG_QK_D, GROUP_K);
+            constexpr int kTraitsSize = decltype(size<0>(arr[0].shape()))::value;
+            constexpr int kTraitsNum = decltype(size<1>(arr[0].shape()))::value;
+            int const lane = get_sub_group().get_local_linear_id();
+            int const scale_rows = int(size<0>(scaleQ));
+            int const scale_cols = int(size<1>(scaleQ));
+            int const total_packed = gqa_row_pos_div * gqa_row_pos_mod;
+            CUTLASS_PRAGMA_UNROLL
+            for (int D = 0; D < DTiles; D++) {
+              CUTLASS_PRAGMA_UNROLL
+              for (int n = 0; n < kTraitsNum; n++) {
+                CUTLASS_PRAGMA_UNROLL
+                for (int v = 0; v < kTraitsSize; v++) {
+                  int const idx = lane + intel::sg_size * v;
+                  int const k_grp = D * kScaleGroups + idx / kScaleBlockW;
+                  int const row_in_sg = n * kScaleBlockW + (idx % kScaleBlockW);
+                  int const m = q_coord_sc + row_in_sg;
+                  ElementScaleQ val = ElementScaleQ(0);
+                  if (m < total_packed) {
+                    int const h = m % gqa_row_pos_div;
+                    int const pos = m / gqa_row_pos_div;
+                    int const src_row = h * gqa_row_pos_mod + pos;
+                    if (src_row < scale_rows && k_grp < scale_cols) {
+                      val = scaleQ(src_row, k_grp);
+                    }
+                  }
+                  arr[D](v, n, 0) = val;
+                }
+              }
+            }
+            return arr;
+          }
+        }
         copy_iter_scaleQ.data().coord_ = {q_coord_sc, 0, l_coord};
         CUTLASS_PRAGMA_UNROLL
         for (int D = 0; D < DTiles; D++) {
@@ -1693,17 +1737,17 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     fill(tA_max, cutlass::platform::numeric_limits<ElementA>::lowest());
     clear(tA_sum);
 
-    // Preload next-tile FP8 K across iterations on mixed-precision decode tiles 
+    // Preload next-tile FP8 K across iterations on mixed-precision decode tiles
     constexpr bool kPreloadF8K =
         F8kvF16mma && !BlockScale && kIsDecodeTile && DTiles == 1 && !StreamQ
-        && is_void_v<TiledCopyK_> && !BlhdGqa && (kMaxHeadSizeQK == 128)
+        && is_void_v<TiledCopyK_> && (kMaxHeadSizeQK == 128)
         && is_same_v<typename TensorK::element_type, cutlass::float_e4m3_t>
         && is_same_v<typename TiledMMAQK::ValTypeB, cutlass::half_t>
         && !DisableKVPrefetch
         && (SG_Q == 8)
         && ((BLK_K == 32 && ATOM_K == 1 && BLK_V == 128)
             || (BLK_K == 64 && (SGPerWG::value <= 8 || BLK_V == 64))
-            || (BLK_K == 128 && SGPerWG::value <= 16 && (!MaskInvalidV || SGPerWG::value >= 16))
+            || (BLK_K == 128 && SGPerWG::value <= 16 && (!kSoftwareMaskV || SGPerWG::value >= 16))
             || (BLK_K == 256 && SGPerWG::value <= 16));
     // Zero-SLM (ATOM_K == 1) tiles have small K fragments and no SLM reduction barrier,
     // so issuing K[next] right after GEMM 1 hides its latency behind both softmax and GEMM 2.
@@ -1753,7 +1797,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
                                 || (Stages == 1 && F8kvF16mma && ATOM_K == 1))
                             && BLK_V <= 64
                             && !(kIsDecodeTile && PerTensorScale && !QuantizeQ && !BlockScale
-                                 && DTiles == 1 && !BlhdGqa
+                                 && DTiles == 1
                                  && kMaxHeadSizeQK == 128
                                  && ((BLK_V == 64 && SG_Q == 16)
                                      || (BLK_V <= 64 && VTiles == 1 && ATOM_K >= 8)))
@@ -1763,7 +1807,10 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     constexpr bool kDeferPreloadVReorder = kIsDecodeTile
                                         && preload_v && !kShareVOperand && !BlockScale;
 
-    constexpr bool kDecodePreloadVBase = kIsDecodeTile && DTiles == 1 && !BlhdGqa && !MaskInvalidV;
+    constexpr bool kDecodePreloadVBase = kIsDecodeTile && DTiles == 1
+                                      && (!BlhdGqa || BLK_K < 256 || BLK_Q >= 24
+                                          || (PerTensorScale && !QuantizeQ && !BlockScale))
+                                      && (!kSoftwareMaskV || (F8kvF16mma && BlockScale));
 
     // Decode tiles that issue V loads right after K loads
     constexpr bool fp8_preload_v = kIsDecodeTile && DTiles == 1
@@ -1866,6 +1913,17 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
       // behind GEMM 1 + softmax without carrying the fragment across the back edge.
       load_scale_v(k_base);
 
+      auto clamp_tail_v_payload = [&](auto& pv) {
+        if constexpr (IsMaskedBlock && kClampPagedTailV) {
+          if (tail_is_partial && K == total_blk - 1) {
+            int const slice_valid = cute::min(tail_valid_rows - kv_slice_row, SG_K);
+            int const height_minus_one = group_broadcast(
+                tile_sg, tile_row(tile_info) + kv_slice_row + slice_valid - 1, 0);
+            pv.template set_seq_height_minus_one<1>(height_minus_one);
+          }
+        }
+      };
+
       /* GEMM 1: S = K * Q */
       CUTLASS_PRAGMA_UNROLL
       for (int D = 0; D < DTiles; D++) {
@@ -1875,6 +1933,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
         if constexpr (mixed_preload_v) {
           CUTLASS_PRAGMA_UNROLL
           for (int VV = 0; VV < VTiles; VV++) {
+            clamp_tail_v_payload(prepared_v[VV]);
             copy(copy_v, prepared_v[VV], tVrV_blk[VV]);
             prepared_v[VV] += v_seq_delta(tile_info.physical_row_delta);
           }
@@ -2114,10 +2173,11 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
       }
 
       if constexpr (preload_v) {
+        clamp_tail_v_payload(prepared_v[0]);
         copy(copy_v, prepared_v[0], tVrV);
         prepared_v[0] += v_seq_delta(tile_info.physical_row_delta);
         if constexpr (!kDeferPreloadVReorder) {
-          if constexpr (MaskInvalidV && IsMaskedBlock) reorder_v(K, 0);
+          if constexpr (kSoftwareMaskV && IsMaskedBlock) reorder_v(K, 0);
           else if constexpr (!kStreamF8V) fmha_reorder_operand<kShareVOperand>(tVrV, tArV);
         }
       }
@@ -2125,13 +2185,16 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
       /* Compute row-wise maxima for this block */
       auto tS_bmax = reduce<1, ReduceMode::Full, /*EnableFast64Rows=*/!CausalMask>(tSrS, sycl::maximum<void>{});
 
-      // Packed BLHD (BlhdGqa) keeps the conditional rescale for 16-bit K and the 16-bit MMA with fp8 KV:
-      // the unconditional one is slower for 16-row tiles (hdim128 bf16 Q + fp8 KV, GQA 16) and neutral otherwise.
+      // Packed BLHD (BlhdGqa) enables unconditional rescale for 16-bit K and fp16-MMA fp8 KV;
+      // bf16 Q + fp8 KV on bf16 MMA keeps conditional rescale (slower for 16-row GQA 16 tiles).
+      constexpr bool kAllowBlhdUncondRescale =
+          !(F8kvF16mma && is_same_v<typename TiledMMAQK::ValTypeB, cutlass::bfloat16_t>);
       constexpr bool kUnconditionalRescale = !BlockScale
           && ((!BlhdGqa && Stages == 1 && (sizeof_bits_v<typename TensorK::element_type> == 16
                                            || (F8kvF16mma && kMaxHeadSizeQK <= 256)))
-              || (kIsDecodeTile && ((!BlhdGqa && (sizeof_bits_v<typename TensorK::element_type> == 16
-                                                  || F8kvF16mma) && kMaxHeadSizeQK <= 256)
+              || (kIsDecodeTile && (((!BlhdGqa || kAllowBlhdUncondRescale)
+                                     && (sizeof_bits_v<typename TensorK::element_type> == 16
+                                         || F8kvF16mma) && kMaxHeadSizeQK <= 256)
                                     || (PerTensorScale && kMaxHeadSizeQK <= 256))));
 
       FragARow rescale;
@@ -2231,6 +2294,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
               }
             }
           } else if constexpr (!preload_v) {
+            clamp_tail_v_payload(prepared_v[VV]);
             copy(copy_v, prepared_v[VV], tVrV);
             prepared_v[VV] += v_seq_delta(tile_info.physical_row_delta);
             if constexpr (!kStreamF8V) {
@@ -2279,6 +2343,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
             }
             if (VV + 1 < VTiles) {
               int next_vv = VV + 1;
+              clamp_tail_v_payload(prepared_v[next_vv]);
               copy(copy_v, prepared_v[next_vv], tVrV);
               prepared_v[next_vv] += v_seq_delta(tile_info.physical_row_delta);
             }
@@ -2318,6 +2383,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
           if constexpr (preload_v && !kDeferPreloadVReorder) {
             if (VV + 1 < VTiles) {
               int next_vv = VV + 1;
+              clamp_tail_v_payload(prepared_v[next_vv]);
               copy(copy_v, prepared_v[next_vv], tVrV);
               prepared_v[next_vv] += v_seq_delta(tile_info.physical_row_delta);
               if constexpr (DoMaskV) reorder_v(K, next_vv);
@@ -2327,14 +2393,14 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
         }
       };
 
-      if constexpr (MaskInvalidV && IsMaskedBlock && kDirectMaskV8 && (!preload_v || kDeferPreloadVReorder)) {
+      if constexpr (kSoftwareMaskV && IsMaskedBlock && kDirectMaskV8 && (!preload_v || kDeferPreloadVReorder)) {
         if ((K + 1) * BLK_K > seq_len) {
           run_pv_loop(std::true_type{});
         } else {
           run_pv_loop(std::false_type{});
         }
       } else {
-        run_pv_loop(cute::bool_constant<MaskInvalidV && IsMaskedBlock>{});
+        run_pv_loop(cute::bool_constant<kSoftwareMaskV && IsMaskedBlock>{});
       }
 
       // Prefetch K scale

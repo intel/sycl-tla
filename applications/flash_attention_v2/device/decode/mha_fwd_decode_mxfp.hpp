@@ -289,15 +289,29 @@ struct XeFmhaFwdDecodeMxfp<128> {
     using ShapeOut8 = Shape<_8, HeadDimSize>;         // (q,v)
     using SubgroupLayoutQK8 = Layout<Shape<Int<8 / SGTileQ::value>, SubgroupsK, _1>>;
 
-    using ShapeQK16  = Shape<_16, KVTileSize, QKTileK64>;
+    using ShapeQK8KV128  = Shape<_8, _128, QKTileK>;
+    using ShapePV8KV128  = Shape<_8, PVTileN, _128>;
+    using SubgroupLayoutQK8KV128 = Layout<Shape<Int<8 / SGTileQ::value>, _4, _1>>;
+
+    using ShapeQK16  = Shape<_16, KVTileSize, QKTileK>;
     using ShapePV16  = Shape<_16, PVTileN, KVTileSize>;
+    using ShapePV16_V64 = Shape<_16, PVTileN32, KVTileSize>;
     using ShapeOut16 = Shape<_16, HeadDimSize>;
     using SubgroupLayoutQK16 = Layout<Shape<Int<16 / SGTileQ::value>, SubgroupsK, _1>>;
 
-    using ShapeQK32  = Shape<_32, KVTileSize, QKTileK64>;
+    using ShapeQK16KV128  = Shape<_16, _128, QKTileK>;
+    using ShapePV16KV128  = Shape<_16, PVTileN, _128>;
+    using SubgroupLayoutQK16KV128 = Layout<Shape<Int<16 / SGTileQ::value>, _4, _1>>;
+
+    using ShapeQK32  = Shape<_32, KVTileSize, QKTileK>;
+    using ShapeQK32Dynamic = Shape<_32, KVTileSize, QKTileK64>;
     using ShapePV32  = Shape<_32, PVTileN32, KVTileSize>;
     using ShapeOut32 = Shape<_32, HeadDimSize>;
     using SubgroupLayoutQK32 = Layout<Shape<Int<32 / SGTileQ::value>, SubgroupsK, _1>>;
+
+    using ShapeQK32KV64  = Shape<_32, _64, QKTileK>;
+    using ShapePV32KV64  = Shape<_32, PVTileN, _64>;
+    using SubgroupLayoutQK32KV64 = Layout<Shape<Int<32 / SGTileQ::value>, _2, _1>>;
 
     using KVTileSizeLargeRows = std::conditional_t<IsMxFp8, _128, _64>;
     using SubgroupsKLargeRows = std::conditional_t<IsMxFp8, _4, _1>;
@@ -341,41 +355,96 @@ struct XeFmhaFwdDecodeMxfp<128> {
         ? (split_short_cache_q_rows || (can_use_dynamic_split && base_units * kv_blocks > saturation_cores))
         : can_use_dynamic_split;
 
-#define FMHA_RUN_DYNAMIC(CAUSAL, QK, PV, OUT, SGL)                                                               \
+    const bool blhd = fmha_blhd_layout(args);
+    const bool blhd_packed = IsMxFp8 && blhd
+        && MHA_NAMESPACE::kernel::fmha_blhd_gqa_packable(gqa_group, q_len);
+
+#define FMHA_RUN_DYNAMIC_MODE(CAUSAL, QK, PV, OUT, SGL, BLHD)                                                    \
       visit(XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,                          \
                             ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/false>{},                 \
-            XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler>{})
+            XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, -1, BLHD>{})
 
 #define FMHA_RUN_BLHD(QK, PV, OUT, SGL, CAUSAL)                                                                  \
-  visit(XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,                          \
-            ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/false>{},                 \
+  visit(XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,                              \
+            ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/false>{},                                 \
     XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>>{})
 
-#define FMHA_RUN_Q(QK, PV, OUT, SGL)                                                                             \
-  (fmha_blhd_layout(args)                                                                                     \
-     ? (args.is_causal                                                                                        \
-    ? FMHA_RUN_BLHD(QK, PV, OUT, SGL, true)                                                             \
-    : FMHA_RUN_BLHD(QK, PV, OUT, SGL, false))                                                           \
-     : use_dynamic_split                                                                                     \
-         ? (args.is_causal                                                                                         \
-             ? FMHA_RUN_DYNAMIC(true, QK, PV, OUT, SGL)                                                            \
-             : FMHA_RUN_DYNAMIC(false, QK, PV, OUT, SGL))                                                          \
-         : (args.is_causal                                                                                         \
-             ? visit(XeFmhaFwdConfig</*CausalMask=*/true,  BlockScale, QK, PV, OUT, SGL, void, PipelineStages,     \
-                                     ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/true>{},           \
-                     XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>>{})                  \
-             : visit(XeFmhaFwdConfig</*CausalMask=*/false, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,     \
-                                     ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/true>{},           \
-                     XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>>{})))
+#define FMHA_RUN_GQA_ONE_MODE(QK, PV, OUT, SGL, BLHD)                                                            \
+  (args.is_causal                                                                                                \
+     ? visit(XeFmhaFwdConfig</*CausalMask=*/true,  BlockScale, QK, PV, OUT, SGL, void, PipelineStages,           \
+                             ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/true>{},                 \
+             XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>, -1, BLHD>{})              \
+     : visit(XeFmhaFwdConfig</*CausalMask=*/false, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,           \
+                             ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/true>{},                 \
+             XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>, -1, BLHD>{}))
 
-    // The block-scaled DPAS atom needs a repeat count of 8, so there is no Q4 tile and <= 8 rows use Q8. 17-32 rows
-    // keep the narrower QK64/PV64 Q32 tile: the fp8-style Q24/Q32 tiles were slower in testing.
-    if (total_rows <= 8 || (split_short_cache_q_rows && total_rows > 32))
-      return FMHA_RUN_Q(ShapeQK8,  ShapePV8,  ShapeOut8,  SubgroupLayoutQK8);
-    else if (total_rows <= 16)
-      return FMHA_RUN_Q(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16);
-    else if (total_rows <= 32)
-      return FMHA_RUN_Q(ShapeQK32, ShapePV32, ShapeOut32, SubgroupLayoutQK32);
+#define FMHA_RUN_GQA_ONE_MAYBE_BLHD(QK, PV, OUT, SGL)                                                            \
+  (blhd_packed ? FMHA_RUN_GQA_ONE_MODE(QK, PV, OUT, SGL, IsMxFp8)                                                \
+               : FMHA_RUN_GQA_ONE_MODE(QK, PV, OUT, SGL, false))
+
+#define FMHA_RUN_Q(QK, PV, OUT, SGL)                                                                             \
+  (blhd && !blhd_packed                                                                                          \
+     ? (args.is_causal                                                                                           \
+          ? FMHA_RUN_BLHD(QK, PV, OUT, SGL, true)                                                                \
+          : FMHA_RUN_BLHD(QK, PV, OUT, SGL, false))                                                              \
+     : use_dynamic_split                                                                                         \
+       ? (blhd_packed                                                                                            \
+            ? (args.is_causal ? FMHA_RUN_DYNAMIC_MODE(true, QK, PV, OUT, SGL, IsMxFp8)                           \
+                              : FMHA_RUN_DYNAMIC_MODE(false, QK, PV, OUT, SGL, IsMxFp8))                         \
+            : (args.is_causal ? FMHA_RUN_DYNAMIC_MODE(true, QK, PV, OUT, SGL, false)                             \
+                              : FMHA_RUN_DYNAMIC_MODE(false, QK, PV, OUT, SGL, false)))                          \
+       : FMHA_RUN_GQA_ONE_MAYBE_BLHD(QK, PV, OUT, SGL))
+
+    const int total_kv_len = args.seq_len_kv_cache + args.seq_len_kv;
+    const int sm_count = args.queue ? query_sm_count(*args.queue) : 32;
+    const bool lone_last_wg8 = base_units > 4 * sm_count
+        && cute::ceil_div(base_units, sm_count) % 4 == 1;
+    const bool mxfp8_short_multiwave = IsMxFp8 && (!blhd || blhd_packed) && !use_dynamic_split
+                                    && base_units >= 64 && total_kv_len <= 4100;
+    const bool mxfp8_short_8sg = mxfp8_short_multiwave
+                              && !(lone_last_wg8 && total_kv_len > 2064);
+
+    // The block-scaled DPAS atom needs a repeat count of 8, so there is no Q4 tile and <= 8 rows use Q8.
+    if (total_rows <= 8 || (split_short_cache_q_rows && total_rows > 32)) {
+      if constexpr (IsMxFp8) {
+        // On strided NHD (Hkv >= 2), 4-SG KV=128 stalls at 4K; switch to 8-SG KV=256 above 2K.
+        // fmha-split-label: rows8_kv128
+        if (mxfp8_short_multiwave && total_kv_len > 512
+            && (!(blhd_packed && args.num_heads_kv >= 2) || total_kv_len <= 2064))
+          return FMHA_RUN_GQA_ONE_MAYBE_BLHD(ShapeQK8KV128, ShapePV8KV128, ShapeOut8, SubgroupLayoutQK8KV128);
+      }
+      // fmha-split-label: rows8
+      return FMHA_RUN_Q(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8);
+    }
+    else if (total_rows <= 16) {
+      if constexpr (IsMxFp8) {
+        // fmha-split-label: rows16_kv128
+        if (mxfp8_short_8sg)
+          return FMHA_RUN_GQA_ONE_MAYBE_BLHD(ShapeQK16KV128, ShapePV16KV128, ShapeOut16, SubgroupLayoutQK16KV128);
+        // For strided NHD beyond 16K, VTiles=1 (PVTileN=128) halves V-loop iterations and
+        // avoids the V=64 bandwidth cliff at kv > 16384.
+        // fmha-split-label: rows16_v128
+        if (blhd_packed && !use_dynamic_split && args.num_heads_kv >= 2 && total_kv_len > 16384)
+          return FMHA_RUN_GQA_ONE_MODE(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16, IsMxFp8);
+      }
+      // fmha-split-label: rows16
+      return FMHA_RUN_Q(ShapeQK16, ShapePV16_V64, ShapeOut16, SubgroupLayoutQK16);
+    }
+    else if (total_rows <= 32) {
+      if constexpr (IsMxFp8) {
+        // fmha-split-label: rows32_kv64
+        if (mxfp8_short_8sg)
+          return FMHA_RUN_GQA_ONE_MAYBE_BLHD(ShapeQK32KV64, ShapePV32KV64, ShapeOut32, SubgroupLayoutQK32KV64);
+        // fmha-split-label: rows32_split
+        if ((!blhd || blhd_packed) && use_dynamic_split)
+          return FMHA_RUN_Q(ShapeQK32Dynamic, ShapePV32, ShapeOut32, SubgroupLayoutQK32);
+        // fmha-split-label: rows32
+        return FMHA_RUN_Q(ShapeQK32, ShapePV32, ShapeOut32, SubgroupLayoutQK32);
+      } else {
+        // fmha-split-label: rows32_mxfp4
+        return FMHA_RUN_Q(ShapeQK32, ShapePV32, ShapeOut32, SubgroupLayoutQK32);
+      }
+    }
     else if (total_rows <= 40)
       return FMHA_RUN_Q(ShapeQK40, ShapePV40, ShapeOut40, SubgroupLayoutQK40);
     else if (total_rows <= 48)
@@ -384,8 +453,10 @@ struct XeFmhaFwdDecodeMxfp<128> {
       return FMHA_RUN_Q(ShapeQK64, ShapePV64, ShapeOut64, SubgroupLayoutQK64);
 
 #undef FMHA_RUN_Q
+#undef FMHA_RUN_GQA_ONE_MAYBE_BLHD
+#undef FMHA_RUN_GQA_ONE_MODE
 #undef FMHA_RUN_BLHD
-#undef FMHA_RUN_DYNAMIC
+#undef FMHA_RUN_DYNAMIC_MODE
   }
 };
 

@@ -52,8 +52,12 @@ struct FmhaKvDequantParams {
   int* out_pages;
   uint8_t const* scale_k;
   uint8_t const* scale_v;
+  int const* cu_seqlens_kv = nullptr;
+  int const* cu_seqlens_kv_cache = nullptr;
+  int* pages_before = nullptr;
   int batch, heads, length, dim_k, dim_v;
   int rows, page_size, max_pages, pool_rows, source_scale_rows;
+  bool kv_nhd = false;
 };
 
 template <class ElementOut, bool ApplyBlockScale = false>
@@ -78,11 +82,47 @@ inline sycl::event fmha_launch_kv_dequant(sycl::queue& queue, FmhaKvDequantParam
   int const groups_k = (p.dim_k + 31) / 32;
   int const scale_groups_v = p.source_scale_rows / 32;
   int const sequence_rows = p.pages != nullptr ? p.max_pages * p.page_size : p.rows / p.batch;
-  auto event = queue.parallel_for(
-      sycl::nd_range<2>({static_cast<std::size_t>(p.heads),
-                         static_cast<std::size_t>(wg_k + wg_v) * kWorkgroupSize},
-                        {1, kWorkgroupSize}),
-      [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+  bool const power_of_two_page = (p.page_size > 0) && ((p.page_size & (p.page_size - 1)) == 0);
+  int page_shift = 0;
+  for (int s = p.page_size; power_of_two_page && s > 1; s >>= 1) {
+    ++page_shift;
+  }
+  int const page_mask = p.page_size - 1;
+  bool const launch_prefix = p.cu_seqlens_kv != nullptr
+      && !(p.pages != nullptr && p.pool_rows > 0)
+      && p.batch > 1 && p.pages_before != nullptr;
+  sycl::event prefix_event;
+  if (launch_prefix) {
+    // Compute per-request page offsets once so conversion work-items read them in O(1).
+    prefix_event = queue.parallel_for(
+        sycl::nd_range<1>({16}, {16}),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+      auto sg = item.get_sub_group();
+      int const lane = static_cast<int>(sg.get_local_linear_id());
+      int running = 0;
+      for (int base = 0; base < p.batch; base += 16) {
+        int const idx = base + lane;
+        int pages = 0;
+        if (idx < p.batch) {
+          int const li = (p.cu_seqlens_kv[idx + 1] - p.cu_seqlens_kv[idx])
+              + (p.cu_seqlens_kv_cache != nullptr
+                 ? (p.cu_seqlens_kv_cache[idx + 1] - p.cu_seqlens_kv_cache[idx]) : 0);
+          pages = power_of_two_page
+              ? ((li >> page_shift) + int((li & page_mask) != 0))
+              : ((li + p.page_size - 1) / p.page_size);
+        }
+        int const offset = running + sycl::exclusive_scan_over_group(sg, pages, 0, sycl::plus<int>{});
+        if (idx < p.batch) {
+          p.pages_before[idx] = offset;
+        }
+        running = sycl::group_broadcast(sg, offset + pages, 15);
+      }
+    });
+  }
+  auto range = sycl::nd_range<2>({static_cast<std::size_t>(p.heads),
+                                  static_cast<std::size_t>(wg_k + wg_v) * kWorkgroupSize},
+                                 {1, kWorkgroupSize});
+  auto conversion_kernel = [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
     int const head = static_cast<int>(item.get_group(0));
     uint32_t const wg = static_cast<uint32_t>(item.get_group(1));
     bool const is_k = wg < wg_k;
@@ -97,10 +137,41 @@ inline sycl::event fmha_launch_kv_dequant(sycl::queue& queue, FmhaKvDequantParam
     int const dim = is_k ? p.dim_k : p.dim_v;
     int const col = chunk * 16;
     bool const paged = p.pages != nullptr;
+    bool const varlen = p.cu_seqlens_kv != nullptr;
     int const b = p.batch == 1 ? 0 : row / sequence_rows;
     int const local_row = p.batch == 1 ? row : row - b * sequence_rows;
+    int seq_len_b = p.length;
+    int64_t rows_before_batch = 0;
+    int seq_kv_rows = p.pool_rows;
+    if (varlen) {
+      seq_len_b = (p.cu_seqlens_kv[b + 1] - p.cu_seqlens_kv[b])
+          + (p.cu_seqlens_kv_cache != nullptr
+             ? (p.cu_seqlens_kv_cache[b + 1] - p.cu_seqlens_kv_cache[b]) : 0);
+      if (!(paged && p.pool_rows > 0)) {
+        int pages_before = 0;
+        if (p.batch > 1) {
+          if (p.pages_before != nullptr) {
+            pages_before = p.pages_before[b];
+          } else {
+            for (int i = 0; i < b; ++i) {
+              int const li = (p.cu_seqlens_kv[i + 1] - p.cu_seqlens_kv[i])
+                  + (p.cu_seqlens_kv_cache != nullptr
+                     ? (p.cu_seqlens_kv_cache[i + 1] - p.cu_seqlens_kv_cache[i]) : 0);
+              pages_before += power_of_two_page
+                  ? ((li >> page_shift) + int((li & page_mask) != 0))
+                  : ((li + p.page_size - 1) / p.page_size);
+            }
+          }
+        }
+        rows_before_batch = int64_t(pages_before) * p.page_size;
+        int const seq_pages = power_of_two_page
+            ? ((seq_len_b >> page_shift) + int((seq_len_b & page_mask) != 0))
+            : ((seq_len_b + p.page_size - 1) / p.page_size);
+        seq_kv_rows = seq_pages * p.page_size;
+      }
+    }
     int physical_row = local_row;
-    bool const valid = in_bounds && local_row < p.length;
+    bool const valid = in_bounds && local_row < seq_len_b;
     if (paged && valid) {
       int const j = local_row / p.page_size;
       physical_row = p.pages[b * p.max_pages + j] * p.page_size + local_row - j * p.page_size;
@@ -112,11 +183,31 @@ inline sycl::event fmha_launch_kv_dequant(sycl::queue& queue, FmhaKvDequantParam
     auto src = is_k ? p.k : p.v;
     auto dst = is_k ? p.out_k : p.out_v;
     int const src_batch = paged && p.pool_rows > 0 ? 0 : b;
-    std::size_t const src_offset = std::size_t(src_batch) * stride.batch
-        + std::size_t(head) * stride.head + std::size_t(physical_row) * stride.seq + col;
-    std::size_t const dst_offset = paged
-        ? (std::size_t(head) * p.rows + row) * dim + col
-        : ((std::size_t(b) * p.heads + head) * sequence_rows + local_row) * dim + col;
+    std::size_t src_offset;
+    std::size_t dst_offset;
+    bool store_out = in_bounds;
+    if (varlen) {
+      if (p.kv_nhd) {
+        src_offset = std::size_t(rows_before_batch + physical_row) * stride.seq
+            + std::size_t(head) * stride.head + col;
+      } else {
+        src_offset = (std::size_t(rows_before_batch) * p.heads
+            + std::size_t(head) * seq_kv_rows + physical_row) * dim + col;
+      }
+      if (paged) {
+        dst_offset = (std::size_t(head) * p.rows + row) * dim + col;
+      } else {
+        store_out = in_bounds && local_row < seq_kv_rows;
+        dst_offset = (std::size_t(rows_before_batch) * p.heads
+            + std::size_t(head) * seq_kv_rows + local_row) * dim + col;
+      }
+    } else {
+      src_offset = std::size_t(src_batch) * stride.batch
+          + std::size_t(head) * stride.head + std::size_t(physical_row) * stride.seq + col;
+      dst_offset = paged
+          ? (std::size_t(head) * p.rows + row) * dim + col
+          : ((std::size_t(b) * p.heads + head) * sequence_rows + local_row) * dim + col;
+    }
     sycl::uchar16 bytes(0);
     // Keep E8M0 identity (127 -> 1.0f) for padded rows so conversion runs uniformly across lanes.
     uint8_t k_scale_byte = 127;
@@ -125,15 +216,21 @@ inline sycl::event fmha_launch_kv_dequant(sycl::queue& queue, FmhaKvDequantParam
       bytes.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
           sycl::access::decorated::no>(src + src_offset));
       if constexpr (ApplyBlockScale) {
+        int const scale_rows_b = varlen ? ((seq_kv_rows + 63) / 64) * 64 : p.source_scale_rows;
+        int const scale_groups_v_b = varlen ? (scale_rows_b / 32) : scale_groups_v;
         if (is_k) {
           // 16 contiguous elements at a 16-aligned column share one 32-element group.
-          std::size_t const sk_offset =
-              ((std::size_t(src_batch) * p.heads + head) * groups_k + col / 32)
+          std::size_t const sk_offset = varlen
+              ? std::size_t(rows_before_batch) * p.heads * groups_k
+                  + (std::size_t(head) * groups_k + col / 32) * scale_rows_b + physical_row
+              : ((std::size_t(src_batch) * p.heads + head) * groups_k + col / 32)
                   * p.source_scale_rows + physical_row;
           k_scale_byte = p.scale_k[sk_offset];
         } else {
-          std::size_t const sv_offset =
-              ((std::size_t(src_batch) * p.heads + head) * scale_groups_v + physical_row / 32)
+          std::size_t const sv_offset = varlen
+              ? std::size_t(p.heads) * p.dim_v * ((rows_before_batch + 31) / 32)
+                  + (std::size_t(head) * scale_groups_v_b + physical_row / 32) * p.dim_v + col
+              : ((std::size_t(src_batch) * p.heads + head) * scale_groups_v + physical_row / 32)
                   * p.dim_v + col;
           v_scales.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
               sycl::access::decorated::no>(p.scale_v + sv_offset));
@@ -180,12 +277,21 @@ inline sycl::event fmha_launch_kv_dequant(sycl::queue& queue, FmhaKvDequantParam
         }
       }
     }
-    if (in_bounds) {
+    if (store_out) {
       out.store(0, sycl::address_space_cast<sycl::access::address_space::global_space,
           sycl::access::decorated::no>(dst + dst_offset));
     }
+  };
+  auto event = queue.submit([&](sycl::handler& h) {
+    if (launch_prefix && !queue.is_in_order()) {
+      h.depends_on(prefix_event);
+    }
+    h.parallel_for(range, conversion_kernel);
   });
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  if (launch_prefix) {
+    EventManager::getInstance().addEvent(prefix_event);
+  }
   EventManager::getInstance().addEvent(event);
 #endif
   return event;
