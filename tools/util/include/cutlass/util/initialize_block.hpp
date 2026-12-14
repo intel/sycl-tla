@@ -163,22 +163,26 @@ void block_fill_random_uniform_subbyte(Element* block, std::size_t size, uint64_
 /// Helper to initialize a block of device data
 template <class Element, class... Args_t>
 bool initialize_block(Element* block, std::size_t size, uint64_t seed, Args_t&&... args) {
-  static_assert(sizeof...(Args_t) == 0 || sizeof...(Args_t) == 2);
+  static_assert(sizeof...(Args_t) == 0 || sizeof...(Args_t) == 2 || sizeof...(Args_t) == 3);
 
   Element scope_max;
   Element scope_min;
+  int fractional_bits = 0;
 
-  if constexpr ( sizeof...(Args_t) == 2) {
+  if constexpr (sizeof...(Args_t) >= 2) {
     auto tuple_args = std::forward_as_tuple(std::forward<Args_t>(args)...);
     scope_min = Element(std::get<0>(tuple_args));
     scope_max = Element(std::get<1>(tuple_args));
+    if constexpr (sizeof...(Args_t) == 3) {
+      fractional_bits = int(std::get<2>(tuple_args));
+    }
   } else {
     scope_max = max_for_test<Element>;
     scope_min = is_signed_v<Element> ? Element(-scope_max) : Element(1);
   }
 
   if constexpr (cute::sizeof_bits_v<Element> >= 8) {
-    cutlass::reference::device::BlockFillRandomUniform(block, size, seed, scope_max, scope_min, 0);
+    cutlass::reference::device::BlockFillRandomUniform(block, size, seed, scope_max, scope_min, fractional_bits);
   } else {
     detail::block_fill_random_uniform_subbyte(block, size, seed, scope_min, scope_max);
   }

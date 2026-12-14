@@ -125,9 +125,8 @@ struct FmhaFwdExampleRunner {
   using ElementV = typename Traits::ElementV;
   using ElementO = typename Traits::ElementO;
   static constexpr bool QuantizeQ = Traits::QuantizeQ;
-  using ElementQKMMAVerify = cute::conditional_t<(sizeof_bits_v<typename Traits::ElementMma> <= 8), half_t, typename Traits::ElementMma>;
-  using ElementPVMMAVerify = cute::conditional_t<(sizeof_bits_v<ElementV> >= 16), ElementV, ElementQKMMAVerify>;
   using ElementS = typename Traits::ElementS;
+  using ElementMma = typename Traits::ElementMma;
   static constexpr bool FP4Input = sizeof_bits_v<ElementQ> < 8;
   static constexpr bool F8kvF16mma = Traits::F8kvF16mma;
   static constexpr bool PerTensorScale = Traits::PerTensorScale;
@@ -145,10 +144,6 @@ struct FmhaFwdExampleRunner {
   StrideO stride_O;
 
   static constexpr bool BlockScale = Traits::BlockScale;
-  static constexpr bool ConvertQ = (BlockScale && !F8kvF16mma) || PerTensorScale || sizeof_bits_v<ElementQ> <= 8
-                                || !cute::is_same_v<ElementQ, ElementQKMMAVerify>;
-  static constexpr bool ConvertK = BlockScale || F8kvF16mma || PerTensorScale || sizeof_bits_v<ElementK> <= 8;
-  static constexpr bool ConvertV = BlockScale || F8kvF16mma || PerTensorScale || sizeof_bits_v<ElementV> <= 8;
 
   // Whether the selected kernel packs the GQA group into its Q rows (sets the scaleQ layout).
   bool packs_gqa_q = false;
@@ -458,29 +453,16 @@ struct FmhaFwdExampleRunner {
     return data_max / lowp_max * distribution(gen);
   }
 
-  template <typename ElementQRef>
-  static void convert_q_slice(
-      ElementQ const* source,
-      std::size_t source_offset,
-      std::size_t count,
-      ElementQRef* destination,
-      float scalar,
-      [[maybe_unused]] half_t* q_half,
-      [[maybe_unused]] ElementK* q_low) {
-    if constexpr (QuantizeQ) {
-      convert_dtype_slice<ElementQ, half_t>(source, source_offset, count, q_half, 1.0f / scalar);
-      convert_dtype_slice<half_t, ElementK>(q_half, 0, count, q_low);
-      convert_dtype_slice<ElementK, ElementQRef>(q_low, 0, count, destination, scalar);
-    } else {
-      convert_dtype_slice<ElementQ, ElementQRef>(source, source_offset, count, destination, scalar);
-    }
-  }
-
-  // Shared implementation for device and host. verify_on_device selects, at runtime,
-  // whether the QK^T/PV reference GEMMs run on the host (CPU, via cutlass::reference::host::GemmComplex) 
-  // or on the device (via cutlass::reference::device::GemmComplex).
-  bool verify(ProblemShapeType shape, bool is_causal, float softmax_scale,
-              bool blhd_layout, bool verify_on_device = true) {
+  // Computes the FP32 attention reference into block_ref_O: Q/K/V are decoded (and dequantized)
+  // to FP32, both GEMMs accumulate in FP32, softmax is evaluated in FP32 and the output stays FP32.
+  // Only the in-kernel Q quantization of QuantizeQ is modelled, as it changes the operand values;
+  // the kernel's other low-precision steps (P rounding, ElementO output) are not. verify_on_device
+  // selects, at runtime, whether the QK^T/PV reference
+  // GEMMs run on the host (CPU, via cutlass::reference::host::GemmComplex) or on the device
+  // (via cutlass::reference::device::GemmComplex).
+  bool compute_reference(ProblemShapeType shape, bool is_causal, float softmax_scale,
+                         bool blhd_layout, bool verify_on_device,
+                         cutlass::DeviceAllocation<float>& block_ref_O) {
     if constexpr (isVarLen) {
       int max_seq_len_q = shape.seq_len_qo;
       int max_seq_len_kv = shape.seq_len_kv;
@@ -505,20 +487,25 @@ struct FmhaFwdExampleRunner {
       return false;
     }
 
-    using ElementQ_ = std::conditional_t<ConvertQ, ElementQKMMAVerify, ElementQ>;
-    using ElementK_ = std::conditional_t<ConvertK, ElementQKMMAVerify, ElementK>;
-    using ElementV_ = std::conditional_t<ConvertV, ElementPVMMAVerify, ElementV>;
-    static_assert(cute::sizeof_bits_v<ElementQ_> >= 8);
-    static_assert(cute::sizeof_bits_v<ElementK_> >= 8);
-    static_assert(cute::sizeof_bits_v<ElementV_> >= 8);
+    // Per-tensor dequantization scales scale the FP32 QK product (s_q * s_k) and the FP32 output
+    // (s_v); block scales are applied to the FP32 Q/K/V when they are materialized.
+    float qk_alpha = 1.0f;
+    float output_scale = 1.0f;
+    if constexpr (PerTensorScale) {
+      // With QuantizeQ, Q holds real values; scale_q is only the kernel's internal quantization step.
+      qk_alpha = (QuantizeQ ? 1.0f : static_cast<float>(scale_q)) * static_cast<float>(scale_k);
+      output_scale = static_cast<float>(scale_v);
+    } else if constexpr (F8kvF16mma && !BlockScale) {
+      qk_alpha = static_cast<float>(scale_k);
+      output_scale = static_cast<float>(scale_v);
+    }
 
-    cutlass::DeviceAllocation<ElementO> block_ref_O;
     block_ref_O.reset(count_O);
 
     ElementQ* verify_Q = replica_ptr(block_Q, count_Q, verify_replica);
     ElementK* verify_K = replica_ptr(block_K, count_K, verify_replica);
     ElementV* verify_V = replica_ptr(block_V, count_V, verify_replica);
-    std::vector<ElementO> host_ref_O;
+    std::vector<float> host_ref_O;
     if (!verify_on_device) {
       host_ref_O.resize(count_O);
     }
@@ -535,11 +522,9 @@ struct FmhaFwdExampleRunner {
     }
 
     int q_group_size = num_heads_q / num_heads_kv;
-    cutlass::DeviceAllocation<ElementQ_> block_Q_head;
-    cutlass::DeviceAllocation<ElementK_> block_K_head;
-    cutlass::DeviceAllocation<ElementV_> block_V_head;
-    cutlass::DeviceAllocation<half_t> block_Q_half;
-    cutlass::DeviceAllocation<ElementK> block_Q_low;
+    cutlass::DeviceAllocation<float> block_Q_head;
+    cutlass::DeviceAllocation<float> block_K_head;
+    cutlass::DeviceAllocation<float> block_V_head;
 
     // Materialize one batch and one KV head at a time. The K/V workspace is
     // reused by every Q head in the corresponding GQA group.
@@ -582,10 +567,6 @@ struct FmhaFwdExampleRunner {
       block_Q_head.reset(q_head_count);
       block_K_head.reset(kv_head_count);
       block_V_head.reset(v_head_count);
-      if constexpr (QuantizeQ) {
-        block_Q_half.reset(q_head_count);
-        block_Q_low.reset(q_head_count);
-      }
 
       auto physical_row_for_logical = [&](std::size_t logical_row) {
         std::size_t const page_size_ = static_cast<std::size_t>(page_size);
@@ -628,13 +609,6 @@ struct FmhaFwdExampleRunner {
               head_size_vo * scale_groups_v;
         }
 
-        float scalar_k = 1.0f;
-        float scalar_v = 1.0f;
-        if constexpr ((F8kvF16mma && !BlockScale) || PerTensorScale) {
-          scalar_k = static_cast<float>(scale_k);
-          scalar_v = static_cast<float>(scale_v);
-        }
-
         int const num_pages = ceil_div(seq_len_kv_total, page_size);
         for (int page = 0; page < num_pages; ++page) {
           int const physical_page_id = paged_kv_host[
@@ -650,14 +624,14 @@ struct FmhaFwdExampleRunner {
             std::size_t const v_offset = rows_before_batch * num_heads_kv * head_size_vo
                 + static_cast<std::size_t>(kv_head) * physical_kv_rows * head_size_vo
                 + physical_row * head_size_vo;
-            convert_dtype_slice<ElementK, ElementK_>(
+            convert_dtype_slice<ElementK, float>(
                 verify_K, k_offset,
                 static_cast<std::size_t>(current_copy_len) * head_size_qk,
-                block_K_head.get() + logical_row * head_size_qk, scalar_k);
-            convert_dtype_slice<ElementV, ElementV_>(
+                block_K_head.get() + logical_row * head_size_qk);
+            convert_dtype_slice<ElementV, float>(
                 verify_V, v_offset,
                 static_cast<std::size_t>(current_copy_len) * head_size_vo,
-                block_V_head.get() + logical_row * head_size_vo, scalar_v);
+                block_V_head.get() + logical_row * head_size_vo);
           } else {
             for (int row = 0; row < current_copy_len; ++row) {
               std::size_t const source_row = physical_row + row;
@@ -675,12 +649,12 @@ struct FmhaFwdExampleRunner {
                   : static_cast<std::size_t>(b) * get<3>(stride_V)
                   + source_row * get<1>(stride_V)
                   + static_cast<std::size_t>(kv_head) * get<2>(stride_V);
-              convert_dtype_slice<ElementK, ElementK_>(
+              convert_dtype_slice<ElementK, float>(
                   verify_K, k_offset, head_size_qk,
-                  block_K_head.get() + destination_row * head_size_qk, scalar_k);
-              convert_dtype_slice<ElementV, ElementV_>(
+                  block_K_head.get() + destination_row * head_size_qk);
+              convert_dtype_slice<ElementV, float>(
                   verify_V, v_offset, head_size_vo,
-                  block_V_head.get() + destination_row * head_size_vo, scalar_v);
+                  block_V_head.get() + destination_row * head_size_vo);
             }
           }
         }
@@ -713,15 +687,15 @@ struct FmhaFwdExampleRunner {
               });
         }
 
-        ElementK_ const* k_ptr = block_K_head.get();
-        ElementV_ const* v_ptr = block_V_head.get();
-        std::vector<ElementK_> host_K_head;
-        std::vector<ElementV_> host_V_head;
+        float const* k_ptr = block_K_head.get();
+        float const* v_ptr = block_V_head.get();
+        std::vector<float> host_K_head;
+        std::vector<float> host_V_head;
         if (!verify_on_device) {
           host_K_head.resize(kv_head_count);
           host_V_head.resize(v_head_count);
-          compat::memcpy<ElementK_>(host_K_head.data(), block_K_head.get(), host_K_head.size());
-          compat::memcpy<ElementV_>(host_V_head.data(), block_V_head.get(), host_V_head.size());
+          compat::memcpy<float>(host_K_head.data(), block_K_head.get(), host_K_head.size());
+          compat::memcpy<float>(host_V_head.data(), block_V_head.get(), host_V_head.size());
           compat::wait();
           k_ptr = host_K_head.data();
           v_ptr = host_V_head.data();
@@ -730,15 +704,11 @@ struct FmhaFwdExampleRunner {
         for (int q_in_group = 0; q_in_group < q_group_size; ++q_in_group) {
           int const q_head = kv_head * q_group_size + q_in_group;
 
-          float scalar_q = 1.0f;
-          if constexpr (PerTensorScale) {
-            scalar_q = static_cast<float>(scale_q);
-          }
           if (!blhd_layout) {
             std::size_t const q_offset = q_batch_base
                 + static_cast<std::size_t>(q_head) * q_head_count;
-            convert_q_slice(verify_Q, q_offset, q_head_count, block_Q_head.get(), scalar_q,
-                            block_Q_half.get(), block_Q_low.get());
+            convert_dtype_slice<ElementQ, float>(
+                verify_Q, q_offset, q_head_count, block_Q_head.get());
           } else {
             for (int row = 0; row < seq_len_qo; ++row) {
               std::size_t const q_offset = isVarLen
@@ -747,9 +717,9 @@ struct FmhaFwdExampleRunner {
                   : static_cast<std::size_t>(b) * get<3>(stride_Q)
                   + static_cast<std::size_t>(row) * get<0>(stride_Q)
                   + static_cast<std::size_t>(q_head) * get<2>(stride_Q);
-              convert_q_slice(verify_Q, q_offset, head_size_qk,
-                              block_Q_head.get() + static_cast<std::size_t>(row) * head_size_qk,
-                              scalar_q, block_Q_half.get(), block_Q_low.get());
+              convert_dtype_slice<ElementQ, float>(
+                  verify_Q, q_offset, head_size_qk,
+                  block_Q_head.get() + static_cast<std::size_t>(row) * head_size_qk);
             }
           }
 
@@ -789,20 +759,32 @@ struct FmhaFwdExampleRunner {
                 });
           }
 
-          std::vector<ElementQ_> host_Q_head;
+          // QuantizeQ is part of the kernel contract: Q_mma = fp8(fp16(Q / scale_q)), dequantized by scale_q.
+          if constexpr (QuantizeQ && PerTensorScale) {
+            std::vector<float> q_tmp(q_head_count);
+            compat::memcpy<float>(q_tmp.data(), block_Q_head.get(), q_tmp.size());
+            compat::wait();
+            float const sq = static_cast<float>(scale_q);
+            for (float& q : q_tmp) {
+              q = static_cast<float>(static_cast<ElementMma>(cutlass::half_t(q / sq))) * sq;
+            }
+            compat::memcpy<float>(block_Q_head.get(), q_tmp.data(), q_tmp.size());
+            compat::wait();
+          }
+
+          std::vector<float> host_Q_head;
           if (!verify_on_device) {
             host_Q_head.resize(q_head_count);
-            compat::memcpy<ElementQ_>(host_Q_head.data(), block_Q_head.get(), host_Q_head.size());
+            compat::memcpy<float>(host_Q_head.data(), block_Q_head.get(), host_Q_head.size());
             compat::wait();
           }
           std::size_t const offset_o = o_batch_base
               + static_cast<std::size_t>(q_head) * seq_len_qo * head_size_vo;
-          bool const scatter_output = blhd_layout;
-          cutlass::DeviceAllocation<ElementO> block_ref_O_head;
-          std::vector<ElementO> host_ref_O_head;
-          if (verify_on_device && scatter_output) {
+          cutlass::DeviceAllocation<float> block_ref_O_head;
+          std::vector<float> host_ref_O_head;
+          if (verify_on_device && blhd_layout) {
             block_ref_O_head.reset(static_cast<std::size_t>(seq_len_qo) * head_size_vo);
-          } else if (!verify_on_device && scatter_output) {
+          } else if (!verify_on_device && blhd_layout) {
             host_ref_O_head.resize(static_cast<std::size_t>(seq_len_qo) * head_size_vo);
           }
 
@@ -813,7 +795,7 @@ struct FmhaFwdExampleRunner {
 
             // S always ends up on the host: the device path D2H-copies its result here before the
             // (host-only) softmax below; the host path writes it here directly.
-            std::vector<ElementS> host_S(current_q_len * seq_len_kv_total);
+            std::vector<float> host_S(current_q_len * seq_len_kv_total);
 
             if (!verify_on_device) {
               // Q/K for the whole head were already mirrored to host_Q_head/host_K_head above.
@@ -822,9 +804,9 @@ struct FmhaFwdExampleRunner {
               cutlass::TensorRef ref_S(host_S.data(), LayoutQ::packed({current_q_len, seq_len_kv_total}));
 
               // GEMM 1: S = Q_chunk * K^T (computed on host)
-              cutlass::reference::host::GemmComplex({current_q_len, seq_len_kv_total, head_size_qk}, 1.f, ref_Q,
+              cutlass::reference::host::GemmComplex({current_q_len, seq_len_kv_total, head_size_qk}, qk_alpha, ref_Q,
                                                       cutlass::ComplexTransform::kNone, ref_K, cutlass::ComplexTransform::kNone,
-                                                      0.f, ref_S, ref_S, ElementS(0),
+                                                      0.f, ref_S, ref_S, 0.f,
                                                       1,                               // batch_count
                                                       current_q_len * head_size_qk,    // batch_stride_Q
                                                       seq_len_kv_total * head_size_qk, // batch_stride_K
@@ -832,7 +814,7 @@ struct FmhaFwdExampleRunner {
                                                       current_q_len * seq_len_kv_total // batch_stride_S
               );
             } else {
-              cutlass::DeviceAllocation<ElementS> block_S;
+              cutlass::DeviceAllocation<float> block_S;
               block_S.reset(current_q_len * seq_len_kv_total);
 
               cutlass::TensorRef ref_Q(block_Q_head.get() + q_start * head_size_qk, LayoutQ::packed({current_q_len, head_size_qk}));
@@ -840,9 +822,9 @@ struct FmhaFwdExampleRunner {
               cutlass::TensorRef ref_S(block_S.get(), LayoutQ::packed({current_q_len, seq_len_kv_total}));
 
               // GEMM 1: S = Q_chunk * K^T
-              cutlass::reference::device::GemmComplex({current_q_len, seq_len_kv_total, head_size_qk}, 1.f, ref_Q,
+              cutlass::reference::device::GemmComplex({current_q_len, seq_len_kv_total, head_size_qk}, qk_alpha, ref_Q,
                                                       cutlass::ComplexTransform::kNone, ref_K, cutlass::ComplexTransform::kNone,
-                                                      0.f, ref_S, ref_S, ElementS{0},
+                                                      0.f, ref_S, ref_S, 0.f,
                                                       1,                               // batch_count
                                                       current_q_len * head_size_qk,    // batch_stride_Q
                                                       seq_len_kv_total * head_size_qk, // batch_stride_K
@@ -851,7 +833,7 @@ struct FmhaFwdExampleRunner {
               );
 
               compat::wait();
-              compat::memcpy<ElementS>(host_S.data(), block_S.get(), host_S.size());
+              compat::memcpy<float>(host_S.data(), block_S.get(), host_S.size());
 
               // delete this memory as it is no longer needed
               block_S.reset();
@@ -866,13 +848,13 @@ struct FmhaFwdExampleRunner {
                 int global_row = row + q_start; // Use global row index for masking check
                 for (int col = seq_len_kv_cache; col < seq_len_kv_total; col++) {
                     if ((col - seq_len_kv_cache - full_tile_offset) > (global_row - discard_seq_coord))
-                      host_S[col + row * seq_len_kv_total] = ElementS{-INFINITY};
+                      host_S[col + row * seq_len_kv_total] = -INFINITY;
                 }
               }
             }
 
             // compute max element per row of S
-            std::vector<ElementS> max_vec(current_q_len, ElementS{-INFINITY});
+            std::vector<float> max_vec(current_q_len, -INFINITY);
             for (int row = 0; row < current_q_len; row++) {
               int idx = row * seq_len_kv_total;
               int max_idx = row;
@@ -883,54 +865,34 @@ struct FmhaFwdExampleRunner {
               }
             }
 
-            // compute exp of S
+            // Softmax in FP32: P = exp((S - row_max) * softmax_scale) / row_sum, computed in place
+            // in host_S. Rows discarded by the causal mask, or fully masked, output zeros.
             for (int row = 0; row < current_q_len; row++) {
-              int idx = row * seq_len_kv_total;
-              int max_idx = row;
-              for (int col = 0; col < seq_len_kv_total; col++, idx++) {
-                host_S[idx] = expf((host_S[idx] - max_vec[max_idx]) * softmax_scale);
+              int const global_row = row + q_start;
+              float* const p_row = host_S.data() + static_cast<std::size_t>(row) * seq_len_kv_total;
+              if ((is_causal && global_row < discard_seq_coord) || max_vec[row] == -INFINITY) {
+                std::fill_n(p_row, seq_len_kv_total, 0.f);
+                continue;
+              }
+              float sum = 0.f;
+              for (int col = 0; col < seq_len_kv_total; col++) {
+                p_row[col] = expf((p_row[col] - max_vec[row]) * softmax_scale);
+                sum += p_row[col];
+              }
+              for (int col = 0; col < seq_len_kv_total; col++) {
+                p_row[col] /= sum;
               }
             }
 
-            // compute sum per row of S
-            std::vector<ElementS> sum_vec(current_q_len, ElementS{0});
-            for (int row = 0; row < current_q_len; row++) {
-              int idx = row * seq_len_kv_total;
-              int sum_idx = row;
-              for (int col = 0; col < seq_len_kv_total; col++, idx++) {
-                sum_vec[sum_idx] += host_S[idx];
-              }
-
-              // scale each row with the sum to compute softmax
-              idx = row * seq_len_kv_total;
-              sum_idx = row;
-              for (int col = 0; col < seq_len_kv_total; col++, idx++) {
-                int global_row = row + q_start;
-                if(is_causal && global_row < discard_seq_coord) {
-                  host_S[idx] = 0;
-                } else {
-                  host_S[idx] /= sum_vec[sum_idx];
-                }
-              }
-            }
-
-            std::vector<ElementV_> host_P(host_S.size());
-            for (int p = 0; p < host_P.size(); p++)
-              host_P[p] = static_cast<ElementV_>(host_S[p]);
-
+            // GEMM 2: O = s_v * (P_chunk * V), written as FP32 into the reference output.
             if (!verify_on_device) {
-              cutlass::TensorRef ref_P(host_P.data(), LayoutQ::packed({current_q_len, seq_len_kv_total}));
+              float* ref_output = blhd_layout
+                ? host_ref_O_head.data() + q_start * head_size_vo
+                : host_ref_O.data() + offset_o + q_start * head_size_vo;
+              cutlass::TensorRef ref_P(host_S.data(), LayoutQ::packed({current_q_len, seq_len_kv_total}));
               cutlass::TensorRef ref_V(host_V_head.data(), LayoutV::packed({seq_len_kv_total, head_size_vo}));
-              // Write GEMM 2's result (ElementS-accumulated, ElementD-converted) directly into
-              // host_ref_O -- GemmComplexMkl's ElementD/ElementC template params are independent
-              // of its ComputeType, so no separate host_acc + cast loop is needed.
-                ElementO* ref_output = scatter_output
-                  ? host_ref_O_head.data() + q_start * head_size_vo
-                  : host_ref_O.data() + offset_o + q_start * head_size_vo;
-                cutlass::TensorRef ref_out(ref_output, LayoutO::packed({current_q_len, head_size_vo}));
-
-              // GEMM 2: O = P_chunk * V (computed on host)
-              cutlass::reference::host::GemmComplex({current_q_len, head_size_vo, seq_len_kv_total}, ElementS{1}, ref_P,
+              cutlass::TensorRef ref_out(ref_output, LayoutO::packed({current_q_len, head_size_vo}));
+              cutlass::reference::host::GemmComplex({current_q_len, head_size_vo, seq_len_kv_total}, output_scale, ref_P,
                                                       cutlass::ComplexTransform::kNone, ref_V, cutlass::ComplexTransform::kNone,
                                                       ElementS{0}, ref_out, ref_out, ElementS{0},
                                                       1,                               // batch_count
@@ -940,23 +902,16 @@ struct FmhaFwdExampleRunner {
                                                       current_q_len * head_size_vo     // batch_stride_O
               );
             } else {
-              cutlass::DeviceAllocation<ElementV_> block_P;
-              block_P.reset(host_P.size());
-              compat::memcpy<ElementV_>(block_P.get(), host_P.data(), host_P.size());
-
+              float* ref_output = blhd_layout
+                ? block_ref_O_head.get() + q_start * head_size_vo
+                : block_ref_O.get() + offset_o + q_start * head_size_vo;
+              cutlass::DeviceAllocation<float> block_P;
+              block_P.reset(host_S.size());
+              compat::memcpy<float>(block_P.get(), host_S.data(), host_S.size());
               cutlass::TensorRef ref_P(block_P.get(), LayoutQ::packed({current_q_len, seq_len_kv_total}));
               cutlass::TensorRef ref_V(v_ptr, LayoutV::packed({seq_len_kv_total, head_size_vo}));
-              // Write GEMM 2's result directly into block_ref_O -- GemmComplex's ElementD/ElementC
-              // template params are independent of its ComputeType, so it can convert
-              // ElementS-accumulated results straight to ElementO on the device with no
-              // intermediate D2H/H2D bounce or host-side cast loop.
-                ElementO* ref_output = scatter_output
-                  ? block_ref_O_head.get() + q_start * head_size_vo
-                  : block_ref_O.get() + offset_o + q_start * head_size_vo;
-                cutlass::TensorRef ref_out(ref_output, LayoutO::packed({current_q_len, head_size_vo}));
-
-              // GEMM 2: O = P_chunk * V
-              cutlass::reference::device::GemmComplex({current_q_len, head_size_vo, seq_len_kv_total}, ElementS{1}, ref_P,
+              cutlass::TensorRef ref_out(ref_output, LayoutO::packed({current_q_len, head_size_vo}));
+              cutlass::reference::device::GemmComplex({current_q_len, head_size_vo, seq_len_kv_total}, output_scale, ref_P,
                                                       cutlass::ComplexTransform::kNone, ref_V, cutlass::ComplexTransform::kNone,
                                                       ElementS{0}, ref_out, ref_out, ElementS{0},
                                                       1,                               // batch_count
@@ -965,13 +920,11 @@ struct FmhaFwdExampleRunner {
                                                       current_q_len * head_size_vo,    // batch_stride_O
                                                       current_q_len * head_size_vo     // batch_stride_O
               );
-
               compat::wait();
-              block_P.reset();
             }
           }
 
-          if (scatter_output) {
+          if (blhd_layout) {
             for (int row = 0; row < seq_len_qo; ++row) {
               std::size_t const o_offset = isVarLen
                   ? o_batch_base + static_cast<std::size_t>(row) * num_heads_q * head_size_vo
@@ -980,7 +933,7 @@ struct FmhaFwdExampleRunner {
                   + static_cast<std::size_t>(row) * get<0>(stride_O)
                   + static_cast<std::size_t>(q_head) * get<2>(stride_O);
               if (verify_on_device) {
-                compat::memcpy<ElementO>(block_ref_O.get() + o_offset,
+                compat::memcpy<float>(block_ref_O.get() + o_offset,
                     block_ref_O_head.get() + static_cast<std::size_t>(row) * head_size_vo,
                     head_size_vo);
               } else {
@@ -995,24 +948,62 @@ struct FmhaFwdExampleRunner {
 
     if (!verify_on_device) {
       // Copy the fully-computed host reference output to device memory once, then compare on the device below.
-      compat::memcpy<ElementO>(block_ref_O.get(), host_ref_O.data(), host_ref_O.size());
+      compat::memcpy<float>(block_ref_O.get(), host_ref_O.data(), host_ref_O.size());
     }
     compat::wait();
+    return true;
+  }
 
-    // Check if output from CUTLASS kernel and reference kernel are equal or not
-    // Tolerance selection based on input data type precision:
-    // - FP4 (E2M1): 1 mantissa bit gives ~50% worst-case relative precision (2^-1).
-    //   Flash attention compounds errors through QK GEMM -> softmax -> PV GEMM.
-    //   Empirically observed errors are ~10-12%, a few outlier elements may still hit up to ~50% relative error.
-    //   so 0.5 provides reasonable margin for FP4 inputs.
-    // - FP8/FP16/BF16: Higher precision formats use tighter 0.05 tolerance.
-    ElementO tolerance = FP4Input ? ElementO{0.5} : ElementO{0.05};
+  // Verifies the kernel output against the FP32 reference. The kernel's ElementO output is
+  // converted to FP32 (exactly) for the comparison.
+  bool verify(ProblemShapeType shape, bool is_causal, float softmax_scale,
+              bool blhd_layout, bool verify_on_device = true) {
+    cutlass::DeviceAllocation<float> block_ref_O;
+    if (!compute_reference(shape, is_causal, softmax_scale, blhd_layout, verify_on_device, block_ref_O)) {
+      return false;
+    }
     // With cache-busting replicas enabled, compare against the replica the last launch wrote to.
-    bool passed = cutlass::reference::device::BlockCompareRelativelyEqual(block_ref_O.get(),
-                                                                          replica_ptr(block_O, count_O, verify_replica),
-                                                                          count_O, tolerance, tolerance);
+    cutlass::DeviceAllocation<float> block_kernel_O(count_O);
+    convert_dtype_slice<ElementO, float>(replica_ptr(block_O, count_O, verify_replica), 0, count_O,
+                                         block_kernel_O.get());
 
-    return passed;
+    // vLLM-style check |out - ref| <= atol * s_v + rtol * |ref|. atol bounds near-zero outputs: FP4 keeps
+    // its old 0.5 * 0.5 floor; an 8-bit MMA rounds P to 3 mantissa bits (vLLM FP8 atol 0.02-0.06);
+    // 16-bit MMA paths use the vLLM bf16 level (0.015, scaled by the U[-1,1] V std 1/sqrt(3)).
+    // The P rounding error scales with the per-tensor V descale s_v, so atol is in descaled units.
+    float const output_scale =
+        (PerTensorScale || (F8kvF16mma && !BlockScale)) ? static_cast<float>(scale_v) : 1.0f;
+    float const rtol = FP4Input ? 0.5f : 0.05f;
+    float const atol = output_scale * (FP4Input ? 0.25f : (sizeof_bits_v<ElementMma> <= 8 ? 0.04f : 0.01f));
+    std::vector<float> ref(count_O), out(count_O);
+    compat::memcpy<float>(ref.data(), block_ref_O.get(), count_O);
+    compat::memcpy<float>(out.data(), block_kernel_O.get(), count_O);
+    compat::wait();
+    std::size_t mismatches = 0;
+    float max_abs_diff = 0.f;
+    for (std::size_t i = 0; i < count_O; ++i) {
+      float const diff = std::fabs(out[i] - ref[i]);
+      max_abs_diff = std::isnan(diff) ? INFINITY : std::max(max_abs_diff, diff);
+      if (!(diff <= atol + rtol * std::fabs(ref[i]))) {
+        if (mismatches < 10) {
+          std::cerr << "[" << i << "]: " << ref[i] << " vs " << out[i] << std::endl;
+        }
+        ++mismatches;
+      }
+    }
+    std::cout << "Max abs diff " << max_abs_diff << ", mismatches " << mismatches << "/" << count_O
+              << " (atol " << atol << ", rtol " << rtol << ")" << std::endl;
+    return mismatches == 0;
+  }
+
+  template <class Element>
+  void initialize_attention_input(
+      cutlass::DeviceAllocation<Element>& block, uint64_t seed) {
+    if constexpr (cute::sizeof_bits_v<Element> >= 8) {
+      initialize_block(block, seed, Element(-1), Element(1), -1);
+    } else {
+      initialize_block(block, seed);
+    }
   }
 
   template <class Element>
@@ -1199,9 +1190,9 @@ struct FmhaFwdExampleRunner {
       args.kv_pool_rows = page_pool_rows;
     }
 
-    initialize_block(block_Q, seed + 2023);
-    initialize_block(block_K, seed + 2022);
-    initialize_block(block_V, seed + 2021);
+    initialize_attention_input(block_Q, seed + 2023);
+    initialize_attention_input(block_K, seed + 2022);
+    initialize_attention_input(block_V, seed + 2021);
 
     if constexpr (isVarLen) {
       device_cumulative_seqlen_q.reset(cumulative_seqlen_q.size());
@@ -1215,17 +1206,26 @@ struct FmhaFwdExampleRunner {
       args.cu_seqlens_kv_cache = device_cumulative_seqlen_kv_cache.get();
     }
 
-    if constexpr (F8kvF16mma && !BlockScale) {
-      scale_k = ElementScale(make_dequantization_scale<ElementK, ElementQKMMAVerify>());
-      scale_v = ElementScale(make_dequantization_scale<ElementV, ElementPVMMAVerify>());
+    // E4M3 K/V per-tensor scales are a fixed 2: reproducible, and not 1 so a dropped descale fails.
+    constexpr bool kFixedScale = cute::is_same_v<ElementK, cutlass::float_e4m3_t>;
+    if constexpr (F8kvF16mma && !BlockScale && kFixedScale) {
+      scale_k = ElementScale(2);
+      scale_v = ElementScale(2);
+    } else if constexpr (F8kvF16mma && !BlockScale) {
+      scale_k = ElementScale(make_dequantization_scale<ElementK, half_t>());
+      scale_v = ElementScale(make_dequantization_scale<ElementV, half_t>());
+    } else if constexpr (PerTensorScale && kFixedScale) {
+      scale_q = ElementScale(2);
+      scale_k = ElementScale(2);
+      scale_v = ElementScale(2);
     } else if constexpr (PerTensorScale) {
       if constexpr (QuantizeQ) {
         scale_q = ElementScale(make_quantization_scale<ElementQ, ElementK>());
       } else {
-        scale_q = ElementScale(make_dequantization_scale<ElementQ, ElementQKMMAVerify>());
+        scale_q = ElementScale(make_dequantization_scale<ElementQ, half_t>());
       }
-      scale_k = ElementScale(make_dequantization_scale<ElementK, ElementQKMMAVerify>());
-      scale_v = ElementScale(make_dequantization_scale<ElementV, ElementPVMMAVerify>());
+      scale_k = ElementScale(make_dequantization_scale<ElementK, half_t>());
+      scale_v = ElementScale(make_dequantization_scale<ElementV, half_t>());
     } else if constexpr (BlockScale) {
       auto scale_q = cute::ceil_div(head_size_qk, GROUP_SIZE);
 

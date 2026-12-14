@@ -32,6 +32,7 @@
 // initialize_block fills a device buffer through BlockForEach. Every element must be written,
 // including in a buffer smaller than one work-group (128 elements).
 
+#include <cmath>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -68,4 +69,20 @@ TEST(InitializeBlock, fills_every_element_float) {
 
 TEST(InitializeBlock, fills_every_element_bfloat16) {
   for (size_t n : kSizes) expect_every_element_filled<cutlass::bfloat16_t>(n);
+}
+
+TEST(InitializeBlock, generates_fractional_values) {
+  constexpr size_t kSize = 1000;
+  std::vector<float> host(kSize);
+  cutlass::DeviceAllocation<float> block(kSize);
+  cutlass::initialize_block(block, /*seed=*/2026, -1.0f, 1.0f, /*fractional_bits=*/-1);
+  block.copy_to_host(host.data(), host.size());
+
+  bool found_fractional = false;
+  for (float value : host) {
+    EXPECT_GE(value, -1.0f);
+    EXPECT_LE(value, 1.0f);
+    found_fractional |= value != std::trunc(value);
+  }
+  EXPECT_TRUE(found_fractional);
 }
