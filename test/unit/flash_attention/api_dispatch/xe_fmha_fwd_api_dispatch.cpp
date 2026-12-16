@@ -35,6 +35,7 @@
            configurations are stand-ins, so no attention kernel is compiled.
 */
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -50,6 +51,7 @@
 #include "flash_attention_v2/device/decode/mha_fwd_decode_mixed_precision.hpp"
 #include "flash_attention_v2/device/decode/mha_fwd_decode_varlen.hpp"
 #include "flash_attention_v2/device/prefill/mha_fwd_prefill_varlen.hpp"
+#include "flash_attention_v2/utils/mha_xe35_zebin_patch.hpp"
 #include "06_xe_fmha_fwd_dispatch.hpp"
 
 namespace {
@@ -192,6 +194,33 @@ class PageDivisionKernel;
 #define FMHA_TEST_SUB_GROUP_16 [[sycl::reqd_sub_group_size(16)]]
 #else
 #define FMHA_TEST_SUB_GROUP_16
+#endif
+
+#if INTEL_TARGET_XE35
+TEST(XE_FMHA_Fwd_Api, xe35_emvec_requires_all_consumers) {
+  constexpr size_t kStepBytes = 6 * 16;
+  std::array<detail::Xe35EmvecStep, 64> steps{};
+  std::vector<uint8_t> text(steps.size() * kStepBytes);
+  for (size_t step = 0; step < steps.size(); ++step) {
+    auto* inst = text.data() + step * kStepBytes;
+    detail::xe35_write_inst16(inst, 0,  0xcd0602a88014115bULL, 0x4805f9170a0acb04ULL);
+    detail::xe35_write_inst16(inst, 16, 0xcd0502a080101138ULL, 0x33010cd04ULL);
+    detail::xe35_write_inst16(inst, 32, 0xce0502a080100038ULL, 0x33010ce04ULL);
+    detail::xe35_write_inst16(inst, 48, 0x48060a908014a061ULL, 0x30010cd04ULL);
+    uint64_t const subreg = (step & 1) << 51;
+    detail::xe35_write_inst16(inst, 64, 0x4a0709c080100061ULL | subreg, 0x300204804ULL);
+    detail::xe35_write_inst16(inst, 80, 0x4a0709c280101961ULL | subreg, 0x300204904ULL);
+  }
+  auto const offsets = detail::xe35_collect_isa_offsets(text.data(), text.size());
+  auto matches = [&] { return detail::xe35_match_emvec(text.data(), text.size(), offsets, steps); };
+  ASSERT_TRUE(matches());
+  auto* last = text.data() + text.size() - kStepBytes;
+  detail::xe35_write_hi(last, 32, 0x33010cd04ULL);
+  EXPECT_FALSE(matches());
+  detail::xe35_write_hi(last, 32, 0x33010ce04ULL);
+  detail::xe35_write_hi(last, 48, 0x30010ce04ULL);
+  EXPECT_FALSE(matches());
+}
 #endif
 
 TEST(XE_FMHA_Fwd_Api, dispatch_parts_runs_the_part_of_the_selected_format) {

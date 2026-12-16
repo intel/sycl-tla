@@ -44,6 +44,7 @@
 #include "cute/util/sycl_vec.hpp"
 #include "utils/mha_varlen.hpp"
 #include "utils/mha_pair_mask.hpp"
+#include "utils/mha_xe35_fp8_q16_isa.hpp"
 #include "utils/mha_port.hpp"
 
 namespace MHA_NAMESPACE {
@@ -505,15 +506,33 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
 
   static constexpr bool kIsDecodeTile = (ATOM_K > 1) || (Stages == 1 && BLK_Q < 64);
 
-  // For single-stage BF16 hdim128 decode on 8-way ReduceK (BLK_K >= 128, SG_Q == 8) and
-  // 32-SG Q64 tiles, reducing row sums horizontally inside the mainloop
+  // Xe3p hdim128 native-exp2 FP8 (E4M3/E5M2) Q16xK64 prefill fast path (contiguous and paged KV,
+  // causal and non-causal): SIMD32 bmax, dual-ring 1-GRF F-E-B native exp2 -> FP8 pipeline,
+  // and 2-acc XMX row sum from mha_xe35_fp8_q16_isa.hpp.
+  static constexpr bool kUseXe35Fp8Q16K64 =
+      (INTEL_TARGET_XE35 != 0)
+      && !BlockScale
+      && !StreamQ
+      && !BlhdGqa
+      && !AlignedHeadWindow
+      && !FastExp
+      && (is_same_v<typename TensorQ::element_type, cutlass::float_e4m3_t>
+          || is_same_v<typename TensorQ::element_type, cutlass::float_e5m2_t>)
+      && is_same_v<typename TensorK::element_type, typename TensorQ::element_type>
+      && is_same_v<typename TensorV::element_type, typename TensorQ::element_type>
+      && SG_Q == 16 && SG_K == 64 && BLK_K == 64
+      && kMaxHeadSizeQK == 128;
+
+  // For single-stage BF16 hdim128 decode on 8-way ReduceK (BLK_K >= 128, SG_Q == 8),
+  // 32-SG Q64 tiles, and Xe3p FP8 Q16xK64 prefill, reduce row sums horizontally in the mainloop.
   static constexpr bool kFullSumInMainloop =
-      SG_Q == 8 && !PerTensorScale && !BlockScale
-      && kMaxHeadSizeQK == 128
-      && ((kIsDecodeTile && !F8kvF16mma
-           && sizeof_bits_v<typename TensorK::element_type> == 16
-           && (BLK_K >= 128 || BLK_Q >= 64))
-          || (F8kvF16mma && BLK_K >= 256 && (BLK_Q == 8 || BLK_Q == 16)));
+      kUseXe35Fp8Q16K64
+      || (SG_Q == 8 && !PerTensorScale && !BlockScale
+          && kMaxHeadSizeQK == 128
+          && ((kIsDecodeTile && !F8kvF16mma
+               && sizeof_bits_v<typename TensorK::element_type> == 16
+               && (BLK_K >= 128 || BLK_Q >= 64))
+              || (F8kvF16mma && BLK_K >= 256 && (BLK_Q == 8 || BLK_Q == 16))));
   using FragSPartialRow = conditional_t<
       kFullSumInMainloop,
       FragSRow,
@@ -2175,6 +2194,9 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
         qk_scale = broadcast_qk_scale;
       }
 
+      constexpr bool kDoubleBufV16 = kUseXe35Fp8Q16K64 && preload_v && VTiles == 2
+          && !kDeferPreloadVReorder && !kStreamF8V && !BlockScale && !kSoftwareMaskV;
+
       if constexpr (preload_v) {
         clamp_tail_v_payload(prepared_v[0]);
         copy(copy_v, prepared_v[0], tVrV);
@@ -2183,10 +2205,10 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
           if constexpr (kSoftwareMaskV && IsMaskedBlock) reorder_v(K, 0);
           else if constexpr (!kStreamF8V) fmha_reorder_operand<kShareVOperand>(tVrV, tArV);
         }
+        if constexpr (kDoubleBufV16) {
+          detail::xe35_sw_fence();
+        }
       }
-
-      /* Compute row-wise maxima for this block */
-      auto tS_bmax = reduce<1, ReduceMode::Full, /*EnableFast64Rows=*/!CausalMask>(tSrS, sycl::maximum<void>{});
 
       // Packed BLHD (BlhdGqa) enables unconditional rescale for 16-bit K and fp16-MMA fp8 KV;
       // bf16 Q + fp8 KV on bf16 MMA keeps conditional rescale (slower for 16-row GQA 16 tiles).
@@ -2202,77 +2224,162 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
 
       FragARow rescale;
       uint32_t subgroup_needs_rescale = 0;
-      CUTLASS_PRAGMA_UNROLL
-      for (int i = 0; i < tA_max.size(); i++) {
-        ElementS new_max = sycl::max(tA_max(i), qk_scale * tS_bmax(i));
-        if constexpr (!kUnconditionalRescale) {
-          subgroup_needs_rescale |= subgroup_any_less(tA_max(i), new_max);
-        }
-        rescale(i) = sycl::native::exp2(tA_max(i) - new_max);
-        tA_max(i) = new_max;
-      }
 
-      /* Scale S and subtract maxima, then exponentiate. */
-      if constexpr (FastExp) {
-        static_assert(cutlass::sizeof_bits<ElementQ>::value == 8,
-                      "fast_exp is instantiated only for fp8 QKV formats");
-        ElementS const qk_scale_schraudolph = qk_scale * ElementS(8388608.0f);
-        FragARow tA_max_schraudolph;
-        CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < tA_max_schraudolph.size(); i++)
-          tA_max_schraudolph(i) = tA_max(i) * ElementS(8388608.0f) - ElementS(1064866805.0f);
-        CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < tSrS.size(); i++)
-          tSrS(i) = qk_scale_schraudolph * tSrS(i) - broadcast<0>(tA_max_schraudolph, tSrS, i);
-        CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < tSrS.size(); i++)
-          tSrS(i) = ElementS(schraudolph_saturating_bits(float(tSrS(i))));
-      } else
-      {
-        CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < tSrS.size(); i++)
-          tSrS(i) = qk_scale * tSrS(i) - broadcast<0>(tA_max, tSrS, i);
-        CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < tSrS.size(); i++)
-          tSrS(i) = sycl::native::exp2(tSrS(i));
-      }
+      cute::conditional_t<kDoubleBufV16, decltype(tVrV), cute::tuple<>> tVrV_1;
+      auto tArV_1 = [&]() {
+        if constexpr (kDoubleBufV16) {
+          return fmha_make_mma_operand<kShareVOperand>(
+              tVrV_1, thr_mma_pv.partition_sg_fragment_B(gV_split(_,_,0,0)));
+        } else {
+          return cute::tuple<>{};
+        }
+      }();
 
       auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
       constexpr int kSumSize = decltype(tA_sum.size())::value;
       constexpr bool kSumDivVT = !kFullSumInMainloop && (kSumSize % VTiles == 0);
       constexpr int kSumPerVT = kSumDivVT ? (kSumSize / VTiles) : 0;
 
+      auto preload_next_k = [&]() {
+        if constexpr (preload_k_op && !kPreloadF8KEarly) {
+          if (!stagger_k && (!IsMaskedBlock || K + 1 < sg_blk_k1)) {
+            copy(copy_k, prepared_k[0], tKrK);
+            prepared_k[0] += k_seq_delta(next_tile_info.physical_row_delta);
+          }
+        }
+      };
+
+      // Online softmax, P pack, row sum, and next-K preload.
+      // Returns vertical partial sums only when !kFullSumInMainloop (used per VTile if kSumDivVT).
       [[maybe_unused]] auto tS_partial_sum = [&]() {
-        if constexpr (kFullSumInMainloop) {
-          auto tS_sum = reduce<1, ReduceMode::Full, /*EnableFast64Rows=*/!CausalMask>(tSrS, sycl::plus<void>{});
-          CUTLASS_PRAGMA_UNROLL
-          for (int i = 0; i < kSumSize; i++) {
-            tA_sum(i) = tA_sum(i) * rescale(i) + tS_sum(i);
+        if constexpr (kUseXe35Fp8Q16K64) {
+          using KDVec = typename remove_extent<typename TiledMMAQK::MMA_Op::DRegisters>::type;
+          using VAVec = typename remove_extent<typename TiledMMAPV::MMA_Op::ARegisters>::type;
+          static_assert(size<1>(tSrS.shape()) == 2 && size<2>(tSrS.shape()) == 4,
+                        "Xe35 FP8 Q16xK64 expects 2x4 score atoms (16x64)");
+          static_assert(size<1>(tArP.shape()) == 2 && size<2>(tArP.shape()) == 2,
+                        "Xe35 FP8 Q16xK64 expects 2x2 P atoms (16x64)");
+          static_assert(decltype(tA_max.size())::value == 1 && decltype(tA_sum.size())::value == 1,
+                        "Xe35 FP8 Q16xK64 expects 16 rows = 1 subgroup vector");
+          static_assert(sizeof(KDVec) == 8 * sizeof(float) && sizeof(VAVec) == 16,
+                        "Xe35 FP8 Q16xK64 expects 8x16 FP32 D-reg and 8x32 FP8 A-reg");
+
+          constexpr bool kIsE4M3 = is_same_v<ElementQ, cutlass::float_e4m3_t>;
+          auto const& s00 = recast<KDVec const>(tSrS(_, Int<0>{}, Int<0>{}))[0];
+          auto const& s01 = recast<KDVec const>(tSrS(_, Int<0>{}, Int<1>{}))[0];
+          auto const& s02 = recast<KDVec const>(tSrS(_, Int<0>{}, Int<2>{}))[0];
+          auto const& s03 = recast<KDVec const>(tSrS(_, Int<0>{}, Int<3>{}))[0];
+          auto const& s10 = recast<KDVec const>(tSrS(_, Int<1>{}, Int<0>{}))[0];
+          auto const& s11 = recast<KDVec const>(tSrS(_, Int<1>{}, Int<1>{}))[0];
+          auto const& s12 = recast<KDVec const>(tSrS(_, Int<1>{}, Int<2>{}))[0];
+          auto const& s13 = recast<KDVec const>(tSrS(_, Int<1>{}, Int<3>{}))[0];
+          auto& p00 = recast<VAVec>(tArP(_, Int<0>{}, Int<0>{}))[0];
+          auto& p10 = recast<VAVec>(tArP(_, Int<1>{}, Int<0>{}))[0];
+          auto& p01 = recast<VAVec>(tArP(_, Int<0>{}, Int<1>{}))[0];
+          auto& p11 = recast<VAVec>(tArP(_, Int<1>{}, Int<1>{}))[0];
+
+          float bm = 0.0f;
+          detail::bmax_16x64_q16(s00, s01, s02, s03, s10, s11, s12, s13, bm);
+          constexpr ElementS kPeakLog2 = 5.0f;
+          constexpr ElementS kWindowLog2 = 3.5f;
+          constexpr ElementS kRecenterLog2 = 2.0f;
+          constexpr ElementS kMaxShift = 32.0f;
+          ElementS const tile_ref = qk_scale * ElementS(bm) - kPeakLog2;
+          ElementS const old_ref = tA_max(0);
+          ElementS const min_ref = tA_sum(0) < 0x1p32f ? old_ref - kMaxShift : old_ref;
+          ElementS const delta = tile_ref - old_ref;
+          ElementS const target = tile_ref - sycl::copysign(kRecenterLog2, delta);
+          ElementS const new_ref = sycl::fabs(delta) > kWindowLog2 ? sycl::max(min_ref, target) : old_ref;
+          ElementS const shift = old_ref - new_ref;
+          if constexpr (!kUnconditionalRescale) {
+            subgroup_needs_rescale = subgroup_any_less(0.0f, sycl::fabs(shift));
+          }
+          rescale(0) = sycl::native::exp2(shift);
+          tA_max(0) = new_ref;
+          preload_next_k();
+          detail::xe35_sw_fence();
+
+          float const nmx = -float(new_ref);
+          float const sc_f = float(qk_scale);
+          detail::feb_ring32_exp_cvt_fp8<kIsE4M3>(s00, s01, s10, s11, p00, p10, sc_f, nmx);
+          detail::feb_ring32_exp_cvt_fp8<kIsE4M3>(s02, s03, s12, s13, p01, p11, sc_f, nmx);
+          float bsum = 0.0f;
+          detail::dpas_fp8_rowsum_16x64<kIsE4M3>(p00, p10, p01, p11, bsum);
+          tA_sum(0) = tA_sum(0) * rescale(0) + ElementS(bsum);
+
+          if constexpr (kDoubleBufV16) {
+            clamp_tail_v_payload(prepared_v[1]);
+            copy(copy_v, prepared_v[1], tVrV_1);
+            prepared_v[1] += v_seq_delta(tile_info.physical_row_delta);
+            fmha_reorder_operand<kShareVOperand>(tVrV_1, tArV_1);
+            detail::xe35_sw_fence();
           }
           return int{0};
         } else {
-          auto partial = reduce<1, ReduceMode::Vertical>(tSrS, sycl::plus<void>{});
-          // When tA_sum.size() does not divide VTiles, rescale + accumulate sums once here instead of fusing per VTile.
-          if constexpr (!kSumDivVT) {
+          /* Compute row-wise maxima for this block */
+          auto tS_bmax = reduce<1, ReduceMode::Full, /*EnableFast64Rows=*/!CausalMask>(tSrS, sycl::maximum<void>{});
+
+          CUTLASS_PRAGMA_UNROLL
+          for (int i = 0; i < tA_max.size(); i++) {
+            ElementS new_max = sycl::max(tA_max(i), qk_scale * tS_bmax(i));
+            if constexpr (!kUnconditionalRescale) {
+              subgroup_needs_rescale |= subgroup_any_less(tA_max(i), new_max);
+            }
+            rescale(i) = sycl::native::exp2(tA_max(i) - new_max);
+            tA_max(i) = new_max;
+          }
+
+          /* Scale S and subtract maxima, then exponentiate. */
+          if constexpr (FastExp) {
+            static_assert(cutlass::sizeof_bits<ElementQ>::value == 8,
+                          "fast_exp is instantiated only for fp8 QKV formats");
+            ElementS const qk_scale_schraudolph = qk_scale * ElementS(8388608.0f);
+            FragARow tA_max_schraudolph;
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < tA_max_schraudolph.size(); i++)
+              tA_max_schraudolph(i) = tA_max(i) * ElementS(8388608.0f) - ElementS(1064866805.0f);
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < tSrS.size(); i++)
+              tSrS(i) = qk_scale_schraudolph * tSrS(i) - broadcast<0>(tA_max_schraudolph, tSrS, i);
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < tSrS.size(); i++)
+              tSrS(i) = ElementS(schraudolph_saturating_bits(float(tSrS(i))));
+          } else {
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < tSrS.size(); i++)
+              tSrS(i) = qk_scale * tSrS(i) - broadcast<0>(tA_max, tSrS, i);
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < tSrS.size(); i++)
+              tSrS(i) = sycl::native::exp2(tSrS(i));
+          }
+
+          if constexpr (kFullSumInMainloop) {
+            auto tS_sum = reduce<1, ReduceMode::Full, /*EnableFast64Rows=*/!CausalMask>(tSrS, sycl::plus<void>{});
             CUTLASS_PRAGMA_UNROLL
             for (int i = 0; i < kSumSize; i++) {
-              tA_sum(i) = tA_sum(i) * group_broadcast(
-                  sg, rescale(i / intel::sg_size), i % intel::sg_size) + partial(i);
+              tA_sum(i) = tA_sum(i) * rescale(i) + tS_sum(i);
             }
+            /* Apply softmax and scaling (tA rescaling fused into GEMM2 VTile loop) */
+            reorder<kRoundP>(tSrS, tArP);
+            preload_next_k();
+            return int{0};
+          } else {
+            auto partial = reduce<1, ReduceMode::Vertical>(tSrS, sycl::plus<void>{});
+            // When tA_sum.size() does not divide VTiles, rescale + accumulate sums once here instead of fusing per VTile.
+            if constexpr (!kSumDivVT) {
+              CUTLASS_PRAGMA_UNROLL
+              for (int i = 0; i < kSumSize; i++) {
+                tA_sum(i) = tA_sum(i) * group_broadcast(
+                    sg, rescale(i / intel::sg_size), i % intel::sg_size) + partial(i);
+              }
+            }
+            /* Apply softmax and scaling (tA rescaling fused into GEMM2 VTile loop) */
+            reorder<kRoundP>(tSrS, tArP);
+            preload_next_k();
+            return partial;
           }
-          return partial;
         }
       }();
-
-      /* Apply softmax and scaling (tA rescaling fused into GEMM2 VTile loop) */
-      reorder<kRoundP>(tSrS, tArP);
-
-      if constexpr (preload_k_op && !kPreloadF8KEarly) {
-        if (!stagger_k && (!IsMaskedBlock || K + 1 < sg_blk_k1)) {
-          copy(copy_k, prepared_k[0], tKrK);
-          prepared_k[0] += k_seq_delta(next_tile_info.physical_row_delta);
-        }
-      }
 
       // Keep the next tile's K data and scale in the same cross-iteration pipeline.
       if constexpr (preload_scale_k) {
@@ -2379,11 +2486,17 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
               cute::reorder_slice<k_lo, k_lo + kSliceElemsV>(src_v, dst_v, FullDLayoutV{});
               cute::gemm(mma_pv, tArP(_, _, k), dst_v, tArA(_, _, _, VV));
             });
+          } else if constexpr (kDoubleBufV16) {
+            if (VV == 0) {
+              cute::gemm(mma_pv, tArP, tArV, tArA(_,_,_,VV));
+            } else {
+              cute::gemm(mma_pv, tArP, tArV_1, tArA(_,_,_,VV));
+            }
           } else {
             cute::gemm(mma_pv, tArP, tArV, tArA(_,_,_,VV));
           }
 
-          if constexpr (preload_v && !kDeferPreloadVReorder) {
+          if constexpr (preload_v && !kDeferPreloadVReorder && !kDoubleBufV16) {
             if (VV + 1 < VTiles) {
               int next_vv = VV + 1;
               clamp_tail_v_payload(prepared_v[next_vv]);

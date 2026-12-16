@@ -383,6 +383,14 @@ foreach(HEAD_DIM ${FMHA_FWD_HEAD_DIMS})
       ${PREFILL_BLHD_TESTS}
     )
 
+    if(SYCL_TARGET_INTEL_GPU_CRI AND HEAD_DIM EQUAL 128 AND
+       (FORMAT STREQUAL "fp8_e4m3" OR FORMAT STREQUAL "fp8_e5m2"))
+      # Rotate acc0..acc7 across the mad -> math.exp pairs in the Xe3p FP8 Q16xK64
+      # softmax ring so IGC does not serialize all exp inputs through acc0.
+      target_link_options(${PREFILL_TARGET} PRIVATE
+        -Xs "-options \"-igc_opts 'VISAOptions=-roundRobinAccSub'\"")
+    endif()
+
     if(DECODE_TARGET)
       cutlass_fmha_add_target(
         ${DECODE_TARGET}
