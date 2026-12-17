@@ -364,15 +364,21 @@ struct FmhaFwdExampleRunner {
     return cute::make_tuple(problem_size_for_init, problem_size_for_launch);
   }
 
-  // Bounded slice + scalar conversion (see sycl_common.hpp convert_dtype).
+  // Bounded slice + scalar conversion (see sycl_common.hpp convert_dtype / convert_dtype_host).
+  // on_host stages the slice through the host, so host verification launches no conversion kernels.
   template <typename SrcT, typename DstT>
   static void convert_dtype_slice(
+      bool on_host,
       SrcT const* source,
       std::size_t source_offset,
       std::size_t count,
       DstT* destination,
       float scalar = 1.0f) {
-    convert_dtype<SrcT, DstT, FmhaFwdExampleRunner>(source, source_offset, count, destination, scalar);
+    if (on_host) {
+      convert_dtype_host<SrcT, DstT, FmhaFwdExampleRunner>(source, source_offset, count, destination, scalar);
+    } else {
+      convert_dtype<SrcT, DstT, FmhaFwdExampleRunner>(source, source_offset, count, destination, scalar);
+    }
   }
 
   template <bool GroupRows, typename DstT, typename SrcT, typename ScaleT,
@@ -625,11 +631,11 @@ struct FmhaFwdExampleRunner {
                 + static_cast<std::size_t>(kv_head) * physical_kv_rows * head_size_vo
                 + physical_row * head_size_vo;
             convert_dtype_slice<ElementK, float>(
-                verify_K, k_offset,
+                !verify_on_device, verify_K, k_offset,
                 static_cast<std::size_t>(current_copy_len) * head_size_qk,
                 block_K_head.get() + logical_row * head_size_qk);
             convert_dtype_slice<ElementV, float>(
-                verify_V, v_offset,
+                !verify_on_device, verify_V, v_offset,
                 static_cast<std::size_t>(current_copy_len) * head_size_vo,
                 block_V_head.get() + logical_row * head_size_vo);
           } else {
@@ -650,10 +656,10 @@ struct FmhaFwdExampleRunner {
                   + source_row * get<1>(stride_V)
                   + static_cast<std::size_t>(kv_head) * get<2>(stride_V);
               convert_dtype_slice<ElementK, float>(
-                  verify_K, k_offset, head_size_qk,
+                  !verify_on_device, verify_K, k_offset, head_size_qk,
                   block_K_head.get() + destination_row * head_size_qk);
               convert_dtype_slice<ElementV, float>(
-                  verify_V, v_offset, head_size_vo,
+                  !verify_on_device, verify_V, v_offset, head_size_vo,
                   block_V_head.get() + destination_row * head_size_vo);
             }
           }
@@ -708,7 +714,7 @@ struct FmhaFwdExampleRunner {
             std::size_t const q_offset = q_batch_base
                 + static_cast<std::size_t>(q_head) * q_head_count;
             convert_dtype_slice<ElementQ, float>(
-                verify_Q, q_offset, q_head_count, block_Q_head.get());
+                !verify_on_device, verify_Q, q_offset, q_head_count, block_Q_head.get());
           } else {
             for (int row = 0; row < seq_len_qo; ++row) {
               std::size_t const q_offset = isVarLen
@@ -718,7 +724,7 @@ struct FmhaFwdExampleRunner {
                   + static_cast<std::size_t>(row) * get<0>(stride_Q)
                   + static_cast<std::size_t>(q_head) * get<2>(stride_Q);
               convert_dtype_slice<ElementQ, float>(
-                  verify_Q, q_offset, head_size_qk,
+                  !verify_on_device, verify_Q, q_offset, head_size_qk,
                   block_Q_head.get() + static_cast<std::size_t>(row) * head_size_qk);
             }
           }
@@ -964,7 +970,7 @@ struct FmhaFwdExampleRunner {
     }
     // With cache-busting replicas enabled, compare against the replica the last launch wrote to.
     cutlass::DeviceAllocation<float> block_kernel_O(count_O);
-    convert_dtype_slice<ElementO, float>(replica_ptr(block_O, count_O, verify_replica), 0, count_O,
+    convert_dtype_slice<ElementO, float>(!verify_on_device, replica_ptr(block_O, count_O, verify_replica), 0, count_O,
                                          block_kernel_O.get());
 
     // vLLM-style check |out - ref| <= atol * s_v + rtol * |ref|. atol bounds near-zero outputs: FP4 keeps
@@ -996,12 +1002,19 @@ struct FmhaFwdExampleRunner {
     return mismatches == 0;
   }
 
+  // on_host (--verify=2|host) generates the same values on the host and copies them once, so the
+  // device work stays the kernel under test (the host reference reads them back anyway).
   template <class Element>
   void initialize_attention_input(
-      cutlass::DeviceAllocation<Element>& block, uint64_t seed) {
+      cutlass::DeviceAllocation<Element>& block, uint64_t seed, bool on_host) {
     if constexpr (cute::sizeof_bits_v<Element> >= 8) {
-      initialize_block(block, seed, Element(-1), Element(1), -1);
+      if (on_host) {
+        initialize_block_on_host(block, seed, Element(-1), Element(1), -1);
+      } else {
+        initialize_block(block, seed, Element(-1), Element(1), -1);
+      }
     } else {
+      // Sub-byte inputs are always generated on the host.
       initialize_block(block, seed);
     }
   }
@@ -1020,6 +1033,10 @@ struct FmhaFwdExampleRunner {
       std::vector<Element> host(block.size(), Element(1));
       cutlass::device_memory::copy_to_device(block.get(), host.data(), host.size());
       compat::wait();
+    } else if (options.verify == cutlass::VerifyMode::Host) {
+      // Host verification: generate the scales on the host and copy them once, like Q/K/V.
+      cutlass::reference::device::BlockFillRandomUniformCopyFromHost(
+        block.get(), block.size(), seed, Element(scale_max), Element(scale_min));
     } else {
       cutlass::reference::device::BlockFillRandomUniform(
         block.get(), block.size(), seed, Element(scale_max), Element(scale_min));
@@ -1190,9 +1207,10 @@ struct FmhaFwdExampleRunner {
       args.kv_pool_rows = page_pool_rows;
     }
 
-    initialize_attention_input(block_Q, seed + 2023);
-    initialize_attention_input(block_K, seed + 2022);
-    initialize_attention_input(block_V, seed + 2021);
+    bool const init_on_host = options.verify == cutlass::VerifyMode::Host;
+    initialize_attention_input(block_Q, seed + 2023, init_on_host);
+    initialize_attention_input(block_K, seed + 2022, init_on_host);
+    initialize_attention_input(block_V, seed + 2021, init_on_host);
 
     if constexpr (isVarLen) {
       device_cumulative_seqlen_q.reset(cumulative_seqlen_q.size());

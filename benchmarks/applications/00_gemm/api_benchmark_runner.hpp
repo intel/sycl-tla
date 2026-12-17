@@ -224,19 +224,9 @@ struct GEMMOptions {
     cmd.get_cmd_line_argument("D", D, std::string(""));
     cmd.get_cmd_line_argument("ACC", ACC, std::string(""));
 
-    // Parse verification mode. Default to device verification.
-    std::string default_verify = "device";
-    std::string verify_str = default_verify;
-    cmd.get_cmd_line_argument("verify", verify_str, default_verify);
-    if (verify_str == "none") {
-      verify_mode = VerifyMode::None;
-    } else if (verify_str == "device") {
-      verify_mode = VerifyMode::Device;
-    } else if (verify_str == "host") {
-      verify_mode = VerifyMode::Host;
-    } else {
-      std::cerr << "Invalid verify mode or mode wasn't defined, using default None" << std::endl;
-      verify_mode = VerifyMode::None;
+    // --verify=<0|none|1|device|2|host>, device by default. Any other value is an error.
+    if (!cutlass::parse_verify_mode(cmd, verify_mode, VerifyMode::Device)) {
+      error = true;
     }
 
     cmd.get_cmd_line_argument("iterations", iterations, CUTLASS_BENCHMARK_DEFAULT_ITERATIONS);
