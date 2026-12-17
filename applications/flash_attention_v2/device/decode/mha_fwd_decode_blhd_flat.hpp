@@ -138,7 +138,7 @@ inline __attribute__((always_inline)) void load_flat_2d_32x16(
     uint8_t const* base, int rows, int xdw, int y, uint32_t* dst) {
 #ifdef __SYCL_DEVICE_ONLY__
   int* p = __builtin_IB_subgroup_createBlock2DAddressPayload(
-      (long)base, kD - 1, rows - 1, kD - 1, xdw, y, 16, 32, 1);
+      reinterpret_cast<uint64_t>(base), kD - 1, rows - 1, kD - 1, xdw, y, 16, 32, 1);
   cute::XE_LOAD_2D<32, 32, 16, 16>::copy(p, dst);
 #else
   (void)base; (void)rows; (void)xdw; (void)y; (void)dst;
