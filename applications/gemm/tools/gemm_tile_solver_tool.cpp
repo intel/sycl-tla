@@ -62,9 +62,8 @@
 #include <vector>
 
 // The CMake build defines SYCL_INTEL_TARGET (as 1) for every target of the tree, this host-only tool
-// included, but the tool has no device and compiles without -fsycl-targets, so tile_solver_enabled()
-// would read "device build that is not CRI" and switch the solver off: check and time would then
-// test the type-default path. The tool is about the model, so it drops the define.
+// included, but the tool has no device and compiles without -fsycl-targets. The tool is about the
+// model, so it drops the define: the non-CRI gate (kTileSolverTarget) must not depend on its value.
 #undef SYCL_INTEL_TARGET
 
 #include "../runner/gemm_solver.hpp"
@@ -175,18 +174,19 @@ int check_select_equals_brute_force(ts::Dtype d, long long m, long long n, long 
   return 1;
 }
 
-// pick_best_solution() with the model's pick missing from the compiled configs, once with no
-// --group_size and once per group size of the type (the solver is then narrowed to that size, and so
-// is the next-best fallback).
+// pick_best_solution() on the cost model with the model's pick missing from the compiled configs, once
+// with no --group_size and once per group size of the type (the solver is then narrowed to that size).
+// The hook scores only the compiled tiles, so the tile the model ranks next runs.
 int check_fallbacks(ts::DeviceFacts const& device) {
   namespace cb = cutlass::benchmark;
   int failures = 0;
   // Everything below tests the solver's path; a gate that read "off" (a build define the tool did not
-  // drop, the env var) would make every pick the type default and every comparison meaningless.
-  if (!cb::tile_solver_enabled()) {
-    std::fprintf(stderr, "FAIL tile_solver_enabled() is false in the host tool\n");
+  // drop) would make every pick the type default and every comparison meaningless.
+  if (!cb::kTileSolverTarget) {
+    std::fprintf(stderr, "FAIL kTileSolverTarget is false in the host tool\n");
     return 1;
   }
+  auto const cost_model = cutlass::apps::gemm::GemmTileSolver::kCostModel;
   auto name_of = [](FakeEntry const& e) -> std::string const& { return e.name; };
   auto geom_of = [](FakeEntry const& e) { return e.geom; };
   auto is_default_of = [](FakeEntry const& e) { return e.is_default; };
@@ -209,8 +209,8 @@ int check_fallbacks(ts::DeviceFacts const& device) {
       filter.group_size = gs;
       std::string const label = type + (gs >= 0 ? " gs=" + std::to_string(gs) : std::string());
       std::string why;
-      int const full =
-          cb::pick_best_solution(cands, name_of, geom_of, is_default_of, type, m, n, k, device_of, filter, &why);
+      int const full = cb::pick_best_solution(cands, name_of, geom_of, is_default_of, type, m, n, k, device_of,
+                                              filter, &why, cost_model);
       ts::Selection sel{};
       if (!ts::select_tile(d, m, n, k, device, &sel, gs) || full < 0 ||
           !(cb::solver_tile_of(cands[full].geom) == sel.tile)) {
@@ -229,18 +229,18 @@ int check_fallbacks(ts::DeviceFacts const& device) {
       if (expect_pos < 0) {
         continue;  // the picked tile was the only one of this group size
       }
-      int const fb =
-          cb::pick_best_solution(trimmed, name_of, geom_of, is_default_of, type, m, n, k, device_of, filter, &why);
+      int const fb = cb::pick_best_solution(trimmed, name_of, geom_of, is_default_of, type, m, n, k, device_of,
+                                            filter, &why, cost_model);
       ts::Tile const want = ts::dtype_list(d).tiles[expect_pos];
-      if (fb < 0 || !(cb::solver_tile_of(trimmed[fb].geom) == want) || why != "tile solver (next-best compiled tile)") {
+      if (fb < 0 || !(cb::solver_tile_of(trimmed[fb].geom) == want)) {
         std::fprintf(stderr, "FAIL %s: tile missing from the compiled configs, got %d (%s), want next-best %s\n",
                      label.c_str(), fb, why.c_str(), tile_text(want).c_str());
         ++failures;
       }
       // The same shape again: the cached answer must be the same pick.
-      if (cb::pick_best_solution(trimmed, name_of, geom_of, is_default_of, type, m, n, k, device_of, filter, &why) !=
-          fb) {
-        std::fprintf(stderr, "FAIL %s: the cached next-best fallback changed the pick\n", label.c_str());
+      if (cb::pick_best_solution(trimmed, name_of, geom_of, is_default_of, type, m, n, k, device_of, filter, &why,
+                                 cost_model) != fb) {
+        std::fprintf(stderr, "FAIL %s: the cached answer changed the pick\n", label.c_str());
         ++failures;
       }
     }
@@ -304,9 +304,6 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::string const mode = argv[1];
-  // tile_solver_enabled() reads this once; an exported CUTLASS_GEMM_DISABLE_TILE_SOLVER=1 would
-  // switch the solver off under check and time, which are about the solver.
-  setenv("CUTLASS_GEMM_DISABLE_TILE_SOLVER", "0", 1);
   if (mode == "list") {
     for (int d = 0; d < ts::kNumDtypes; ++d) {
       ts::DtypeList const list = ts::dtype_list(ts::Dtype(d));

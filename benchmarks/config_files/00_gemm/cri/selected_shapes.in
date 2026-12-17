@@ -6,8 +6,8 @@
 # operand dtype[:layout] flags, CUTLASS-profile style (see
 # benchmarks/applications/00_gemm/api_gemm_type_resolver.hpp); the two together resolve to
 # the exact gemm type gemm_launch() registers, so the long type name itself also still works
-# directly on a line, with no flags. No line pins a tile: the cost-model solver
-# (applications/gemm/runner/gemm_solver.hpp) picks it from the tile list the binary compiles
+# directly on a line, with no flags. No line pins a tile: the built-in tile selector
+# (applications/gemm/runner/gemm_solver.hpp built_in_tile_solver()) picks it from the tile list the binary compiles
 # (applications/gemm/runner/gemm_tile_list.hpp). `--group_size=<n>` (MX types) only narrows the
 # solver to the tiles of that block-scaling group size.
 #############################################################################

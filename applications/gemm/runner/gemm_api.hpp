@@ -40,10 +40,15 @@
                   hidden_states.data_ptr(), weight.data_ptr(), out.data_ptr(), M, N, K,
                   scale_a, scale_b, bias, workspace, opts);
 
-    The tile is resolved per shape by the solver in gemm_solver.hpp — the lowest-cost tile the
-    cost model predicts, else the type's default tile — over the configurations listed in
+    The tile is resolved per shape by the solver in gemm_solver.hpp — the built-in tile solver
+    (built_in_tile_solver(): by default the learned model, deferring to the cost model's
+    lowest-cost tile, GemmLaunchOptions::tile_solver names one of them), else the type's default
+    tile — over the configurations listed in
     gemm_tile_list.hpp. Use gemm_launch<Config>() instead when the caller already knows
     which tile it wants; the by-type-name overload exists for the case where it does not.
+    A tile selector makes that choice first, over the same configurations: the built-in solver with
+    the facts the device reports (it declines a device that reports none), the one
+    CUTLASS_GEMM_TILE_SELECTOR names ("off" leaves only the solver) -- gemm_tile_selector.hpp.
 
     Every declaration below is defined `inline` in gemm_launch.hpp, which this header includes
     -- no gemm_api.cpp or any other .cpp backs either form, so including this header is enough

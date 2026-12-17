@@ -6,6 +6,10 @@
   DRAM segment-law term.
 - Code owners: the `/applications/gemm/` entry of `.github/CODEOWNERS`.
 - Scope: tile selection in `applications/gemm` only. No kernel changes.
+- Since the learned selector ([gemm_tile_selector_learned.md](gemm_tile_selector_learned.md)): this solver is
+  `CostModelTileSolver` behind the `TileSolver` interface (`applications/gemm/runner/gemm_tile_solve.hpp`). The default
+  hybrid runs the learned model's pick unless it predicts this solver's pick within 1 % of its own, and routes to this
+  solver alone any type, feature or tile the learned model was not trained on.
 
 ## 2. Problem
 
@@ -56,7 +60,9 @@ Further behaviour:
 
 - The 00_gemm benchmark pins the solver's pick for its timed launches, so the timing excludes host-side selection, and
   prints the pick in its `config` column.
-- `CUTLASS_GEMM_DISABLE_TILE_SOLVER=1` turns the solver off.
+- `CUTLASS_GEMM_TILE_SELECTOR=off` turns the solver off, `=cost-model` runs this solver alone (also
+  `GemmLaunchOptions::tile_solver`). The older `CUTLASS_GEMM_DISABLE_TILE_SOLVER`, set to anything but `0`, is taken as
+  `off`, with one warning naming the replacement.
 - `cutlass_gemm_tile_solver_tool` (host only, `EXCLUDE_FROM_ALL`) prints the pick and its relative cost for `dtype,M,N,K`
   rows, the cost of a given tile, the tile lists, and the host time of one selection. It takes the device facts on its
   command line: `--xe-cores`, `--eus-per-xe-core` and `--llc-bytes`, and `--device-class a` selects the class A
@@ -139,7 +145,7 @@ memory configurations scored (the class table scales them per device class). The
 ## 8. Costs
 
 - **Kernels:** one AOT kernel per listed tile; the solver adds none.
-- **Configuration:** one environment variable, `CUTLASS_GEMM_DISABLE_TILE_SOLVER`, and no build flags. The device class
+- **Configuration:** one environment variable, `CUTLASS_GEMM_TILE_SELECTOR` (`CUTLASS_GEMM_DISABLE_TILE_SOLVER` is its deprecated alias for `off`), and no build flags. The device class
   is detected, never set by the user; the offline tool takes `--device-class` for an experiment.
 - **Host:** a few microseconds per uncached selection. A cache hit costs a hash and a compare.
 - **Maintenance:** the code owners above own the rules header. A new tile is a list change plus its device verification; a

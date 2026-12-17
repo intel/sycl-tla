@@ -24,8 +24,10 @@ GemmBF16_RRR_WG256x512x32_SG64x64x32 --m=4096 --n=4096 --k=4096
 
 Dropping the tile suffix leaves just the *gemm type*, and the host-side solver in
 [`applications/gemm/runner/gemm_solver.hpp`](../../applications/gemm/runner/gemm_solver.hpp) picks the tile per shape — a
-cost-model solver over the type's tile list (bf16, fp16, fp32, tf32, fp8, MX fp8, MX fp4), then
-a per-type default tile, then the type's first compiled config, so one line covers every shape:
+learned model over the type's tile list (`applications/gemm/runner/gemm_tile_nn.hpp`, twelve
+dense types) that defers to the cost-model solver's pick (`gemm_tile_solver.hpp`) when it predicts
+that pick within 1 % of its own, then a per-type default tile, then the type's first compiled
+config, so one line covers every shape:
 
 ```
 GemmBF16_RRR --m=4096 --n=4096 --k=4096

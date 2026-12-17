@@ -195,6 +195,11 @@ struct GEMMOptions {
   // instead of a fully-qualified config. Unset (all fields negative) by default,
   // which lets the solver choose. Ignored when the line names an exact config.
   TileFilter tile_filter;
+  // --tile_solver=hybrid|model|cost-model|off: this line's built-in tile solver; unset follows
+  // CUTLASS_GEMM_TILE_SELECTOR (GemmLaunchOptions::tile_solver).
+  apps::gemm::GemmTileSolver tile_solver_choice = apps::gemm::GemmTileSolver::kDefault;
+  // A --tile_solver= value that names no solver: the row fails instead of running unflagged.
+  std::string invalid_tile_solver;
 
   GEMMOptions():
           error(false),
@@ -266,6 +271,17 @@ struct GEMMOptions {
       }
     }
     cmd.get_cmd_line_argument("group_size", tile_filter.group_size, -1);
+    std::string solver_str;
+    cmd.get_cmd_line_argument("tile_solver", solver_str, std::string(""));
+    if (!solver_str.empty()) {
+      // The parser of CUTLASS_GEMM_TILE_SELECTOR.
+      benchmark::TileSolverSetting const setting = benchmark::parse_tile_solver(solver_str.c_str());
+      if (!setting.invalid) {
+        tile_solver_choice = setting.solver;
+      } else {
+        invalid_tile_solver = solver_str;
+      }
+    }
   }
 
   std::string benchmark_name() const {
@@ -276,6 +292,11 @@ struct GEMMOptions {
                                    std::to_string(k) + "x" +
                                    std::to_string(l);
     full_name << test_name_suffix;
+    // So two config lines that differ only in --tile_solver (what that flag is for) don't give
+    // rows with the same name that a name-keyed tool would merge.
+    if (tile_solver_choice != apps::gemm::GemmTileSolver::kDefault) {
+      full_name << "_" << tile_solver_name(tile_solver_choice);
+    }
 
     return full_name.str();
   }
@@ -1062,6 +1083,11 @@ struct ApiBenchmarkRunnerGemm : BenchmarkRunnerGemm<GemmConfiguration> {
   void run(::benchmark::State& state, const GEMMOptions& options, const KernelHardwareInfo& hw_info) {
     auto wall_start = std::chrono::steady_clock::now();
     ProblemShapeType problem_size = ProblemShapeType{options.m, options.n, options.k, options.l};
+    if (!options.invalid_tile_solver.empty()) {
+      report_error(state, options, "invalid --tile_solver=" + options.invalid_tile_solver +
+                                       ", expected " + benchmark::kTileSolverKeywords);
+      return;
+    }
 
     // Device allocations here are sized directly off M/N/K/L (operands, dequantized copies,
     // scale tensors), so a large-enough shape can legitimately exceed device memory. Skip
@@ -1107,6 +1133,7 @@ struct ApiBenchmarkRunnerGemm : BenchmarkRunnerGemm<GemmConfiguration> {
     launch_options.tile.sg_m = options.tile_filter.sg_m;
     launch_options.tile.sg_n = options.tile_filter.sg_n;
     launch_options.tile.group_size = options.tile_filter.group_size;
+    launch_options.tile_solver = options.tile_solver_choice;
     // The timer waits on the queue either way, and a launch that owns its workspace would
     // wait inside the timed region.
     launch_options.synchronize = false;

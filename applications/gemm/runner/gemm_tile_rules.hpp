@@ -103,13 +103,20 @@ inline constexpr Balance kBalances[] = {
 };
 static_assert(sizeof(kBalances) / sizeof(kBalances[0]) == 2, "kBalances needs one row per DeviceClass");
 
-/// Device facts the model reads, by API query (gemm_launch.hpp) or the host tool's flags. No part
-/// defaults: 0 = not reported. A missing XeCore or EU count skips the solver (the type's default
-/// tile runs); a missing cache size reads as "the operands never fit".
+/// Device facts the solvers read, by API query (gemm_launch.hpp) or the host tools' flags. No part
+/// defaults: 0 = not reported. A missing XeCore or EU count skips the solvers (the type's default
+/// tile runs); a missing cache size reads as "the operands never fit". The cost model reads the
+/// first three and device_class; the learned model (gemm_tile_nn.hpp) reads all but device_class.
 struct DeviceFacts {
-  int xe_cores = 0;            // XeCores (gpu_slices * gpu_subslices_per_slice)
-  int eus_per_xe_core = 0;     // EUs per XeCore (max_compute_units / xe_cores)
-  double llc_bytes = 0.0;      // last-level cache bytes (global_mem_cache_size)
+  int xe_cores = 0;               // XeCores (gpu_slices * gpu_subslices_per_slice)
+  int eus_per_xe_core = 0;        // EUs per XeCore (max_compute_units / xe_cores)
+  double llc_bytes = 0.0;         // last-level cache bytes (global_mem_cache_size)
+  double clock_mhz = 0.0;         // maximum GPU clock (max_clock_frequency)
+  double memory_bytes = 0.0;      // device memory bytes (global_mem_size)
+  double memory_bus_bits = 0.0;   // memory bus width (ext_intel_memory_bus_width)
+  double memory_clock_mhz = 0.0;  // memory clock (ext_intel_memory_clock_rate)
+  double dpas_rate = 0.0;         // DPAS issue rate per EU and clock, 2 on CRI SKU1, else 1;
+                                  // 0 = not reported, read as 1
   // Class of the device, which no device query reports as such: selects its Balance.
   DeviceClass device_class = DeviceClass::kDefault;
 
@@ -117,6 +124,8 @@ struct DeviceFacts {
   Balance const& balance() const { return kBalances[int(device_class)]; }
   bool operator==(DeviceFacts const& o) const {
     return xe_cores == o.xe_cores && eus_per_xe_core == o.eus_per_xe_core && llc_bytes == o.llc_bytes &&
+           clock_mhz == o.clock_mhz && memory_bytes == o.memory_bytes && memory_bus_bits == o.memory_bus_bits &&
+           memory_clock_mhz == o.memory_clock_mhz && dpas_rate == o.dpas_rate &&
            device_class == o.device_class;
   }
 };
@@ -130,6 +139,10 @@ namespace rules {
 // The kernel runs in the large register-file mode, which leaves this many hardware threads per
 // EU. Sub-groups per XeCore = eus_per_xe_core * kThreadsPerEu.
 inline constexpr int kThreadsPerEu = 4;
+// The registers of one hardware thread in that mode, and the most a sub-group's accumulators and
+// operands can take before the kernel spills (the rest stay reserved).
+inline constexpr double kRegistersPerThread = 512.0;
+inline constexpr double kRegistersBeforeSpill = 496.0;
 // Work-groups the kernel lets share one XeCore (it requests no more SLM or barriers than this).
 inline constexpr int kMaxWorkGroupsPerXeCore = 8;
 // One DPAS computes 8 rows (the systolic depth) x 16 columns (the sub-group width) and reads

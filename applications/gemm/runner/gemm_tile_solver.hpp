@@ -48,10 +48,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <set>
+#include <string>
+#include <utility>
 
 #include "gemm_tile_list.hpp"
 #include "gemm_tile_rules.hpp"
+#include "gemm_tile_solve.hpp"
 
 namespace cutlass::benchmark::tile_solver {
 
@@ -166,8 +172,11 @@ static_assert(every_type_name_is_registered(), "kTypeNames has a gemm type that 
 inline char const* type_name(Dtype d) { return kTypeNames[int(d)]; }
 inline char const* dtype_name(Dtype d) { return kDtypeNames[int(d)]; }
 
-/// The dtype of gemm type `type`, or kCount.
+/// The dtype of gemm type `type`, or kCount (also for null).
 inline Dtype dtype_of_type(char const* type) {
+  if (type == nullptr) {
+    return Dtype::kCount;
+  }
   for (int d = 0; d < kNumDtypes; ++d)
     if (std::strcmp(type, kTypeNames[d]) == 0) return Dtype(d);
   return Dtype::kCount;
@@ -361,3 +370,115 @@ inline bool select_tile_cached(Dtype dt, int64_t m, int64_t n, int64_t k, Device
 }
 
 }  // namespace cutlass::benchmark::tile_solver
+
+namespace cutlass::apps::gemm {
+
+/// The cost model above behind the TileSolver interface (gemm_tile_solve.hpp). It searches its own
+/// list, which is the compiled tile list (gemm_tile_list.hpp), and its pick counts only if it is one
+/// of the candidates (same geometry and group size); a pick that is not is reported once per type
+/// and tile on stderr. It models the twelve types and no problem feature bit yet: a new feature is
+/// modelled here first (gemm_tile_nn.md, "Adding a feature or a tile"). It ranks tiles by a relative
+/// cost, not a time, so it predicts no kernel time (-1).
+class CostModelTileSolver final : public TileSolver {
+public:
+  /// Problem feature bits this model handles (none defined yet).
+  static constexpr uint32_t kFeatures = 0;
+
+  char const *name() const override { return "cost model"; }
+
+  char const *unsupported(TileProblem const &problem, TileCandidate const *, int) const override {
+    if (benchmark::tile_solver::dtype_of_type(problem.gemm_type) == benchmark::tile_solver::Dtype::kCount) {
+      return "gemm type not covered by the cost model";
+    }
+    if ((problem.features & ~kFeatures) != 0) {
+      return "problem feature the cost model does not model";
+    }
+    return nullptr;
+  }
+
+  bool fitted_for(TileProblem const &problem, TileDevice const &device) const override {
+    return problem.batch == 1 && device.valid();
+  }
+
+  /// `candidate_us` gets -1 for every candidate: the cost model's search prunes rather than scores
+  /// every tile, and it gives no per-tile time (predict_us() returns -1).
+  TilePick solve(TileProblem const &problem, TileCandidate const *tiles, int n_tiles,
+                 TileDevice const &device, double *candidate_us = nullptr) const override {
+    namespace ts = benchmark::tile_solver;
+    TilePick out;
+    out.solver = name();
+    if (candidate_us != nullptr) {
+      for (int i = 0; i < n_tiles; ++i) candidate_us[i] = -1.0;
+    }
+    if (tiles == nullptr || n_tiles <= 0 || unsupported(problem, tiles, n_tiles) != nullptr) {
+      return out;
+    }
+    // The candidates' common group size narrows the list the same way (-1 = mixed).
+    int group_size = tiles[0].group_size;
+    for (int i = 1; i < n_tiles; ++i)
+      if (tiles[i].group_size != group_size) {
+        group_size = -1;
+      }
+    ts::Dtype const dtype = ts::dtype_of_type(problem.gemm_type);
+    ts::Selection sel;
+    if (!ts::select_tile_cached(dtype, problem.m, problem.n, problem.k, device, &sel,
+                                group_size > 0 ? group_size : -1)) {
+      return out;
+    }
+    out.index = candidate_of(sel.tile, tiles, n_tiles);
+    if (out.index >= 0) {
+      return out;
+    }
+    // The pick is not compiled into this binary (a sharded or trimmed build): run the compiled tile
+    // the model ranks next, so a missing tile costs a little, not the whole model.
+    warn_not_a_candidate(problem.gemm_type, sel.tile);
+    ts::DtypeList const list = ts::dtype_list(dtype);
+    uint64_t compiled = 0;
+    for (int i = 0; i < list.count; ++i)
+      if (candidate_of(list.tiles[i], tiles, n_tiles) >= 0) compiled |= uint64_t(1) << i;
+    if (compiled != 0 && ts::select_tile_cached(dtype, problem.m, problem.n, problem.k, device, &sel,
+                                                group_size > 0 ? group_size : -1, compiled)) {
+      out.index = candidate_of(sel.tile, tiles, n_tiles);
+      out.reason = "next-best compiled tile";
+    }
+    return out;
+  }
+
+  double predict_us(TileProblem const &, TileCandidate const &, TileDevice const &) const override {
+    return -1.0;
+  }
+
+private:
+  /// The candidate with the whole tile `t`, group size included (two candidates of one geometry and
+  /// another group size read the scales at another granularity), or -1.
+  static int candidate_of(benchmark::tile_solver::Tile const &t, TileCandidate const *tiles,
+                          int n_tiles) {
+    for (int i = 0; i < n_tiles; ++i) {
+      TileCandidate const &c = tiles[i];
+      if (c.wg_m == t.wg_m && c.wg_n == t.wg_n && c.wg_k == t.wg_k && c.sg_m == t.sg_m && c.sg_n == t.sg_n &&
+          c.group_size == t.group_size) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /// One warning per (gemm type, tile) whose pick is not among the candidates.
+  void warn_not_a_candidate(char const *gemm_type, benchmark::tile_solver::Tile const &t) const {
+    char tile[96];
+    std::snprintf(tile, sizeof tile, "%dx%dx%d (sub-group %dx%d, group size %d)", int(t.wg_m), int(t.wg_n),
+                  int(t.wg_k), int(t.sg_m), int(t.sg_n), int(t.group_size));
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (warned_.emplace(gemm_type ? gemm_type : "?", tile).second) {
+      std::fprintf(stderr,
+                   "[gemm-solver] WARNING: tile %s selected by the cost model for '%s' is not compiled "
+                   "into this binary; the compiled tile the cost model ranks next runs.\n",
+                   tile, gemm_type ? gemm_type : "?");
+    }
+  }
+
+  mutable std::mutex mutex_;
+  mutable std::set<std::pair<std::string, std::string>> warned_;
+};
+
+}  // namespace cutlass::apps::gemm
