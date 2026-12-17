@@ -405,7 +405,10 @@ struct XeFmhaFwdDecodeMxfp<128> {
                               && !(lone_last_wg8 && total_kv_len > 2064);
 
     // The block-scaled DPAS atom needs a repeat count of 8, so there is no Q4 tile and <= 8 rows use Q8.
-    if (total_rows <= 8 || (split_short_cache_q_rows && total_rows > 32)) {
+    // Keep Q40/Q48 split-KV for under-occupied 1K-cache grids (base_units <= 4) instead of forcing Q8.
+    bool const force_q8_short_cache = split_short_cache_q_rows && total_rows > 32
+        && !(base_units <= 4 && args.seq_len_kv_cache >= 1024);
+    if (total_rows <= 8 || force_q8_short_cache) {
       if constexpr (IsMxFp8) {
         // On strided NHD (Hkv >= 2), 4-SG KV=128 stalls at 4K; switch to 8-SG KV=256 above 2K.
         // fmha-split-label: rows8_kv128
@@ -430,7 +433,11 @@ struct XeFmhaFwdDecodeMxfp<128> {
       // fmha-split-label: rows16
       return FMHA_RUN_Q(ShapeQK16, ShapePV16_V64, ShapeOut16, SubgroupLayoutQK16);
     }
-    else if (total_rows <= 32) {
+    // Split Q into 2 WGs/head on under-occupied MXFP8 grids (8 <= base_units <= 16, rows > 32)
+    // to double XeCore occupancy without split-K reduction overhead.
+    else if (total_rows <= 32
+             || (IsMxFp8 && !use_dynamic_split && (!blhd || blhd_packed)
+                 && base_units >= 8 && base_units <= 16 && q_len <= 32)) {
       if constexpr (IsMxFp8) {
         // fmha-split-label: rows32_kv64
         if (mxfp8_short_8sg)

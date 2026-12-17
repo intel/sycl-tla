@@ -312,7 +312,8 @@ public:
         saturation_cores_hint = MHA_NAMESPACE::kernel::estimate_saturation_cores_for_shape(
             shape.batch, shape.num_heads_kv, shape.seq_len_qo,
             shape.seq_len_kv, shape.seq_len_kv_cache, qk_kv_tile_size,
-            shape.num_heads_q);
+            shape.num_heads_q,
+            /*allow_small_grid_1k_split=*/BlockScale || F8kvF16mma);
       }
     }
 

@@ -103,15 +103,18 @@ inline int estimate_saturation_cores(int base_units, int kv_blocks) {
 // TODO: Need to refine new saturation core estimation strategy for split-K, currently using a simple heuristic based on total.
 inline int estimate_saturation_cores_for_shape(
     int batch, int num_heads_kv, int seq_len_qo, int seq_len_kv,
-    int seq_len_kv_cache, int kv_tile_size, int num_heads_q) {
+    int seq_len_kv_cache, int kv_tile_size, int num_heads_q,
+    bool allow_small_grid_1k_split = false) {
   int base_units = batch * num_heads_kv;
   // For small kv length, we will split workgroup across q rows
   if (seq_len_qo <= 8 && seq_len_kv == seq_len_qo &&
       seq_len_kv_cache > 0 && seq_len_kv_cache <= 1024) {
     // Severely under-occupied 1K-cache decode
-    if (seq_len_kv_cache >= 1024 && kv_tile_size <= 128 &&
-        batch * num_heads_q <= 12 &&
-        (num_heads_q / cute::max(1, num_heads_kv)) * seq_len_qo <= 24) {
+    int kv_blocks = cute::ceil_div(seq_len_kv_cache + seq_len_kv, kv_tile_size);
+    if (seq_len_kv_cache >= 1024 &&
+        ((allow_small_grid_1k_split && base_units <= 4 && kv_blocks >= 4) ||
+         (kv_tile_size <= 128 && batch * num_heads_q <= 12 &&
+          (num_heads_q / cute::max(1, num_heads_kv)) * seq_len_qo <= 24))) {
       return 32;
     }
     return base_units;
