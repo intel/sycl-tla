@@ -359,7 +359,10 @@ auto fmha_align_head_base(Tensor2D const& head_2d, int head_size,
   auto shape_2d = head_2d.shape();
   get<HeadDimMode>(shape_2d) = head_col + head_size;
   get<kRowMode>(shape_2d) = head_row + get<kRowMode>(shape_2d);
-  return make_tensor(head_2d.data() + (-head_col - head_row * row_stride),
+  // Step back in bytes: a sub-byte (FP4) iterator wraps a negative element offset.
+  auto const base_bytes = recast_ptr<uint8_t>(head_2d.data())
+      + (-(int64_t(head_col) * kElementBits / 8 + head_row * pitch_bytes));
+  return make_tensor(recast_ptr<Element>(base_bytes),
                      make_layout(shape_2d, head_2d.stride()));
 }
 

@@ -629,6 +629,10 @@ inline std::vector<Case> decode_varlen_cases() {
   // Long sequences split over many partitions (reduction kernel).
   cases.push_back({"gqa8_long", 1, 8, {12289, 4097}, {0, 1}});
   cases.push_back({"gqa64_long", 1, 64, {8191}, {1}});
+  // One Q head per KV head on 8 heads: at hdim64 FP4 a Q head is 32 B, so every odd head's base
+  // is moved back to 64 B by a column offset.
+  cases.push_back({"gqa1_kv8_mixed", 8, 1, {1, 17, 300}, {1, 1, 1}});
+  cases.push_back({"gqa1_kv8_ragged", 8, 1, {128, 1000, 64, 5000, 3}, {1, 1, 1, 1, 1}});
   // Many short requests on many KV heads: one partition each (no reduction).
   cases.push_back({"gqa8_many_short", 8, 8,
                    {5, 17, 33, 64, 65, 70, 1, 2, 31, 128, 129, 3, 9, 63, 100, 40},
