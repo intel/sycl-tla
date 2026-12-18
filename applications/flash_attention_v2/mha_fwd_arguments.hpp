@@ -145,4 +145,39 @@ struct FmhaFwdArguments {
   std::string* error_message = nullptr;
 };
 
+// Role partitioning and work-stealing schedule for the single-kernel PD-mixed attention launch.
+enum class FmhaPdMixedSchedule {
+  // Selects static partitioning, split-KV or work-stealing based on the workload balance.
+  kAutomatic,
+  // 2 * sm_count WGs: 1:1 Decode:Prefill static zero-atomic partition.
+  kStaticBalanced,
+  // 8-SG: 3 * sm_count WGs (1:2 D:P static); 16-SG: 2 * sm_count WGs (1:1 D:P static).
+  kStaticPrefillHeavy,
+  // 8-SG: 4 * sm_count WGs (1:3 D:P); 16-SG: 2 * sm_count WGs (1:1 D:P); D -> P work-stealing.
+  kStealDecodeToPrefill,
+  // 8-SG: 4 * sm_count WGs (1:1 D:P); 16-SG: 2 * sm_count WGs (1:1 D:P); bidirectional stealing.
+  kStealBidirectional,
+  // Short causal BF16 d256: one WG per Mono tile and four decode WGs per batch/KV head.
+  kStaticSplitKV
+};
+
+// Prefill mainloop backend selected inside the unified PD-mixed kernel.
+enum class FmhaPdMixedPrefillMode {
+  kAutomatic,
+  kMono,
+  kCute
+};
+
+// Complete description of one single-kernel Prefill + Decode mixed attention call.
+// Both prefill and decode execute concurrently inside one unified 8-SG or 16-SG/WG kernel on a
+// single in-order queue (prefill.queue when set, otherwise decode.queue).
+struct FmhaFwdPdMixedArguments {
+  FmhaFwdArguments prefill;
+  FmhaFwdArguments decode;
+  FmhaPdMixedSchedule schedule = FmhaPdMixedSchedule::kAutomatic;
+  FmhaPdMixedPrefillMode prefill_mode = FmhaPdMixedPrefillMode::kAutomatic;
+  // Optional sink for the reason a call was rejected; not written when null.
+  std::string* error_message = nullptr;
+};
+
 } // namespace MHA_NAMESPACE::device

@@ -718,7 +718,8 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
 
   template <bool DisableKVPrefetch = false, bool DisableVPrefetch = false,
             bool MaskInvalidV = false, bool SubgroupBarrier = false,
-            bool InactiveEarlyExit = false, bool ShiftQRows = false, typename QVCoord>
+            bool InactiveEarlyExit = false, bool ShiftQRows = false, typename QVCoord,
+            bool AllowVHeightClamp = kIsDecodeTile>
   CUTLASS_DEVICE
   void
   operator()(TensorQ2D const& Q_2D,     // (q,d)
@@ -894,7 +895,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     constexpr int kStrideV     = decltype(stride<2>(FullLayoutV{}))::value;
     constexpr int kSliceElemsV = decltype(size(take<0,2>(FullLayoutV{})))::value;
 
-    constexpr bool kClampPagedTailV = MaskInvalidV && PagedKV && kIsDecodeTile
+    constexpr bool kClampPagedTailV = MaskInvalidV && PagedKV && AllowVHeightClamp
         && !AlignedHeadWindow && !BlockScale && is_void_v<TiledCopyV_>
         && (sizeof_bits_v<typename TensorV::element_type> >= 8)
         && (decltype(TiledCopyV::get_y_mode())::value == 1)

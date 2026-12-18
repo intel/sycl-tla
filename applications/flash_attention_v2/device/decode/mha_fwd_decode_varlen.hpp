@@ -982,8 +982,9 @@ struct XeFmhaFwdDecodeVarlen<256> {
         if (total_rows == 8
             && ((total_kv <= 256 && base_units >= 1024
                  && (args.page_size == 0 || total_kv <= args.page_size))
-                || (total_kv >= 4096 && base_units >= 256))) {
-          // Q16 retains the one-page offset shortcut and improves large-grid KV streaming.
+                || (total_kv >= 4096 && base_units >= 128))) {
+          // Q16 retains the one-page offset shortcut and caps residency at 2 WGs/XeCore (64 streams)
+          // to prevent DRAM row-locality collapse on long-KV large grids (base_units >= 128).
           dispatch_rows = 16;
         }
       }
@@ -1001,19 +1002,18 @@ struct XeFmhaFwdDecodeVarlen<256> {
         }
       }
       if (args.seq_len_qo == 1 && total_kv > 512 && total_rows <= 8) {
+        if (dispatch_rows == 16)
+          // fmha-split-label: bf16_rows16_noprefetch
+          return FMHA_RUN_PERSISTENT_NOPF(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16);
         if (base_units >= 16 && base_units < 64)
           // fmha-split-label: bf16_rows8_kv64
           return FMHA_RUN_Q(ShapeQK8Short64, ShapePV8Short64, ShapeOut8, SubgroupLayoutQK8Short64);
         if (base_units >= 64 && base_units < 256)
           // fmha-split-label: bf16_rows8_kv64_noprefetch
           return FMHA_RUN_PERSISTENT_NOPF(ShapeQK8Short64, ShapePV8Short64, ShapeOut8, SubgroupLayoutQK8Short64);
-        if (base_units >= 256) {
-          if (dispatch_rows == 16)
-            // fmha-split-label: bf16_rows16_noprefetch
-            return FMHA_RUN_PERSISTENT_NOPF(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16);
+        if (base_units >= 256)
           // fmha-split-label: bf16_rows8_noprefetch
           return FMHA_RUN_PERSISTENT_NOPF(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8);
-        }
       }
     }
 #else

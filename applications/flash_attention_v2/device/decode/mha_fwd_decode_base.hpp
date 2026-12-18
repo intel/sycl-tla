@@ -1238,18 +1238,18 @@ struct XeFmhaFwdDecodeBase<256> {
           if (base_units >= 16 && base_units < 64)
             // fmha-split-label: rows8_bf16_nhd_kv64
             return FMHA_RUN_NHD(ShapeQK8Small, ShapePV8Small, ShapeOut8, SubgroupLayoutQK8Small);
+          if (base_units >= 128 && total_kv >= 4096)
+            // fmha-split-label: rows16_bf16_nhd_noprefetch
+            return FMHA_RUN_NHD_PF(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16, 1);
           if (base_units >= 64 && base_units < 256)
             // fmha-split-label: rows8_bf16_nhd_kv64_noprefetch
             return FMHA_RUN_NHD_PF(ShapeQK8Small, ShapePV8Small, ShapeOut8, SubgroupLayoutQK8Small, 1);
           if (base_units >= 256) {
-            if (total_kv >= 4096)
-              // fmha-split-label: rows16_bf16_nhd_noprefetch
-              return FMHA_RUN_NHD_PF(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16, 1);
             // fmha-split-label: rows8_bf16_nhd_noprefetch
             return FMHA_RUN_NHD_PF(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8, 1);
           }
         }
-        if (gqa_group == 8 && !(total_kv >= 4096 && base_units >= 256))
+        if (gqa_group == 8)
           // fmha-split-label: rows8_bf16_nhd
           return FMHA_RUN_NHD(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8);
         // fmha-split-label: rows16_bf16_nhd

@@ -100,4 +100,11 @@ template <int HeadDim> int xe_fmha_fwd_decode_qbf16_kvfp8_mmabf16(FmhaFwdArgumen
 template <int HeadDim> int xe_fmha_fwd_decode_qbf16_kvfp8_mmafp8(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_decode_varlen(FmhaFwdArguments const& args);
 
+// FMHA forward Prefill + Decode single-kernel co-execution entry point (CRI / Xe3p:
+// HeadDim = 128 for FP8 E4M3 and BF16; HeadDim = 256 for BF16). Launches one unified 8-SG or
+// 16-SG/WG kernel covering both args.prefill and args.decode on the shared in-order queue and
+// waits for completion. Returns 0 on success and -1 otherwise.
+// Defined in device/pd_mixed/mha_fwd_pd_mixed.hpp.
+template <int HeadDim> int xe_fmha_fwd_pd_mixed_base(FmhaFwdPdMixedArguments const& args);
+
 } // namespace MHA_NAMESPACE::device

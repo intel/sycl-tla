@@ -213,6 +213,22 @@ function(cutlass_fmha_add_target NAME)
   endif()
 endfunction()
 
+# Compiles generated split prepare+run TUs once as an OBJECT library so both the standalone
+# prefill/decode target and the PD-mixed benchmark link the exact same compiled kernels.
+function(cutlass_fmha_add_ops_library NAME)
+  cutlass_add_library(${NAME} OBJECT ${ARGN})
+  set_target_properties(${NAME} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_link_libraries(${NAME} PRIVATE CUTLASS cutlass_tools_util_includes)
+  target_include_directories(${NAME} PRIVATE
+    ${CUTLASS_EXAMPLES_COMMON_SOURCE_DIR}
+    ${CUTLASS_EXAMPLES_UTILS_DIR}
+    ${CUTLASS_APPLICATIONS_DIR})
+  if(CUTLASS_ENABLE_SYCL)
+    add_onemkl_to_target(TARGET ${NAME})
+    add_sycl_to_target(TARGET ${NAME})
+  endif()
+endfunction()
+
 # Every target 06_xe_fmha_fwd_<mode>_hdim<N>[_varlen]_<format> runs one mode, head dimension and
 # data format; the 06_xe_fmha_fwd dispatcher exec()s the target of its command line. All prefill
 # (decode) targets are generated from one source that selects the variable-length mode, the data
@@ -264,6 +280,8 @@ function(cutlass_fmha_generate_sources OUT_VAR TARGET_NAME SOURCE MODE HEAD_DIM 
   if(GEN_RESULT EQUAL 0 AND EXISTS ${GEN_SOURCES_CMAKE})
     include(${GEN_SOURCES_CMAKE})
     set(${OUT_VAR} ${FMHA_GENERATED_SOURCES} PARENT_SCOPE)
+    set(${OUT_VAR}_ENTRY ${FMHA_GENERATED_ENTRY} PARENT_SCOPE)
+    set(${OUT_VAR}_PREPARE_SOURCES ${FMHA_GENERATED_PREPARE_SOURCES} PARENT_SCOPE)
   else()
     message(FATAL_ERROR
       "FMHA source generation failed for ${TARGET_NAME}.\n"
@@ -375,13 +393,32 @@ foreach(HEAD_DIM ${FMHA_FWD_HEAD_DIMS})
         ${FMHA_FWD_DECODE_SOURCE} decode ${HEAD_DIM} ${FORMAT} VARLEN)
     endif()
 
-    cutlass_fmha_add_target(
-      ${PREFILL_TARGET}
-      ${PREFILL_SOURCES}
-      TEST_COMMAND_OPTIONS
-      ${PREFILL_TESTS}
-      ${PREFILL_BLHD_TESTS}
-    )
+    set(_PD_MIXED_SHARE_OPS OFF)
+    if(SYCL_TARGET_INTEL_GPU_CRI AND
+       ((HEAD_DIM EQUAL 128 AND (FORMAT STREQUAL "fp8_e4m3" OR FORMAT STREQUAL "bf16")) OR
+        (HEAD_DIM EQUAL 256 AND FORMAT STREQUAL "bf16")))
+      set(_PD_MIXED_SHARE_OPS ON)
+    endif()
+
+    if(_PD_MIXED_SHARE_OPS)
+      cutlass_fmha_add_ops_library(${PREFILL_TARGET}_ops ${PREFILL_SOURCES_PREPARE_SOURCES})
+      cutlass_fmha_add_target(
+        ${PREFILL_TARGET}
+        ${PREFILL_SOURCES_ENTRY}
+        $<TARGET_OBJECTS:${PREFILL_TARGET}_ops>
+        TEST_COMMAND_OPTIONS
+        ${PREFILL_TESTS}
+        ${PREFILL_BLHD_TESTS}
+      )
+    else()
+      cutlass_fmha_add_target(
+        ${PREFILL_TARGET}
+        ${PREFILL_SOURCES}
+        TEST_COMMAND_OPTIONS
+        ${PREFILL_TESTS}
+        ${PREFILL_BLHD_TESTS}
+      )
+    endif()
 
     if(SYCL_TARGET_INTEL_GPU_CRI AND HEAD_DIM EQUAL 128 AND
        (FORMAT STREQUAL "fp8_e4m3" OR FORMAT STREQUAL "fp8_e5m2"))
@@ -392,13 +429,25 @@ foreach(HEAD_DIM ${FMHA_FWD_HEAD_DIMS})
     endif()
 
     if(DECODE_TARGET)
-      cutlass_fmha_add_target(
-        ${DECODE_TARGET}
-        ${DECODE_SOURCES}
-        TEST_COMMAND_OPTIONS
-        ${DECODE_TESTS}
-        ${DECODE_BLHD_TESTS}
-      )
+      if(_PD_MIXED_SHARE_OPS)
+        cutlass_fmha_add_ops_library(${DECODE_TARGET}_ops ${DECODE_SOURCES_PREPARE_SOURCES})
+        cutlass_fmha_add_target(
+          ${DECODE_TARGET}
+          ${DECODE_SOURCES_ENTRY}
+          $<TARGET_OBJECTS:${DECODE_TARGET}_ops>
+          TEST_COMMAND_OPTIONS
+          ${DECODE_TESTS}
+          ${DECODE_BLHD_TESTS}
+        )
+      else()
+        cutlass_fmha_add_target(
+          ${DECODE_TARGET}
+          ${DECODE_SOURCES}
+          TEST_COMMAND_OPTIONS
+          ${DECODE_TESTS}
+          ${DECODE_BLHD_TESTS}
+        )
+      endif()
     endif()
 
     if(VARLEN_TARGET)
@@ -454,4 +503,57 @@ if(SYCL_TARGET_INTEL_GPU_CRI)
       TEST_COMMAND_OPTIONS ${FMHA_FWD_VARLEN_DECODE_TESTS} ${BLHD_TESTS})
     target_compile_definitions(${TARGET} PRIVATE SHOW_DIFF=1)
   endforeach()
+
+  set(TEST_PD_MIXED_SMOKE
+    "--batch=31 --num_heads_q=16 --num_heads_kv=1 --seq_len_qo=1024 --seq_len_kv=1024"
+    "--seq_len_kv_cache=5120 --page_size=128 --is_causal --layout=NHD --verify=1 --warmup=1 --iterations=3")
+  cutlass_fmha_add_target(
+    06_xe_fmha_fwd_pd_mixed_hdim128_fp8_e4m3
+    06_xe_fmha_fwd_pd_mixed.cpp
+    $<TARGET_OBJECTS:06_xe_fmha_fwd_prefill_hdim128_fp8_e4m3_ops>
+    $<TARGET_OBJECTS:06_xe_fmha_fwd_decode_hdim128_fp8_e4m3_ops>
+    TEST_COMMAND_OPTIONS
+    TEST_PD_MIXED_SMOKE
+  )
+  target_compile_definitions(06_xe_fmha_fwd_pd_mixed_hdim128_fp8_e4m3 PRIVATE
+    FMHA_PD_MIXED_HDIM=128 FMHA_PD_MIXED_BF16=0
+    FMHA_PD_MIXED_PREFILL_PREPARE=fmha_prefill_06_xe_fmha_fwd_prefill_hdim128_fp8_e4m3_prepare_op
+    FMHA_PD_MIXED_DECODE_PREPARE=fmha_decode_06_xe_fmha_fwd_decode_hdim128_fp8_e4m3_prepare_op)
+  target_link_options(06_xe_fmha_fwd_pd_mixed_hdim128_fp8_e4m3 PRIVATE
+    -Xs "-options \"-igc_opts 'VISAOptions=-roundRobinAccSub'\"")
+
+  set(TEST_PD_MIXED_BF16_D128_SMOKE
+    "--batch=127 --num_heads_q=16 --num_heads_kv=2 --seq_len_qo=1024 --seq_len_kv=1024"
+    "--seq_len_kv_cache=5120 --page_size=128 --is_causal --layout=NHD --verify=1 --warmup=1 --iterations=3")
+  cutlass_fmha_add_target(
+    06_xe_fmha_fwd_pd_mixed_hdim128_bf16
+    06_xe_fmha_fwd_pd_mixed.cpp
+    $<TARGET_OBJECTS:06_xe_fmha_fwd_prefill_hdim128_bf16_ops>
+    $<TARGET_OBJECTS:06_xe_fmha_fwd_decode_hdim128_bf16_ops>
+    TEST_COMMAND_OPTIONS
+    TEST_PD_MIXED_BF16_D128_SMOKE
+  )
+  target_compile_definitions(06_xe_fmha_fwd_pd_mixed_hdim128_bf16 PRIVATE
+    FMHA_PD_MIXED_HDIM=128 FMHA_PD_MIXED_BF16=1
+    FMHA_PD_MIXED_PREFILL_PREPARE=fmha_prefill_06_xe_fmha_fwd_prefill_hdim128_bf16_prepare_op
+    FMHA_PD_MIXED_DECODE_PREPARE=fmha_decode_06_xe_fmha_fwd_decode_hdim128_bf16_prepare_op)
+
+  set(TEST_PD_MIXED_BF16_D256_SMOKE
+    "--batch=31 --num_heads_q=8 --num_heads_kv=1 --seq_len_qo=1024 --seq_len_kv=1024"
+    "--seq_len_kv_cache=5120 --page_size=128 --is_causal --layout=NHD --verify=1 --warmup=1 --iterations=3")
+  cutlass_fmha_add_target(
+    06_xe_fmha_fwd_pd_mixed_hdim256_bf16
+    06_xe_fmha_fwd_pd_mixed.cpp
+    $<TARGET_OBJECTS:06_xe_fmha_fwd_prefill_hdim256_bf16_ops>
+    $<TARGET_OBJECTS:06_xe_fmha_fwd_decode_hdim256_bf16_ops>
+    TEST_COMMAND_OPTIONS
+    TEST_PD_MIXED_BF16_D256_SMOKE
+  )
+  target_compile_definitions(06_xe_fmha_fwd_pd_mixed_hdim256_bf16 PRIVATE
+    FMHA_PD_MIXED_HDIM=256 FMHA_PD_MIXED_BF16=1
+    FMHA_PD_MIXED_PREFILL_PREPARE=fmha_prefill_06_xe_fmha_fwd_prefill_hdim256_bf16_prepare_op
+    FMHA_PD_MIXED_DECODE_PREPARE=fmha_decode_06_xe_fmha_fwd_decode_hdim256_bf16_prepare_op)
+  # Isolate per-kernel named_barrier_init counts across 4/8/16/32-SG BF16 d=256 Mono kernels.
+  target_link_options(06_xe_fmha_fwd_pd_mixed_hdim256_bf16 PRIVATE
+    -fsycl-device-code-split=per_kernel)
 endif()
