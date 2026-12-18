@@ -190,6 +190,11 @@ auto prefill_tile(detail::XeFmhaFwdMonoConfig<MonoTag, NumSGs>) {
   return std::make_tuple(false, NumSGs * Traits::kQPerSg, Traits::kKvTileSize,
       Traits::kHeadDim, Traits::kHeadDim, NumSGs, 0);
 }
+
+constexpr auto decode_tile = [](auto config, auto) {
+  auto tile = prefill_tile(config);
+  return std::make_tuple(std::get<1>(tile), std::get<2>(tile), std::get<5>(tile));
+};
 #endif
 
 } // namespace
@@ -670,10 +675,7 @@ TEST(XE_FMHA_Fwd_Api, d256_nhd_varlen_measured_packed_tiles) {
 #if !INTEL_TARGET_XE35
   GTEST_SKIP() << "Measured decode tiles target CRI";
 #else
-  auto selected = [](auto config, auto) {
-    auto tile = prefill_tile(config);
-    return std::make_tuple(std::get<1>(tile), std::get<2>(tile), std::get<5>(tile));
-  };
+  auto selected = decode_tile;
   // BHLD shares the NHD tiles; `bhld` overrides them where the NHD tile is a per-head loop,
   // which needs a page table.
   struct TileCase {
@@ -1153,6 +1155,34 @@ TEST(XE_FMHA_Fwd_Api, layout_detection_avoids_int32_stride_overflow) {
 }
 
 #if INTEL_TARGET_XE35
+TEST(XE_FMHA_Fwd_Api, d128_bf16_packed_gqa_decode_tiles) {
+  auto tile = [](int heads_q, int heads_kv, int length, int pitch = 0) {
+    FmhaFwdArguments args;
+    args.batch = 16;
+    args.num_heads_kv = heads_kv;
+    args.num_heads_q = heads_q;
+    args.head_size_qk = args.head_size_vo = 128;
+    args.seq_len_qo = 1;
+    args.seq_len_kv = length;
+    args.stride_q = pitch ? hnd_stride(heads_q, 1, 128) : nhd_stride(heads_q, 1, 128);
+    args.stride_k = args.stride_v = pitch ? hnd_stride(heads_kv, pitch, 128)
+                                          : nhd_stride(heads_kv, length, 128);
+    auto selected = [](auto config, auto schedule) {
+      using Tiles = typename decltype(config)::TileConfiguration;
+      auto output = cute::get<2>(Tiles{});
+      return std::tuple_cat(decode_tile(config, schedule), std::make_tuple(int(cute::get<1>(output))));
+    };
+    return detail::XeFmhaFwdDecodeBase<128>::select<detail::dtype::Bf16>(args, selected);
+  };
+  // (Q rows, KV columns, subgroups, output width). A 1024-row HND pitch is aligned to 256 KiB.
+  EXPECT_EQ(tile(32, 4, 1024), std::make_tuple(8, 64, 4, 128));
+  EXPECT_EQ(tile(32, 4, 1025), std::make_tuple(8, 128, 8, 128));
+  EXPECT_EQ(tile(128, 8, 512, 1024), std::make_tuple(16, 256, 8, 128));
+  EXPECT_EQ(tile(128, 8, 512, 512), std::make_tuple(16, 128, 8, 128));
+  EXPECT_EQ(tile(128, 8, 513, 768), std::make_tuple(16, 128, 16, 128));
+  EXPECT_EQ(tile(128, 8, 513, 1024), std::make_tuple(16, 128, 16, 64));
+}
+
 TEST(XE_FMHA_Fwd_Api, d128_nhd_decode_selects_expected_kv_tiles) {
   sycl::queue queue{sycl::property::queue::in_order{}};
   auto kv_tile = [](auto config, auto...) { return decltype(config)::kKvTileSize; };

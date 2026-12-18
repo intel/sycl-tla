@@ -481,6 +481,8 @@ struct XeFmhaFwdDecodeBase<128> {
     using ShapePV16KV512_V64   = Shape<_16, _64,  _512>;
 
     // Larger-KV (BLK_K=256) and full-V (V=128) shapes for BF16 short/medium-cache decode.
+    using ShapeQK8KV64         = Shape<_8,  _64, _128>;
+    using ShapePV8KV64         = Shape<_8,  _64, _64>;
     using ShapeQK8KV256        = Shape<_8,  _256, QKTileK>;
     using ShapePV8KV256_V64    = Shape<_8,  _64,  _256>;
     using ShapePV8KV256_V128   = Shape<_8,  _128, _256>;
@@ -778,6 +780,25 @@ struct XeFmhaFwdDecodeBase<128> {
         return FMHA_RUN_GQA_PREFETCH(ShapeQK32, ShapePV32, ShapeOut32, SubgroupLayoutQK32_2x8);
     }
     if constexpr (dtype::is_bf16<D>) {
+      // Keep the previous tiles for head-major pitches that can concentrate
+      // concurrent head accesses on the same memory partitions.
+      constexpr int pitch_period = 256 * 1024 / sizeof(ElementK);
+      const bool aligned_k = !fmha_is_nhd(args.stride_k, args.num_heads_kv)
+                          && args.stride_k.head % pitch_period == 0;
+      const bool aligned_v = !fmha_is_nhd(args.stride_v, args.num_heads_kv)
+                          && args.stride_v.head % pitch_period == 0;
+      if (use_packed_gqa && q_len == 1 && total_kv_len <= 1024 && !aligned_k && !aligned_v) {
+        // fmha-split-label: bf16_rows8_kv64_full_v
+        if (base_units >= 64 && total_rows <= 8)
+          return FMHA_RUN_GQA_ONE_NOPREFETCH(ShapeQK8KV64, ShapePV8KV64, ShapeOut8, SubgroupLayoutQK8KV128);
+        if (base_units >= 128 && total_rows > 8 && total_rows <= 16) {
+          // fmha-split-label: bf16_rows16_kv128_full_v_8sg
+          if (total_kv_len <= 512)
+            return FMHA_RUN_GQA_ONE_NOPREFETCH(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16KV128);
+          // fmha-split-label: bf16_rows16_kv128_full_v_16sg
+          return FMHA_RUN_GQA_ONE_NOPREFETCH(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16);
+        }
+      }
       // fmha-split-label: bf16_kv256_v64_rows8_8sg
       if (use_packed_gqa && total_rows <= 8 && base_units >= 16
           && ((base_units < 64 && total_kv_len <= 512)
