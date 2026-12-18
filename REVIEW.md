@@ -28,8 +28,10 @@ review miss shows a rule is missing.
 - Compiles and passes CI, fails only on real HW — usually a dead macro guard (above), or a GRF /
   spill limit issue only visible via `IGC_ShaderDumpEnable` / `ZEInfo`, not from the build log. A
   kernel variant that raises register pressure (wider tiles, more accumulators/fragments) without
-  checking the GRF spill ceiling (512 GRF on Xe3p kernels that request `intelex::grf_size<512>`,
-  256 on earlier targets) is the usual way this gets introduced.
+  checking the GRF spill ceiling (512 GRF on Xe3p kernels that request `intelex::maximum_registers<512>`,
+  256 on earlier targets) is the usual way this gets introduced. `intelex::grf_size<512>` is not a
+  512-GRF request in an ahead-of-time build: DPC++ drops it without a diagnostic and IGC picks the
+  GRF count itself. Request 512 GRF with `intelex::maximum_registers<512>`.
 - A new tile/GEMM shape fails as an opaque CuTe `static_assert` deep in template instantiation —
   ask for the actual shape and which constraint it tripped (e.g. an N dimension that must be a
   multiple of 256), not just "doesn't compile."

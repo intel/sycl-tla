@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 
 /*
   The per-block device code shared by every tiled causal conv1d prefill:
@@ -1029,7 +1030,11 @@ template <int Grf>
 inline auto make_kernel_props() {
   namespace syclex = sycl::ext::oneapi::experimental;
   namespace intelex = sycl::ext::intel::experimental;
-  return syclex::properties{syclex::sub_group_size<kSubGroupSize>, intelex::grf_size<Grf>};
+  // DPC++ drops grf_size<512> in ahead-of-time builds; maximum_registers<512> reaches IGC.
+  if constexpr (Grf == 512)
+    return syclex::properties{syclex::sub_group_size<kSubGroupSize>, intelex::maximum_registers<512>};
+  else
+    return syclex::properties{syclex::sub_group_size<kSubGroupSize>, intelex::grf_size<Grf>};
 }
 
 /// A kernel body that carries its launch properties through get(properties_tag),
