@@ -53,6 +53,7 @@
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 
 // CUTE_DEVICE / CUTE_UNROLL, and the XE_LOAD / XE_STORE atoms of the fp32 state path.
 #include <cute/config.hpp>
@@ -623,8 +624,15 @@ void launch_recurrent(
   namespace syclex = sycl::ext::oneapi::experimental;
   namespace intelex = sycl::ext::intel::experimental;
 
-  syclex::properties props{syclex::sub_group_size<sub_group_size>,
-                           intelex::grf_size<Tile::grf_size>};
+  // DPC++ drops grf_size<512> in ahead-of-time builds; maximum_registers<512> reaches IGC.
+  auto props = [] {
+    if constexpr (Tile::grf_size == 512)
+      return syclex::properties{syclex::sub_group_size<sub_group_size>,
+                                intelex::maximum_registers<512>};
+    else
+      return syclex::properties{syclex::sub_group_size<sub_group_size>,
+                                intelex::grf_size<Tile::grf_size>};
+  }();
 
   const int num_v_buckets = (p.head_v_dim + Tile::v_dim_per_group - 1) / Tile::v_dim_per_group;
   sycl::range<3> local(1, 1, Tile::group_size);

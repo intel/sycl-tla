@@ -35,6 +35,7 @@
 #include <sycl/sycl.hpp>
 #include <cute/util/compat.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 #include <cute/tensor.hpp>
 #include "cutlass/kernel_hardware_info.h"
 #include "cutlass/platform/platform.h"
@@ -4074,7 +4075,7 @@ void kernel_launcher(
   syclex::properties kernel_props{
       syclex::sub_group_size<cute::detail::subgroup_size>,
 #if defined(XPU_ENABLED_XE3P)
-      intelex::grf_size<512>
+      intelex::maximum_registers<512>
 #else
       intelex::grf_size<256>
 #endif

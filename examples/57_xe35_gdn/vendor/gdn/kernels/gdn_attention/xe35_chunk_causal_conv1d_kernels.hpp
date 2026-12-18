@@ -33,6 +33,7 @@
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -329,8 +330,13 @@ template <int GrfSize = kConvGrfSize>
 inline auto make_conv_kernel_props() {
   namespace syclex = sycl::ext::oneapi::experimental;
   namespace intelex = sycl::ext::intel::experimental;
-  return syclex::properties{syclex::sub_group_size<sub_group_size>,
-                            intelex::grf_size<GrfSize>};
+  // DPC++ drops grf_size<512> in ahead-of-time builds; maximum_registers<512> reaches IGC.
+  if constexpr (GrfSize == 512)
+    return syclex::properties{syclex::sub_group_size<sub_group_size>,
+                              intelex::maximum_registers<512>};
+  else
+    return syclex::properties{syclex::sub_group_size<sub_group_size>,
+                              intelex::grf_size<GrfSize>};
 }
 
 }  // namespace gdn::detail
