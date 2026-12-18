@@ -33,6 +33,7 @@
 
 #include "cutlass/cutlass.h"
 #include "cutlass/gemm/dispatch_policy.hpp"
+#include "cutlass/gemm/collective/xe_padded_layout.hpp"
 #include "cutlass/fp8_to_fp16.h"
 
 #include "cute/algorithm/functional.hpp"
@@ -140,8 +141,10 @@ struct CollectiveMma<MainloopIntelW8A8<Stages, Schedule>, TileShape_, ElementA_,
 
     auto [M,N,K,L] = problem_shape;
 
-    auto mA_mkl = make_tensor(make_gmem_ptr(args.ptr_A), make_layout(make_shape(M, K, L), args.dA));
-    auto mB_nkl = make_tensor(make_gmem_ptr(args.ptr_B), make_layout(make_shape(N, K, L), args.dB));
+    auto mA_mkl = make_tensor(make_gmem_ptr(args.ptr_A),
+                                cutlass::gemm::collective::make_padded_layout<sizeof_bits<ElementA>::value>(make_shape(M, K, L), args.dA));
+    auto mB_nkl = make_tensor(make_gmem_ptr(args.ptr_B),
+                                cutlass::gemm::collective::make_padded_layout<sizeof_bits<ElementB>::value>(make_shape(N, K, L), args.dB));
     Copy_A tiled_copy_a{Copy_A{}.with(mA_mkl)};
     Copy_B tiled_copy_b{Copy_B{}.with(mB_nkl)};
 
@@ -161,9 +164,13 @@ struct CollectiveMma<MainloopIntelW8A8<Stages, Schedule>, TileShape_, ElementA_,
     bool implementable = true;
 
     constexpr int min_aligned_elements_A = copy_alignment_bits / sizeof_bits<ElementA>::value;
-    implementable &= cutlass::detail::check_alignment<min_aligned_elements_A>(cute::make_shape(M,K,L), args.dA);
+    implementable &= cutlass::gemm::collective::check_pitch_alignment<min_aligned_elements_A>(cute::make_shape(M,K,L), args.dA);
     constexpr int min_aligned_elements_B = copy_alignment_bits / sizeof_bits<ElementB>::value;
-    implementable &= cutlass::detail::check_alignment<min_aligned_elements_B>(cute::make_shape(N,K,L), args.dB);
+    implementable &= cutlass::gemm::collective::check_pitch_alignment<min_aligned_elements_B>(cute::make_shape(N,K,L), args.dB);
+    // A K-contiguous operand's K must be a whole 4-byte surface width: the 2D block surface then ends exactly
+    // at K, the hardware zero-fills the last k tile past it, and the row padding is never read as data.
+    implementable &= cutlass::gemm::collective::check_contiguous_k_alignment<sizeof_bits<ElementA>::value, StrideA>(K);
+    implementable &= cutlass::gemm::collective::check_contiguous_k_alignment<sizeof_bits<ElementB>::value, StrideB>(K);
 
     if (L > 1) {
       constexpr int min_batch_aligned_elements_A = batch_alignment_bits / sizeof_bits<ElementA>::value;

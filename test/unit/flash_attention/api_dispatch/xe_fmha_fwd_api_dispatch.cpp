@@ -35,6 +35,7 @@
            configurations are stand-ins, so no attention kernel is compiled.
 */
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -47,8 +48,10 @@
 
 #include "flash_attention_v2/device/mha_fwd_entry.hpp"
 #include "flash_attention_v2/device/decode/mha_fwd_decode_base.hpp"
+#include "flash_attention_v2/device/decode/mha_fwd_decode_mixed_precision.hpp"
 #include "flash_attention_v2/device/decode/mha_fwd_decode_varlen.hpp"
 #include "flash_attention_v2/device/prefill/mha_fwd_prefill_varlen.hpp"
+#include "flash_attention_v2/utils/mha_xe35_zebin_patch.hpp"
 #include "06_xe_fmha_fwd_dispatch.hpp"
 
 namespace {
@@ -101,6 +104,7 @@ template <class Format>
 struct RecordingConfig {
   struct Traits {
     static constexpr bool BlockScale = Format::BlockScale;
+    static constexpr bool kGqaFusion = false;
   };
   static constexpr bool kDisableGqaKVPrefetch = false;
   static constexpr bool kKvDequantEnabled = false;
@@ -148,6 +152,27 @@ FmhaFwdStride nhd_stride(int heads, int rows, int dim) {
   return {heads * dim, dim, heads * rows * dim};
 }
 
+// The flat decode kernels are dispatched as visit(config) without a schedule. Wraps a
+// visitor taking (config, schedule) so that those calls compile and return a
+// default-constructed R (an empty vector, false, ...).
+template <class R, class Visit>
+struct FlatAware {
+  Visit visit;
+
+  template <class Config, class Schedule>
+  R operator()(Config config, Schedule schedule) const {
+    return visit(config, schedule);
+  }
+  template <class Config>
+  R operator()(Config) const {
+    return R{};
+  }
+};
+template <class R, class Visit>
+FlatAware<R, Visit> flat_aware(Visit visit) {
+  return {visit};
+}
+
 template <bool Causal, bool BlockScale, class ShapeQK, class ShapePV, class ShapeOut,
           class SubgroupLayoutQK, class SubgroupLayoutPV, int PipelineStages,
           class ElementQ, class ElementK, class ElementV, class ElementScale, bool GqaFusion>
@@ -169,6 +194,33 @@ class PageDivisionKernel;
 #define FMHA_TEST_SUB_GROUP_16 [[sycl::reqd_sub_group_size(16)]]
 #else
 #define FMHA_TEST_SUB_GROUP_16
+#endif
+
+#if INTEL_TARGET_XE35
+TEST(XE_FMHA_Fwd_Api, xe35_emvec_requires_all_consumers) {
+  constexpr size_t kStepBytes = 6 * 16;
+  std::array<detail::Xe35EmvecStep, 64> steps{};
+  std::vector<uint8_t> text(steps.size() * kStepBytes);
+  for (size_t step = 0; step < steps.size(); ++step) {
+    auto* inst = text.data() + step * kStepBytes;
+    detail::xe35_write_inst16(inst, 0,  0xcd0602a88014115bULL, 0x4805f9170a0acb04ULL);
+    detail::xe35_write_inst16(inst, 16, 0xcd0502a080101138ULL, 0x33010cd04ULL);
+    detail::xe35_write_inst16(inst, 32, 0xce0502a080100038ULL, 0x33010ce04ULL);
+    detail::xe35_write_inst16(inst, 48, 0x48060a908014a061ULL, 0x30010cd04ULL);
+    uint64_t const subreg = (step & 1) << 51;
+    detail::xe35_write_inst16(inst, 64, 0x4a0709c080100061ULL | subreg, 0x300204804ULL);
+    detail::xe35_write_inst16(inst, 80, 0x4a0709c280101961ULL | subreg, 0x300204904ULL);
+  }
+  auto const offsets = detail::xe35_collect_isa_offsets(text.data(), text.size());
+  auto matches = [&] { return detail::xe35_match_emvec(text.data(), text.size(), offsets, steps); };
+  ASSERT_TRUE(matches());
+  auto* last = text.data() + text.size() - kStepBytes;
+  detail::xe35_write_hi(last, 32, 0x33010cd04ULL);
+  EXPECT_FALSE(matches());
+  detail::xe35_write_hi(last, 32, 0x33010ce04ULL);
+  detail::xe35_write_hi(last, 48, 0x30010ce04ULL);
+  EXPECT_FALSE(matches());
+}
 #endif
 
 TEST(XE_FMHA_Fwd_Api, dispatch_parts_runs_the_part_of_the_selected_format) {
@@ -403,7 +455,7 @@ TEST(XE_FMHA_Fwd_Api, d256_prefill_nhd_gqa_tiles) {
 #if INTEL_TARGET_XE35
       int64_t const original_wgs = ((int64_t(args.seq_len_qo) + 511) / 512) *
           args.num_heads_q * args.batch;
-      use_small = nhd && args.num_heads_q > args.num_heads_kv &&
+      use_small = args.num_heads_q > args.num_heads_kv &&
           original_wgs > num_xe_cores;
 #endif
       auto expected = std::make_tuple(args.is_causal, 256, 64, 64, 64, 32, 2);
@@ -504,13 +556,13 @@ TEST(XE_FMHA_Fwd_Api, single_query_row_layout) {
 
 #if INTEL_TARGET_XE35
 TEST(XE_FMHA_Fwd_Api, d256_bf16_nhd_decode_packs_gqa_like_varlen) {
-  auto selected = [](auto config, auto schedule) {
+  auto selected = flat_aware<std::vector<int>>([](auto config, auto schedule) {
     using Schedule = decltype(schedule);
     constexpr bool persistent = cute::is_same_v<typename Schedule::Scheduler,
         MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler>;
     return std::vector<int>{persistent, Schedule::BlhdLayout, Schedule::DisableGqaKVPrefetch,
                             decltype(config)::kKvTileSize, decltype(config)::SGTileQ};
-  };
+  });
   for (int group : {8, 16}) {
     for (int batch : {1, 2, 4, 8, 16, 32, 128, 2048}) {
       for (int length : {2, 128, 256, 512, 1024, 2048, 4096, 32768, 131072}) {
@@ -578,14 +630,14 @@ TEST(XE_FMHA_Fwd_Api, d256_nhd_varlen_short_kv_tiles) {
                               : hnd_stride(args.num_heads_q, 1, 256);
           args.stride_k = nhd ? nhd_stride(args.num_heads_kv, length, 256)
                               : hnd_stride(args.num_heads_kv, length, 256);
-          bool const short_kv = nhd && (group == 8 || group == 16) && length <= 64
+          bool const short_kv = (group == 8 || group == 16) && length <= 64
               && (length <= 16 || batch * args.num_heads_kv <= 2048);
           bool const per_head = nhd && batch * args.num_heads_kv <= 4
               && ((group == 8 && length <= 256) || (group == 16 && length <= 128));
           int const expected = per_head ? (length <= 64 ? 16 : 128)
               : short_kv ? (length <= 32 ? 16 : 64) : 128;
           EXPECT_EQ(detail::XeFmhaFwdDecodeVarlen<256>::select<detail::dtype::Bf16>(args, tile), expected);
-          EXPECT_EQ(detail::XeFmhaFwdDecodeVarlen<256>::select<detail::dtype::Fp8E4M3>(args, tile), 256);
+          EXPECT_EQ(detail::XeFmhaFwdDecodeVarlen<256>::select<detail::dtype::Fp8E4M3>(args, tile), 128);
         }
       }
     }
@@ -600,14 +652,17 @@ TEST(XE_FMHA_Fwd_Api, d256_nhd_varlen_measured_packed_tiles) {
     auto tile = prefill_tile(config);
     return std::make_tuple(std::get<1>(tile), std::get<2>(tile), std::get<5>(tile));
   };
+  // BHLD shares the NHD tiles; `bhld` overrides them where the NHD tile is a per-head loop,
+  // which needs a page table.
   struct TileCase {
     int group, batch, length, page_size, rows, kv, subgroups;
+    std::tuple<int, int, int> bhld = {0, 0, 0};
   };
   for (auto c : {
-      TileCase{16, 1, 128, 256, 4, 128, 4},
+      TileCase{16, 1, 128, 256, 4, 128, 4, {16, 128, 16}},
       TileCase{16, 1, 129, 256, 16, 128, 16},
       TileCase{16, 4, 256, 256, 16, 128, 16},
-      TileCase{8, 1, 64, 256, 4, 16, 1},
+      TileCase{8, 1, 64, 256, 4, 16, 1, {8, 64, 4}},
       TileCase{8, 8, 32, 256, 8, 16, 2},
       TileCase{16, 8, 32, 256, 16, 16, 4},
       TileCase{16, 8, 256, 256, 16, 64, 16},
@@ -620,7 +675,7 @@ TEST(XE_FMHA_Fwd_Api, d256_nhd_varlen_measured_packed_tiles) {
       TileCase{8, 2048, 64, 256, 16, 128, 16},
       TileCase{8, 2048, 128, 64, 8, 128, 8},
       TileCase{8, 128, 4096, 256, 16, 128, 16},
-      TileCase{8, 64, 4096, 256, 8, 128, 8}}) {
+      TileCase{8, 64, 4096, 256, 8, 64, 4}}) {
     SCOPED_TRACE(testing::Message() << "group=" << c.group << " batch=" << c.batch
         << " length=" << c.length << " page_size=" << c.page_size);
     FmhaFwdArguments args;
@@ -635,11 +690,13 @@ TEST(XE_FMHA_Fwd_Api, d256_nhd_varlen_measured_packed_tiles) {
     EXPECT_EQ(detail::XeFmhaFwdDecodeVarlen<256>::select<detail::dtype::Bf16>(args, selected),
               std::make_tuple(c.rows, c.kv, c.subgroups));
     EXPECT_EQ(detail::XeFmhaFwdDecodeVarlen<256>::select<detail::dtype::Fp8E4M3>(args, selected),
-              std::make_tuple(c.group, 256, c.group));
+              std::make_tuple(c.group, 128, c.group / 2));
     args.stride_q = hnd_stride(args.num_heads_q, 1, 256);
     args.stride_k = hnd_stride(args.num_heads_kv, c.length, 256);
+    auto const bhld_expected = std::get<0>(c.bhld) != 0
+        ? c.bhld : std::make_tuple(c.rows, c.kv, c.subgroups);
     EXPECT_EQ(detail::XeFmhaFwdDecodeVarlen<256>::select<detail::dtype::Bf16>(args, selected),
-              std::make_tuple(c.group, 128, c.group));
+              bhld_expected);
   }
 #endif
 }
@@ -670,7 +727,7 @@ void check_bf16_kvfp8_decode_format() {
             bool const short_kv = nhd && group > 1 && group <= 32 && kv <= 128;
             bool const fused = short_kv && !(group <= 16 && int64_t(batch) * args.num_heads_q <= 2 * cores);
             bool const wide = short_kv || (nhd && group > 1 && group <= 32 && int64_t(batch) * heads <= cores);
-            Select::select<Format>(args, [&](auto config, auto schedule) {
+            Select::select<Format>(args, flat_aware<void>([&](auto config, auto schedule) {
               using Config = decltype(config);
               using Schedule = decltype(schedule);
               static_assert(std::is_same_v<typename Config::Traits::ElementQ, cutlass::bfloat16_t>);
@@ -686,7 +743,7 @@ void check_bf16_kvfp8_decode_format() {
               EXPECT_EQ(Schedule::DisableGqaKVPrefetch, short_kv ? 1 : -1);
               EXPECT_EQ((std::is_same_v<Config, Select::MixedConfig<Format, 8, 64>>),
                         wide && !fused && group <= 8);
-            });
+            }));
           }
         }
       }
@@ -831,7 +888,7 @@ TEST(XE_FMHA_Fwd_Api, d256_nhd_varlen_per_head_selection) {
 }
 
 TEST(XE_FMHA_Fwd_Api, d256_nhd_packed_decode_preserves_other_paths) {
-  auto blhd = [](auto, auto schedule) { return decltype(schedule)::BlhdLayout; };
+  auto blhd = flat_aware<bool>([](auto, auto schedule) { return decltype(schedule)::BlhdLayout; });
   FmhaFwdArguments args;
   args.num_heads_q = 16;
   args.num_heads_kv = 2;
@@ -846,7 +903,54 @@ TEST(XE_FMHA_Fwd_Api, d256_nhd_packed_decode_preserves_other_paths) {
   args.seq_len_qo = 2;
   EXPECT_FALSE(detail::XeFmhaFwdDecodeBase<256>::select<detail::dtype::Bf16>(args, blhd));
   args.seq_len_qo = 1;
+  EXPECT_TRUE(detail::XeFmhaFwdDecodeBase<256>::select<detail::dtype::Fp8E4M3>(args, blhd));
+  args.seq_len_qo = 2;
   EXPECT_FALSE(detail::XeFmhaFwdDecodeBase<256>::select<detail::dtype::Fp8E4M3>(args, blhd));
+}
+#endif
+
+#if INTEL_TARGET_XE35
+// The flat decode kernels are visited with a configuration only.
+struct FlatProbe {
+  template <class Config, class Schedule>
+  bool operator()(Config, Schedule) const { return false; }
+  template <class Config>
+  bool operator()(Config) const { return true; }
+};
+
+TEST(XE_FMHA_Fwd_Api, d256_blhd_decode_selects_flat_kernels) {
+  using Base = detail::XeFmhaFwdDecodeBase<256>;
+  auto make = [](int hkv, int group, int batch, int length, bool nhd) {
+    FmhaFwdArguments args;
+    args.num_heads_kv = hkv;
+    args.num_heads_q = hkv * group;
+    args.batch = batch;
+    args.head_size_qk = args.head_size_vo = 256;
+    args.seq_len_qo = args.seq_len_kv = 1;
+    args.seq_len_kv_cache = length - 1;
+    args.stride_q = nhd ? nhd_stride(args.num_heads_q, 1, 256) : hnd_stride(args.num_heads_q, 1, 256);
+    args.stride_k = nhd ? nhd_stride(hkv, length, 256) : hnd_stride(hkv, length, 256);
+    return args;
+  };
+  FlatProbe probe;
+  // bf16 KV: Hkv 4 / G4 from batch 16; Hkv 2 / G8 from batch 64 (or batch 32 with KV >= 4000); never G16.
+  EXPECT_TRUE(Base::select<detail::dtype::Bf16>(make(4, 4, 16, 1024, true), probe));
+  EXPECT_FALSE(Base::select<detail::dtype::Bf16>(make(4, 4, 16, 1024, false), probe));
+  EXPECT_FALSE(Base::select<detail::dtype::Bf16>(make(4, 4, 8, 1024, true), probe));
+  EXPECT_FALSE(Base::select<detail::dtype::Bf16>(make(4, 4, 16, 256, true), probe));
+  EXPECT_TRUE(Base::select<detail::dtype::Bf16>(make(2, 8, 64, 1024, true), probe));
+  EXPECT_TRUE(Base::select<detail::dtype::Bf16>(make(2, 8, 32, 4096, true), probe));
+  EXPECT_FALSE(Base::select<detail::dtype::Bf16>(make(2, 8, 32, 1024, true), probe));
+  EXPECT_FALSE(Base::select<detail::dtype::Bf16>(make(4, 16, 64, 4096, true), probe));
+
+  // Varlen bf16 Q + fp8 KV on the bf16 MMA: paged, Hkv 4 / G4, batch >= 32, KV >= 8000.
+  int cumulative[2] = {0, 1};
+  FmhaFwdArguments args = make(4, 4, 32, 8000, true);
+  args.page_size = 64;
+  args.cu_seqlens_q = cumulative;
+  args.cu_seqlens_kv = cumulative;
+  using Varlen = detail::XeFmhaFwdDecodeVarlen<256>;
+  EXPECT_TRUE(Varlen::select<detail::dtype::Qbf16KvFp8E4M3MmaBf16>(args, probe));
 }
 #endif
 
@@ -1011,3 +1115,58 @@ TEST(XE_FMHA_Fwd_Api, device_buffer_lives_in_the_context_of_its_queue) {
   EXPECT_EQ(buffer.get(), nullptr);
   EXPECT_EQ(buffer.size(), 0u);
 }
+
+TEST(XE_FMHA_Fwd_Api, layout_detection_avoids_int32_stride_overflow) {
+  // Large HND head stride where num_heads * stride.head overflows int32 into a negative value.
+  FmhaFwdStride const large_hnd{/*seq=*/128, /*head=*/(1 << 29), /*batch=*/0};
+  EXPECT_FALSE(detail::fmha_is_nhd(large_hnd, 8));
+
+  FmhaFwdArguments args;
+  args.num_heads_q = 64;
+  args.num_heads_kv = 8;
+  args.seq_len_qo = 1;
+  args.stride_q = {128, 128, 64 * 128};
+  args.stride_k = large_hnd;
+  EXPECT_FALSE(detail::fmha_blhd_layout(args));
+}
+
+#if INTEL_TARGET_XE35
+TEST(XE_FMHA_Fwd_Api, d128_nhd_decode_selects_expected_kv_tiles) {
+  sycl::queue queue{sycl::property::queue::in_order{}};
+  auto kv_tile = [](auto config, auto...) { return decltype(config)::kKvTileSize; };
+
+  // Block-scaled mixed precision (q=4, total_rows=32) keeps KV=256 above 10240 on strided NHD,
+  // while non-block-scaled fp16 Q + fp8 KV switches to KV=128 to avoid L2 thrashing.
+  FmhaFwdArguments args = make_args(queue, "fp16");
+  args.batch = 16;
+  args.num_heads_q = 64;
+  args.num_heads_kv = 8;
+  args.seq_len_qo = 4;
+  args.seq_len_kv = 4;
+  args.seq_len_kv_cache = 12288;
+  args.head_size_qk = args.head_size_vo = 128;
+  args.is_causal = true;
+  args.stride_q = nhd_stride(64, 4, 128);
+  args.stride_k = nhd_stride(8, 12292, 128);
+  EXPECT_EQ((detail::XeFmhaFwdDecodeMixedPrecision<128>::select<
+                 detail::dtype::Qfp16KvMxFp8E4M3MmaFp16>(args, kv_tile)), 256);
+  EXPECT_EQ((detail::XeFmhaFwdDecodeMixedPrecision<128>::select<
+                 detail::dtype::Qfp16KvFp8E4M3MmaFp16>(args, kv_tile)), 128);
+
+  // Varlen d128 strided NHD switches to KV=256 for large grids (base_units >= 256) above 8192.
+  FmhaFwdArguments varlen_args = make_args(queue, "fp16");
+  varlen_args.batch = 32;
+  varlen_args.num_heads_q = 64;
+  varlen_args.num_heads_kv = 8;
+  varlen_args.seq_len_qo = 1;
+  varlen_args.seq_len_kv = 1;
+  varlen_args.seq_len_kv_cache = 12288;
+  varlen_args.head_size_qk = varlen_args.head_size_vo = 128;
+  varlen_args.stride_q = {128, 128, 64 * 128};
+  varlen_args.stride_k = nhd_stride(8, 12289, 128);
+  EXPECT_EQ((detail::XeFmhaFwdDecodeVarlen<128>::select<
+                 detail::dtype::Qfp16KvFp8E4M3MmaFp16>(varlen_args, kv_tile)), 256);
+  EXPECT_EQ((detail::XeFmhaFwdDecodeVarlen<128>::select<
+                 detail::dtype::Qfp16KvMxFp8E4M3MmaFp16>(varlen_args, kv_tile)), 256);
+}
+#endif

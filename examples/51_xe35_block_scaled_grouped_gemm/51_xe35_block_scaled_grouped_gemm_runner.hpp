@@ -51,9 +51,12 @@
 #include "cutlass/util/device_memory.h"
 #include "cutlass/util/packed_stride.hpp"
 #include "cutlass/util/reference/device/gemm_complex.h"
+#include "cutlass/util/reference/host/gemm_complex_mkl.h"
+#include "cutlass/util/reference/host/tensor_compare.h"
 #include "cutlass/util/reference/device/tensor_compare.h"
 #include "sycl_common.hpp"
 #include "helper.h"
+#include "cutlass/util/verify_mode.hpp"
 #include "cutlass/util/mixed_dtype_utils.hpp"
 #include <cfloat>
 using namespace cute;
@@ -68,7 +71,8 @@ struct Options {
   bool help;
   bool error;
 
-  int m, n, k, l, iterations, groups, verify;
+  int m, n, k, l, iterations, groups;
+  cutlass::VerifyMode verify;
   float alpha, beta;
   std::vector<typename ProblemShape::UnderlyingProblemShape> problem_sizes_host;
 
@@ -102,7 +106,10 @@ struct Options {
     cmd.get_cmd_line_argument("alpha", alpha, 1.f);
     cmd.get_cmd_line_argument("beta", beta, 0.f);
     cmd.get_cmd_line_argument("iterations", iterations, 100);
-    cmd.get_cmd_line_argument("verify", verify, 1);
+    if (!cutlass::parse_verify_mode(cmd, verify)) {
+      error = true;
+      return;
+    }
 
     assert(groups >= 2);
     problem_sizes_host.clear();
@@ -126,7 +133,7 @@ struct Options {
       << "  --alpha=<s32>               Epilogue scalar alpha\n"
       << "  --beta=<s32>                Epilogue scalar beta\n\n"
       << "  --iterations=<int>          Iterations\n\n"
-      << "  --verify=<int>              Specify whether to verify.\n\n";
+      << "  --verify=<0|1|2>            0|none, 1|device (default), 2|host\n";
 
     return out;
   }
@@ -356,52 +363,102 @@ struct ExampleRunner {
                             typename Gemm::GemmKernel::TileSchedulerArguments{1, RasterOrderOptions::AlongN});
 
   }
-  bool verify(const Options &options) {
-    bool passed = true;
+  /// The reference GEMM of verify() for one group: `gemm` is the device GemmComplex or the host
+  /// GemmComplexMkl (MKL when the build links it, else the loop reference); same arguments.
+  template <class ReferenceGemm, class ElementA_, class ElementB_, class ElementC_>
+  static void reference_gemm(ReferenceGemm gemm, int M, int N, int K,
+                             ElementAccumulator alpha, ElementAccumulator beta,
+                             ElementA_* A, ElementB_* B, ElementC_* C, ElementOutput* D) {
+    gemm(cutlass::gemm::GemmCoord{M, N, K},
+         alpha,
+         cutlass::TensorRef(A, LayoutA::packed({M, K})),
+         cutlass::ComplexTransform::kNone,
+         cutlass::TensorRef(B, LayoutB::packed({K, N})),
+         cutlass::ComplexTransform::kNone,
+         beta,
+         cutlass::TensorRef(C, LayoutC::packed({M, N})),
+         cutlass::TensorRef(D, LayoutD::packed({M, N})),
+         ElementAccumulator(0),
+         1,     // batch_count
+         M * K, // batch_stride_A
+         K * N, // batch_stride_B
+         M * N, // batch_stride_C
+         M * N  // batch_stride_D
+        );
+  }
+
+  /// Prints the first mismatches of a failed check (host copies of the reference and of D).
+  static void print_mismatches(std::vector<ElementOutput> const& ref_D, std::vector<ElementOutput> const& D,
+                               ElementOutput epsilon, ElementOutput non_zero_floor, int max_print = 10) {
+    int printed = 0;
+    for (std::size_t i = 0; i < D.size() && printed < max_print; ++i) {
+      if (!cutlass::relatively_equal(ref_D[i], D[i], epsilon, non_zero_floor)) {
+        // std::cout, not printf: SYCL builds define printf as a macro for the device printf.
+        std::cout << "i: " << i << " , ref: " << static_cast<float>(ref_D[i])
+                  << ", comp: " << static_cast<float>(D[i]) << "\n";
+        ++printed;
+      }
+    }
+  }
+
+  /// --verify=1|device (on_host false) and --verify=2|host (on_host true), per group: the same
+  /// reference GEMM and tolerances; only where the reference and the compare run differs. Both
+  /// check the D of the run before the timed loop.
+  bool verify(const Options &options, bool on_host = false) {
     ElementOutput const epsilon(1e-2f);
     ElementOutput const non_zero_floor(1e-4f);
-    for (int i = 0; i < options.groups; i++){
+    for (int i = 0; i < options.groups; i++) {
       Shape<int, int, int, int> problem_size = append<4>(options.problem_sizes_host[i], 1);
       auto M = get<0>(problem_size);
       auto N = get<1>(problem_size);
       auto K = get<2>(problem_size);
- 
-      cutlass::TensorRef ref_A(block_A_dq.at(i).get(), LayoutA::packed({M, K}));
-      cutlass::TensorRef ref_B(block_B_dq.at(i).get(), LayoutB::packed({K, N}));
-      cutlass::TensorRef ref_C(block_C.at(i).get(), LayoutC::packed({M, N}));
-      cutlass::TensorRef ref_D(block_ref_D.at(i).get(), LayoutD::packed({M, N}));
+      std::vector<ElementOutput> D_host;      // host copies, filled only when needed
+      std::vector<ElementOutput> ref_D_host;
+      bool passed;
 
-      cutlass::reference::device::GemmComplex(
-            {M, N, K},
-            alpha_host.at(i),
-            ref_A,
-            cutlass::ComplexTransform::kNone,
-            ref_B,
-            cutlass::ComplexTransform::kNone,
-            beta_host.at(i),
-            ref_C,
-            ref_D,
-            ElementAccumulator(0),
-            1,     // batch_count
-            M * K, // batch_stride_A
-            K * N, // batch_stride_B
-            M * N, // batch_stride_C
-            M * N  // batch_stride_D
-          );
-  
-      // CUTLASS on SYCL uses the compatibility library compat for e.g. default in-order queue
-      compat::wait();
-
-      // Check if output from CUTLASS kernel and reference kernel are equal or not
-      // compare_reference
-      passed &= cutlass::reference::device::BlockCompareRelativelyEqual(
-        block_ref_D.at(i).get(), block_D.at(i).get(), block_D.at(i).size(), epsilon, non_zero_floor); 
+      if (!on_host) {
+        reference_gemm([](auto&&... args) { cutlass::reference::device::GemmComplex(args...); },
+                       M, N, K, alpha_host.at(i), beta_host.at(i),
+                       block_A_dq.at(i).get(), block_B_dq.at(i).get(), block_C.at(i).get(),
+                       block_ref_D.at(i).get());
+        // CUTLASS on SYCL uses the compatibility library compat for e.g. default in-order queue
+        compat::wait();
+        passed = cutlass::reference::device::BlockCompareRelativelyEqual(
+          block_ref_D.at(i).get(), block_D.at(i).get(), block_D.at(i).size(), epsilon, non_zero_floor);
+        if (!passed) {
+          D_host.resize(block_D.at(i).size());
+          ref_D_host.resize(block_D.at(i).size());
+          cutlass::device_memory::copy_to_host(ref_D_host.data(), block_ref_D.at(i).get(), ref_D_host.size());
+          cutlass::device_memory::copy_to_host(D_host.data(), block_D.at(i).get(), D_host.size());
+          compat::wait();
+        }
+      } else {
+        std::vector<ElementMMAVerify> A_host(block_A_dq.at(i).size());
+        std::vector<ElementMMAVerify> B_host(block_B_dq.at(i).size());
+        std::vector<ElementC> C_host(block_C.at(i).size());
+        D_host.resize(block_D.at(i).size());
+        ref_D_host.resize(block_D.at(i).size());
+        cutlass::device_memory::copy_to_host(A_host.data(), block_A_dq.at(i).get(), A_host.size());
+        cutlass::device_memory::copy_to_host(B_host.data(), block_B_dq.at(i).get(), B_host.size());
+        cutlass::device_memory::copy_to_host(C_host.data(), block_C.at(i).get(), C_host.size());
+        cutlass::device_memory::copy_to_host(D_host.data(), block_D.at(i).get(), D_host.size());
+        compat::wait();
+        reference_gemm([](auto&&... args) { cutlass::reference::host::GemmComplexMkl(args...); },
+                       M, N, K, alpha_host.at(i), beta_host.at(i),
+                       A_host.data(), B_host.data(), C_host.data(), ref_D_host.data());
+        cutlass::MatrixCoord const extent(M, N);
+        passed = cutlass::reference::host::TensorRelativelyEquals(
+          cutlass::TensorView<ElementOutput, LayoutD>(ref_D_host.data(), LayoutD::packed(extent), extent),
+          cutlass::TensorView<ElementOutput, LayoutD>(D_host.data(), LayoutD::packed(extent), extent),
+          epsilon, non_zero_floor);
+      }
       if (!passed) {
-        break;
+        print_mismatches(ref_D_host, D_host, epsilon, non_zero_floor);
+        std::cout << "Group " << i << " differs from the reference." << std::endl;
+        return false;
       }
     }
-
-    return passed;
+    return true;
   }
 
   template <class Element>
@@ -758,14 +815,13 @@ struct ExampleRunner {
 
     compat::wait();
 
-    if (options.verify != 0) {
-    // Verify that the result is correct
-    bool passed = verify(options);
-    std::cout << "Disposition: " << (passed ? "Passed" : "Failed") << std::endl;
-
-    if (!passed) return cutlass::Status::kErrorInternal;
-    } else {
+    if (options.verify == cutlass::VerifyMode::None) {
       std::cout << "Disposition is skipped." << std::endl;
+    } else {
+      // Verify that the result is correct (device or host reference)
+      bool passed = verify(options, /*on_host=*/options.verify == cutlass::VerifyMode::Host);
+      std::cout << "Disposition: " << (passed ? "Passed" : "Failed") << std::endl;
+      if (!passed) return cutlass::Status::kErrorInternal;
     }
 
     if (options.iterations > 0) {
@@ -793,6 +849,7 @@ struct ExampleRunner {
         printf("Cutlass Grouped GEMM Performance:     [%4.3f]TFLOP/s  (%6.4f)ms\n", tflops_result, cute_time*1000);
       }
     }
+
     return cutlass::Status::kSuccess;
   }
 

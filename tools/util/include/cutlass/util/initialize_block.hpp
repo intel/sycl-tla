@@ -47,6 +47,7 @@
 #else
 #include "cutlass/util/reference/device/tensor_fill.h"
 #endif
+#include "cutlass/util/reference/host/tensor_fill.h"
 #include "cute/util/type_traits.hpp"
 
 #include <algorithm>
@@ -158,38 +159,70 @@ void block_fill_random_uniform_subbyte(Element* block, std::size_t size, uint64_
   cutlass::device_memory::copy_to_device(reinterpret_cast<uint8_t*>(block), host_buf.get(), num_bytes);
 }
 
-} // namespace detail
-
-/// Helper to initialize a block of device data
+/// Shared body of initialize_block() / initialize_block_on_host(): same value range, and the
+/// values are generated on the device (on_host = false) or on the host and copied once.
 template <class Element, class... Args_t>
-bool initialize_block(Element* block, std::size_t size, uint64_t seed, Args_t&&... args) {
-  static_assert(sizeof...(Args_t) == 0 || sizeof...(Args_t) == 2);
+bool initialize_block_impl(bool on_host, Element* block, std::size_t size, uint64_t seed, Args_t&&... args) {
+  static_assert(sizeof...(Args_t) == 0 || sizeof...(Args_t) == 2 || sizeof...(Args_t) == 3);
 
   Element scope_max;
   Element scope_min;
+  int fractional_bits = 0;
 
-  if constexpr ( sizeof...(Args_t) == 2) {
+  if constexpr (sizeof...(Args_t) >= 2) {
     auto tuple_args = std::forward_as_tuple(std::forward<Args_t>(args)...);
     scope_min = Element(std::get<0>(tuple_args));
     scope_max = Element(std::get<1>(tuple_args));
+    if constexpr (sizeof...(Args_t) == 3) {
+      fractional_bits = int(std::get<2>(tuple_args));
+    }
   } else {
     scope_max = max_for_test<Element>;
     scope_min = is_signed_v<Element> ? Element(-scope_max) : Element(1);
   }
 
   if constexpr (cute::sizeof_bits_v<Element> >= 8) {
-    cutlass::reference::device::BlockFillRandomUniform(block, size, seed, scope_max, scope_min, 0);
+    if (on_host) {
+      // Host fill + one copy; uses only APIs that exist for both the SYCL and the CUDA build.
+      std::vector<Element> host_values(size);
+      cutlass::reference::host::BlockFillRandomUniform(
+          host_values.data(), size, seed, scope_max, scope_min, fractional_bits);
+      cutlass::device_memory::copy_to_device(block, host_values.data(), size);
+    } else {
+      cutlass::reference::device::BlockFillRandomUniform(block, size, seed, scope_max, scope_min, fractional_bits);
+    }
   } else {
-    detail::block_fill_random_uniform_subbyte(block, size, seed, scope_min, scope_max);
+    // Sub-byte values are always generated on the host.
+    block_fill_random_uniform_subbyte(block, size, seed, scope_min, scope_max);
   }
 
   compat::wait();
   return true;
 }
 
+} // namespace detail
+
+/// Helper to initialize a block of device data
+template <class Element, class... Args_t>
+bool initialize_block(Element* block, std::size_t size, uint64_t seed, Args_t&&... args) {
+  return detail::initialize_block_impl(false, block, size, seed, std::forward<Args_t>(args)...);
+}
+
 template <class Element, class... Args_t>
 bool initialize_block(cutlass::DeviceAllocation<Element>& block, uint64_t seed, Args_t&&... args) {
   return initialize_block<Element>(block.get(), block.size(), seed, args...);
+}
+
+/// Same value range as initialize_block(), generated on the host and copied to the device once,
+/// so no device kernel is launched.
+template <class Element, class... Args_t>
+bool initialize_block_on_host(Element* block, std::size_t size, uint64_t seed, Args_t&&... args) {
+  return detail::initialize_block_impl(true, block, size, seed, std::forward<Args_t>(args)...);
+}
+
+template <class Element, class... Args_t>
+bool initialize_block_on_host(cutlass::DeviceAllocation<Element>& block, uint64_t seed, Args_t&&... args) {
+  return initialize_block_on_host<Element>(block.get(), block.size(), seed, args...);
 }
 
 template <typename T1, typename T2, class... Args_t>

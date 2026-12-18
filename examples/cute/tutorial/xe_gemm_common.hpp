@@ -329,8 +329,9 @@ test_case(sycl::queue &Q, int m, int n, int k, int iterations, int verify)
   auto A_ref = make_shared_usm_tensor<float,  layoutA>(Q, m, k);
   auto B_ref = make_shared_usm_tensor<float, tlayoutB>(Q, n, k);
 
-  copy(A, A_ref);
-  copy(B, B_ref);
+  // Runtime-sized tensors: cute::copy would request an unroll the compiler cannot do (-Wpass-failed).
+  for (int i = 0; i < size(A); ++i) A_ref(i) = A(i);
+  for (int i = 0; i < size(B); ++i) B_ref(i) = B(i);
 
   subbyte_pack(A);
   subbyte_pack(B);

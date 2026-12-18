@@ -34,6 +34,7 @@
 #include "cutlass/cutlass.h"
 #include "cutlass/gemm/dispatch_policy.hpp"
 #include "cutlass/gemm/collective/xe_tiled_mma_shape.hpp"
+#include "cutlass/gemm/collective/xe_padded_layout.hpp"
 
 #include "cute/algorithm/functional.hpp"
 #include "cute/atom/mma_atom.hpp"
@@ -125,6 +126,18 @@ struct CollectiveMma<MainloopXeL1Staged<Stages, Schedule>, TileShape_, ElementA_
 
   CollectiveMma() = default;
 
+  // Extent contract of this mainloop. The M, N and K extents may be any size, aligned or not, as long
+  // as the row pitch of each operand (the stride of its non-unit mode) is a whole 16 bytes and at
+  // least the unit-stride extent (a zero, broadcast pitch needs an aligned extent), and, when L > 1,
+  // the batch stride is a whole 64 bytes (can_implement, check_pitch_alignment). The one exception is
+  // K of a K-contiguous operand, which must be a whole 4 bytes. The surface of each 2D block load is
+  // built by make_padded_layout. Only a K-contiguous K ends the surface exactly: the hardware
+  // zero-fills the last k tile beyond it, and nothing past K is read as data. An unaligned M or N
+  // unit-stride extent is widened to a whole 4 bytes inside the pitch, so under 4 bytes past it are
+  // loaded; they reach only output rows and columns that are not valid. Bytes between an extent and
+  // its pitch are padding inside the caller's allocation: the mainloop never needs them to hold
+  // anything. D follows the same rule in the epilogue: with pitch_padded_by_caller its unit-stride
+  // extent is widened the same way, and under 4 bytes past it are written inside D's pitch.
   template <class ProblemShape>
   static constexpr Params
   to_underlying_arguments(ProblemShape const& problem_shape, Arguments const& args, void* workspace) {
@@ -133,9 +146,9 @@ struct CollectiveMma<MainloopXeL1Staged<Stages, Schedule>, TileShape_, ElementA_
     auto [M,N,K,L] = problem_shape;
 
     auto mA_mkl = make_tensor(make_gmem_ptr<ElementA>(args.ptr_A),
-                                make_layout(make_shape(M, K, L), args.dA));
+                                cutlass::gemm::collective::make_padded_layout<sizeof_bits<ElementA>::value>(make_shape(M, K, L), args.dA));
     auto mB_nkl = make_tensor(make_gmem_ptr<ElementB>(args.ptr_B),
-                                make_layout(make_shape(N, K, L), args.dB));
+                                cutlass::gemm::collective::make_padded_layout<sizeof_bits<ElementB>::value>(make_shape(N, K, L), args.dB));
     return Params{mA_mkl, mB_nkl};
   }
 
@@ -152,9 +165,13 @@ struct CollectiveMma<MainloopXeL1Staged<Stages, Schedule>, TileShape_, ElementA_
     bool implementable = true;
 
     constexpr int min_aligned_elements_A = copy_alignment_bits / sizeof_bits<ElementA>::value;
-    implementable &= cutlass::detail::check_alignment<min_aligned_elements_A>(cute::make_shape(M,K,L), args.dA);
+    implementable &= cutlass::gemm::collective::check_pitch_alignment<min_aligned_elements_A>(cute::make_shape(M,K,L), args.dA);
     constexpr int min_aligned_elements_B = copy_alignment_bits / sizeof_bits<ElementB>::value;
-    implementable &= cutlass::detail::check_alignment<min_aligned_elements_B>(cute::make_shape(N,K,L), args.dB);
+    implementable &= cutlass::gemm::collective::check_pitch_alignment<min_aligned_elements_B>(cute::make_shape(N,K,L), args.dB);
+    // A K-contiguous operand's K must be a whole 4-byte surface width: the 2D block surface then ends exactly
+    // at K, the hardware zero-fills the last k tile past it, and the row padding is never read as data.
+    implementable &= cutlass::gemm::collective::check_contiguous_k_alignment<sizeof_bits<ElementA>::value, StrideA>(K);
+    implementable &= cutlass::gemm::collective::check_contiguous_k_alignment<sizeof_bits<ElementB>::value, StrideB>(K);
 
     if (L > 1) {
       constexpr int min_batch_aligned_elements_A = batch_alignment_bits / sizeof_bits<ElementA>::value;

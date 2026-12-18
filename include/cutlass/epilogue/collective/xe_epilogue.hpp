@@ -42,6 +42,7 @@
 #include "cutlass/epilogue/fusion/callbacks.hpp"
 #include "cutlass/epilogue/fusion/sm90_visitor_tma_warpspecialized.hpp"
 #include "cutlass/detail/layout.hpp"
+#include "cutlass/gemm/collective/xe_padded_layout.hpp"
 
 #include "cute/tensor.hpp"
 
@@ -160,6 +161,11 @@ public:
     StrideC dC;
     ElementD* ptr_D;
     StrideD dD;
+    // Opt-in for a caller that pads the row pitch of C and D to a whole 16 bytes and owns the
+    // padding: an unaligned unit-stride extent (N for row-major) is then accepted, and the 2D
+    // block copies read and write up to one 4-byte surface width past it. Off (the default), an
+    // unaligned extent is rejected as before and nothing is touched beyond column N.
+    bool pitch_padded_by_caller = false;
   };
 
   // Device side epilogue params
@@ -186,8 +192,15 @@ public:
 
     // Create C/D tensors here; delay TiledCopy creation to the kernel.
     auto non_void_ptr_C = reinterpret_cast<const NonVoidElementC*>(args.ptr_C);
-    auto mC = make_tensor(make_gmem_ptr(non_void_ptr_C), make_layout(shape_CD, args.dC));
-    auto mD = make_tensor(make_gmem_ptr(args.ptr_D),     make_layout(shape_CD, args.dD));
+    // With args.pitch_padded_by_caller, an unaligned unit-stride extent (N for row-major C/D) is
+    // padded to a whole 4-byte surface width; the caller pads the row pitch (see
+    // check_pitch_alignment in can_implement) and owns the bytes between N and the padded width.
+    auto mC = make_tensor(make_gmem_ptr(non_void_ptr_C),
+        cutlass::gemm::collective::make_padded_layout<sizeof_bits_v<NonVoidElementC>>(
+            shape_CD, args.dC, args.pitch_padded_by_caller));
+    auto mD = make_tensor(make_gmem_ptr(args.ptr_D),
+        cutlass::gemm::collective::make_padded_layout<sizeof_bits_v<ElementD>>(
+            shape_CD, args.dD, args.pitch_padded_by_caller));
 
     return {
       FusionCallbacks::to_underlying_arguments(problem_shape, args.thread, workspace),
@@ -230,7 +243,9 @@ public:
 
     if constexpr (is_destination_supported) {
       constexpr int min_aligned_elements_D = copy_alignment_bits / sizeof_bits<ElementD>::value;
-      implementable &= cutlass::detail::check_alignment<min_aligned_elements_D>(cute::make_shape(M,N,L), args.dD);
+      implementable &= args.pitch_padded_by_caller
+          ? cutlass::gemm::collective::check_pitch_alignment<min_aligned_elements_D>(cute::make_shape(M,N,L), args.dD)
+          : cutlass::detail::check_alignment<min_aligned_elements_D>(cute::make_shape(M,N,L), args.dD);
       if (L > 1) {
         constexpr int min_batch_aligned_elements_D = batch_alignment_bits / sizeof_bits<ElementD>::value;
         implementable &= get<2>(args.dD) % min_batch_aligned_elements_D == 0;
@@ -239,7 +254,9 @@ public:
 
     if constexpr (is_source_supported) {
       constexpr int min_aligned_elements_C = copy_alignment_bits / sizeof_bits<ElementC>::value;
-      implementable &= cutlass::detail::check_alignment<min_aligned_elements_C>(cute::make_shape(M,N,L), args.dC);
+      implementable &= args.pitch_padded_by_caller
+          ? cutlass::gemm::collective::check_pitch_alignment<min_aligned_elements_C>(cute::make_shape(M,N,L), args.dC)
+          : cutlass::detail::check_alignment<min_aligned_elements_C>(cute::make_shape(M,N,L), args.dC);
       if (L > 1) {
         constexpr int min_batch_aligned_elements_C = batch_alignment_bits / sizeof_bits<ElementC>::value;
         implementable &= get<2>(args.dC) % min_batch_aligned_elements_C == 0;

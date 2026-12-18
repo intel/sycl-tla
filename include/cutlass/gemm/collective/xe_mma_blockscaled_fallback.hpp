@@ -33,6 +33,7 @@
 #include "cutlass/cutlass.h"
 #include "cutlass/gemm/dispatch_policy.hpp"
 #include "cutlass/gemm/collective/xe_tiled_mma_shape.hpp"
+#include "cutlass/gemm/collective/xe_padded_layout.hpp"
 #include "cutlass/fp8_to_fp16.h"
 #include "cute/algorithm/functional.hpp"
 #include "cute/atom/mma_atom.hpp"
@@ -251,10 +252,11 @@ public:
     auto [M, N, K, L] = problem_shape;
 
     auto mA_mkl =
-        make_tensor(make_gmem_ptr<ElementA>(args.ptr_A), make_layout(make_shape(M, K, L), args.dA));
+        make_tensor(make_gmem_ptr<ElementA>(args.ptr_A),
+                    cutlass::gemm::collective::make_padded_layout<sizeof_bits<ElementA>::value>(make_shape(M, K, L), args.dA));
     auto mB_nkl =
         make_tensor(make_gmem_ptr<ElementB>(args.ptr_B),
-                    make_layout(make_shape(N, K, L), args.dB));
+                    cutlass::gemm::collective::make_padded_layout<sizeof_bits<ElementB>::value>(make_shape(N, K, L), args.dB));
 
     // Scale A: (M, ceil(K/GroupK), L) — per-row, per-K-block
     auto scale_k = cute::ceil_div(K, GroupK);
@@ -281,9 +283,13 @@ public:
     bool implementable = true;
 
     constexpr int min_aligned_elements_A = copy_alignment_bits / sizeof_bits<ElementA>::value;
-    implementable &= cutlass::detail::check_alignment<min_aligned_elements_A>(cute::make_shape(M,K,L), args.dA);
+    implementable &= cutlass::gemm::collective::check_pitch_alignment<min_aligned_elements_A>(cute::make_shape(M,K,L), args.dA);
     constexpr int min_aligned_elements_B = copy_alignment_bits / sizeof_bits<ElementB>::value;
-    implementable &= cutlass::detail::check_alignment<min_aligned_elements_B>(cute::make_shape(N,K,L), args.dB);
+    implementable &= cutlass::gemm::collective::check_pitch_alignment<min_aligned_elements_B>(cute::make_shape(N,K,L), args.dB);
+    // A K-contiguous operand's K must be a whole 4-byte surface width: the 2D block surface then ends exactly
+    // at K, the hardware zero-fills the last k tile past it, and the row padding is never read as data.
+    implementable &= cutlass::gemm::collective::check_contiguous_k_alignment<sizeof_bits<ElementA>::value, StrideA>(K);
+    implementable &= cutlass::gemm::collective::check_contiguous_k_alignment<sizeof_bits<ElementB>::value, StrideB>(K);
 
     if (L > 1) {
       constexpr int min_batch_aligned_elements_A = batch_alignment_bits / sizeof_bits<ElementA>::value;
@@ -299,16 +305,29 @@ public:
     return implementable;
   }
 
-  /// Load a single scale-A value with bounds check.
+  /// Load a single scale-A value with bounds check. A scale group past the last one
+  /// (ceil_div(K, GroupK) - 1) is read at the last group: a k tile reaching beyond a K that is not a
+  /// whole number of groups (for example K=1 with GroupK=8) asks for groups the scale
+  /// tensor does not hold, and these scalar loads are not bounds-checked by hardware. A and B are
+  /// zero there, so the substituted scale never reaches a product.
   CUTLASS_DEVICE static ElementScaleA
   load_scale_a_value(Params const &mainloop, int m_abs, int k_scale_idx, int l_coord, int M_extent) {
-    return (m_abs < M_extent) ? mainloop.mAscale(m_abs, k_scale_idx, l_coord) : ElementScaleA(0);
+    int const last_group = cute::size<1>(mainloop.mAscale.shape()) - 1;
+    return (m_abs < M_extent) ? mainloop.mAscale(m_abs, cute::min(k_scale_idx, last_group), l_coord) : ElementScaleA(0);
   }
 
-  /// Load a single scale-B value with bounds check.
+  /// Load a single scale-B value with bounds check (a group past the last is read at the last, as for A).
   CUTLASS_DEVICE static ElementScaleB
   load_scale_b_value(Params const &mainloop, int n_abs, int k_scale_idx, int l_coord, int N_extent) {
-    return (n_abs < N_extent) ? mainloop.mBscale(n_abs, k_scale_idx, l_coord) : ElementScaleB(0);
+    int const last_group = cute::size<1>(mainloop.mBscale.shape()) - 1;
+    return (n_abs < N_extent) ? mainloop.mBscale(n_abs, cute::min(k_scale_idx, last_group), l_coord) : ElementScaleB(0);
+  }
+
+  /// Load the broadcast scale-B value of N block n_scale_coord (a group past the last is read at the last).
+  CUTLASS_DEVICE static ElementScaleB
+  load_scale_b_broadcast(Params const &mainloop, int n_scale_coord, int k_scale_idx, int l_coord) {
+    int const last_group = cute::size<1>(mainloop.mBscale.shape()) - 1;
+    return static_cast<ElementScaleB>(mainloop.mBscale(n_scale_coord, cute::min(k_scale_idx, last_group), l_coord));
   }
 
   /// Fill tScaleA(v, mi, ki) for a single ki with per-element scale values.
@@ -367,8 +386,7 @@ public:
   CUTLASS_DEVICE static void
   fill_scale_b_broadcast_ki(ScaleBTensor &tScaleB, int ki,
                             Params const &mainloop, int n_scale_coord, int k_scale_idx, int l_coord) {
-    const ElementScaleB sb = static_cast<ElementScaleB>(
-        mainloop.mBscale(n_scale_coord, k_scale_idx, l_coord));
+    const ElementScaleB sb = load_scale_b_broadcast(mainloop, n_scale_coord, k_scale_idx, l_coord);
     CUTLASS_PRAGMA_UNROLL
     for (int ni = 0; ni < N_ITERS; ni++) {
       CUTLASS_PRAGMA_UNROLL
@@ -383,8 +401,7 @@ public:
   CUTLASS_DEVICE static void
   fill_scale_b_broadcast_all_ki(ScaleBTensor &tScaleB,
                                 Params const &mainloop, int n_scale_coord, int k_scale_idx, int l_coord) {
-    const ElementScaleB sb = static_cast<ElementScaleB>(
-        mainloop.mBscale(n_scale_coord, k_scale_idx, l_coord));
+    const ElementScaleB sb = load_scale_b_broadcast(mainloop, n_scale_coord, k_scale_idx, l_coord);
     CUTLASS_PRAGMA_UNROLL
     for (int ni = 0; ni < N_ITERS; ni++) {
       CUTLASS_PRAGMA_UNROLL
@@ -429,7 +446,7 @@ public:
                              int lane_id,
                              int M_extent) {
     const ElementAccumulator scale_b_val = static_cast<ElementAccumulator>(
-        mainloop.mBscale(n_scale_coord, k_scale_idx, l_coord));
+        load_scale_b_broadcast(mainloop, n_scale_coord, k_scale_idx, l_coord));
 
     copy_deferred_scale_a(
         fragment_scaleA, mainloop, m_coord, k_scale_idx, l_coord, lane_id, M_extent);
@@ -535,7 +552,7 @@ public:
                 sb = load_scale_b_value(
                     mainloop, n_coord + ni * ATOM_N + lane_id, k_scale_idx, l_coord, N_scale_extent);
               } else {
-                sb = static_cast<ElementScaleB>(mainloop.mBscale(n_scale_coord, k_scale_idx, l_coord));
+                sb = load_scale_b_broadcast(mainloop, n_scale_coord, k_scale_idx, l_coord);
               }
               using ElemAcc = cute::remove_cvref_t<decltype(accum(v, mi, ni))>;
               accum(v, mi, ni) += static_cast<ElemAcc>(static_cast<float>(partial_ptr[v]) * static_cast<float>(sa) * static_cast<float>(sb));

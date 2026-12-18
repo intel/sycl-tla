@@ -30,12 +30,15 @@ if (DEFINED SYCL_INTEL_TARGET AND SYCL_TARGET_INTEL_GPU_CRI)
   # Runner defaults; kept as a named option so test names stay stable.
   set(TEST_BASE "")
   set(TEST_SCALE "--m=128 --n=128 --k=128 --groups=2 --iterations=1 --verify=1")
+  # --verify=2|host: host reference GEMMs, on a small shape.
+  set(TEST_HOST_VERIFY "--m=128 --n=128 --k=128 --groups=2 --iterations=1 --verify=2")
 
 cutlass_example_add_executable(
   51_xe35_block_scaled_grouped_gemm_e5m2
   51_xe35_block_scaled_grouped_gemm_e5m2.cpp
   TEST_COMMAND_OPTIONS
   TEST_BASE
+  TEST_HOST_VERIFY
 )
 target_compile_definitions(51_xe35_block_scaled_grouped_gemm_e5m2 PRIVATE CUTE_ENABLE_XE_BLOCK_2D_ASSERT)
 
@@ -44,6 +47,7 @@ cutlass_example_add_executable(
   51_xe35_block_scaled_grouped_gemm_e4m3.cpp
   TEST_COMMAND_OPTIONS
   TEST_BASE
+  TEST_HOST_VERIFY
 )
 target_compile_definitions(51_xe35_block_scaled_grouped_gemm_e4m3 PRIVATE CUTE_ENABLE_XE_BLOCK_2D_ASSERT)
 
@@ -52,6 +56,7 @@ cutlass_example_add_executable(
   51_xe35_block_scaled_grouped_gemm_e2m1.cpp
   TEST_COMMAND_OPTIONS
   TEST_BASE
+  TEST_HOST_VERIFY
 )
 target_compile_definitions(51_xe35_block_scaled_grouped_gemm_e2m1 PRIVATE CUTE_ENABLE_XE_BLOCK_2D_ASSERT)
 
@@ -61,6 +66,7 @@ cutlass_example_add_executable(
   TEST_COMMAND_OPTIONS
   TEST_BASE
   TEST_SCALE
+  TEST_HOST_VERIFY
 )
 target_compile_definitions(51_xe35_block_scaled_grouped_gemm_fp8_e4m3 PRIVATE CUTE_ENABLE_XE_BLOCK_2D_ASSERT)
 

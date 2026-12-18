@@ -29,12 +29,15 @@
 if (DEFINED SYCL_INTEL_TARGET AND SYCL_TARGET_INTEL_GPU_CRI)
   # Runner defaults; kept as a named option so test names stay stable.
   set(TEST_BASE "")
+  # --verify=2|host: host reference GEMM, on a small shape.
+  set(TEST_HOST_VERIFY "--m=256 --n=256 --k=256 --iterations=1 --verify=2")
 
 cutlass_example_add_executable(
   50_xe35_block_scaled_gemm_e5m2
   50_xe35_block_scaled_gemm_e5m2.cpp
   TEST_COMMAND_OPTIONS
   TEST_BASE
+  TEST_HOST_VERIFY
 )
 
 cutlass_example_add_executable(
@@ -42,6 +45,7 @@ cutlass_example_add_executable(
   50_xe35_block_scaled_gemm_fp32_e5m2.cpp
   TEST_COMMAND_OPTIONS
   TEST_BASE
+  TEST_HOST_VERIFY
 )
 
 cutlass_example_add_executable(
@@ -49,6 +53,7 @@ cutlass_example_add_executable(
   50_xe35_block_scaled_gemm_fp16_e4m3.cpp
   TEST_COMMAND_OPTIONS
   TEST_BASE
+  TEST_HOST_VERIFY
 )
 
 cutlass_example_add_executable(
@@ -56,6 +61,7 @@ cutlass_example_add_executable(
   50_xe35_block_scaled_gemm_e4m3.cpp
   TEST_COMMAND_OPTIONS
   TEST_BASE
+  TEST_HOST_VERIFY
 )
 
 cutlass_example_add_executable(
@@ -63,6 +69,7 @@ cutlass_example_add_executable(
   50_xe35_block_scaled_gemm_e2m1.cpp
   TEST_COMMAND_OPTIONS
   TEST_BASE
+  TEST_HOST_VERIFY
 )
 
 cutlass_example_add_executable(
@@ -70,6 +77,7 @@ cutlass_example_add_executable(
   50_xe35_block_scaled_gemm_bf16.cpp
   TEST_COMMAND_OPTIONS
   TEST_BASE
+  TEST_HOST_VERIFY
 )
 
 endif()
