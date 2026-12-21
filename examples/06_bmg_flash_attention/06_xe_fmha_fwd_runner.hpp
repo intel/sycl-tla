@@ -1208,7 +1208,15 @@ struct FmhaFwdExampleRunner {
     }
 
     bool const init_on_host = options.verify == cutlass::VerifyMode::Host;
-    initialize_attention_input(block_Q, seed + 2023, init_on_host);
+    // WA: CRI smoke tests reproduced intermittent device loss with fractional Q even when
+    // K/V were integer-valued. With integer-valued Q and fractional K/V, we saw no failures,
+    // so change only Q to preserve fractional K/V coverage.
+    // TODO: Restore fractional Q initialization once the device loss is resolved.
+    if (init_on_host) {
+      initialize_block_on_host(block_Q, seed + 2023);
+    } else {
+      initialize_block(block_Q, seed + 2023);
+    }
     initialize_attention_input(block_K, seed + 2022, init_on_host);
     initialize_attention_input(block_V, seed + 2021, init_on_host);
 
