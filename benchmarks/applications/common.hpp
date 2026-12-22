@@ -71,6 +71,8 @@ namespace benchmark {
   // kernel name of the blocked-scaled dequantize in 00_gemm; at namespace scope because a
   // name nested in a still-incomplete class template cannot be put in the integration header
   template <class...> class apply_scale_name;
+  // kernel name of the pitch repack (tight <-> padded rows) in the 00_gemm API runner
+  template <class...> class repack_pitch_name;
 
   template <typename SrcT, typename DstT, typename Runner>
   static inline void convert_dtype(const SrcT* d_src, DstT* d_dst, size_t size) {

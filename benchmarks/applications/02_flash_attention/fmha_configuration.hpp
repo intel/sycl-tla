@@ -48,6 +48,8 @@ template <typename ElementQ, typename ElementK, typename ElementV, typename Elem
           bool Causal_, bool VarLen_, bool Persistent_,
           bool BlockScale, int PipelineStages,
           bool GqaFusion = false,
+          // < 0 keeps the tile's default GQA KV prefetch policy; 0 enables it, > 0 disables it.
+          int DisableGqaKVPrefetch = -1,
           typename GmemTiledCopyQ = void, 
           typename GmemTiledCopyK = void, 
           typename GmemTiledCopyV = void, 
@@ -69,7 +71,6 @@ struct FMHAConfig {
   static constexpr bool Causal = Causal_;
   static constexpr bool VarLen = VarLen_;
   static constexpr bool Persistent = Persistent_;
-  static_assert(!(Persistent & Causal), "persistent SDPA kernel not support Causal yet");
   
   static constexpr int SGTileQ = get<0>(shape_div(TileShapeQK{}, shape(SubgroupLayoutQK{})))();
 
@@ -115,6 +116,8 @@ struct FMHAConfig {
     static_assert(HeadDim % decltype(get<1>(TileShapePV{}))::value == 0,
       "Output head dimension must be divisible by the P*V N tile");
   static constexpr int VTiles = get<1>(TileShapeOutput{}) / get<1>(TileShapePV{});
+  static_assert(!Persistent || DisableGqaKVPrefetch < 0,
+      "The persistent tile scheduler has no GQA KV prefetch to set");
 
   template <typename ElementType, typename Stride>
   static constexpr auto make_dummy_tensor(ElementType val, Stride stride) {
@@ -170,7 +173,9 @@ struct FMHAConfig {
       cutlass::mha::kernel::XeFHMAIndividualPersistentTileScheduler,
       cutlass::mha::kernel::XeFHMAIndividualTileScheduler<
           false, GqaFusion, Causal, GqaFusion, /*DisablePrefetchV=*/false,
-          cutlass::mha::kernel::fmha_gqa_disable_kv_prefetch<TileShapeQK>()>
+          DisableGqaKVPrefetch < 0
+              ? cutlass::mha::kernel::fmha_gqa_disable_kv_prefetch<TileShapeQK>()
+              : DisableGqaKVPrefetch != 0>
   >;
   using FMHAKernel = cute::conditional_t<Persistent,
       cutlass::mha::kernel::XeFMHAFwdDynamicSplitKernel<
@@ -309,7 +314,7 @@ template<FMHAMode Mode,
          class ElementScale, bool Causal, bool VarLen, bool Persistent, bool BlockScale,
          int WgTileQ, int QKTileN, int PVTileN,
          int SgTileQ, int SgTileK,
-         int QKTileK, int HeadDim, bool GqaFusion = false>
+         int QKTileK, int HeadDim, bool GqaFusion = false, int DisableGqaKVPrefetch = -1>
 struct FMHAConfigGenWithTileShape{
   static constexpr int PVTileK = QKTileN;
   using ShapeQK = Shape<Int<WgTileQ>, Int<QKTileN>, Int<QKTileK>>;
@@ -343,7 +348,8 @@ struct FMHAConfigGenWithTileShape{
     ElementQ, ElementK, ElementV, ElementO, LayoutQ, LayoutK, LayoutV, LayoutO, ElementScale,
     ShapeQK, ShapePV, ShapeOutput,
     SubgroupLayoutQK, void,
-    Causal, VarLen, Persistent, BlockScale, PipelineStagesConfig<Mode>::value, GqaFusion>;
+    Causal, VarLen, Persistent, BlockScale, PipelineStagesConfig<Mode>::value, GqaFusion,
+    DisableGqaKVPrefetch>;
 };
 
 } // namespace flash_attention

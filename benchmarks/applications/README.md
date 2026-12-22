@@ -24,8 +24,10 @@ GemmBF16_RRR_WG256x512x32_SG64x64x32 --m=4096 --n=4096 --k=4096
 
 Dropping the tile suffix leaves just the *gemm type*, and the host-side solver in
 [`applications/gemm/runner/gemm_solver.hpp`](../../applications/gemm/runner/gemm_solver.hpp) picks the tile per shape — a
-cost-model solver over the type's tile list (bf16, fp16, fp32, tf32, fp8, MX fp8, MX fp4), then
-a per-type default tile, then the type's first compiled config, so one line covers every shape:
+learned model over the type's tile list (`applications/gemm/runner/gemm_tile_nn.hpp`, twelve
+dense types) that defers to the cost-model solver's pick (`gemm_tile_solver.hpp`) when it predicts
+that pick within 1 % of its own, then a per-type default tile, then the type's first compiled
+config, so one line covers every shape:
 
 ```
 GemmBF16_RRR --m=4096 --n=4096 --k=4096
@@ -102,6 +104,17 @@ Before the launch API was wired in, these benchmarks paused the timer for argume
 gap is host work — single-digit microseconds, visible only on shapes small enough for it to
 matter — except on the `GemmStreamK_` rows, where `initialize()` zeroes the StreamK barrier
 workspace and that device memset is now inside the timer.
+
+### Unaligned M, N and K
+
+The launch API accepts any M and N, and a K that is a whole number of 4 bytes where K is an operand's
+unit-stride mode (K a multiple of 2 for 16-bit, 4 for 8-bit, 8 for fp4 elements; 32-bit elements take
+any K). A K that is not is refused by `can_implement`. Where M, N or K is an operand's unit-stride mode,
+the operand's row pitch is that extent rounded up to 16 bytes, and the benchmark runner allocates its
+A, B, C and D buffers with that pitch (`padded_packed_stride`, `gemm_traits.hpp`). The runner zero-fills
+the padding of A, B and C (D keeps its all-ones "written" check pattern), but the kernels do not depend on it: the unit tests fill the padding with NaN and the
+result is unchanged. The full contract is in the comment of
+[`gemm_api.hpp`](../../applications/gemm/runner/gemm_api.hpp).
 
 ## Compiling and Running GEMM benchmarks with default configurations with Intel Xe backend
 ```

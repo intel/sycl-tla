@@ -38,6 +38,9 @@
 
 #include "device/mha_fwd_entry.hpp"
 #include "utils/mha_port.hpp"
+#if INTEL_TARGET_XE35
+#include "device/prefill/mha_fwd_prefill_xe35_mono.hpp"
+#endif
 
 namespace MHA_NAMESPACE::device {
 
@@ -253,6 +256,11 @@ struct XeFmhaFwdPrefillBase<128> {
     using FMHACausal8    = XeFmhaFwdConfig<true, false, ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8, void, 1, ElementQ, ElementK, ElementV>;
     using FMHANonCausal8 = XeFmhaFwdConfig<false, false, ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8, void, 1, ElementQ, ElementK, ElementV>;
 
+    using FMHABf16Mono512  = XeFmhaFwdBf16MonoConfig<16>;
+    using FMHABf16Mono1024 = XeFmhaFwdBf16MonoConfig<32>;
+    using FMHAFp8Mono512   = XeFmhaFwdFp8MonoConfig<16>;
+    using FMHAFp8Mono1024  = XeFmhaFwdFp8MonoConfig<32>;
+
     using ShapeQK128 = Shape<_128, _64, QKTileK>;
     using ShapePV128 = Shape<_128, _64, _64>;
     using ShapeOut128 = Shape<_128, _128>;
@@ -297,10 +305,42 @@ struct XeFmhaFwdPrefillBase<128> {
       if (use_small) {
         return visit(FMHACausal8{});
       }
+      if constexpr (dtype::is_bf16<D>) {
+        if (xe35_bf16_mono_tile_rows(args, num_xe_cores) == 512) {
+          return visit(FMHABf16Mono512{});
+        }
+      }
+      if constexpr (is_same_v<D, dtype::Fp8E4M3>) {
+        int const mono_rows = xe35_fp8_mono_tile_rows(args, num_xe_cores);
+        if (mono_rows == 1024) {
+          return visit(FMHAFp8Mono1024{});
+        }
+        if (mono_rows == 512) {
+          return visit(FMHAFp8Mono512{});
+        }
+      }
       return visit(FMHACausal{});
     } else {
       if (use_small) {
         return visit(FMHANonCausal8{});
+      }
+      if constexpr (dtype::is_bf16<D>) {
+        int const mono_rows = xe35_bf16_mono_tile_rows(args, num_xe_cores);
+        if (mono_rows == 1024) {
+          return visit(FMHABf16Mono1024{});
+        }
+        if (mono_rows == 512) {
+          return visit(FMHABf16Mono512{});
+        }
+      }
+      if constexpr (is_same_v<D, dtype::Fp8E4M3>) {
+        int const mono_rows = xe35_fp8_mono_tile_rows(args, num_xe_cores);
+        if (mono_rows == 1024) {
+          return visit(FMHAFp8Mono1024{});
+        }
+        if (mono_rows == 512) {
+          return visit(FMHAFp8Mono512{});
+        }
       }
       return visit(FMHANonCausal{});
     }

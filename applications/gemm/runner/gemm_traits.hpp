@@ -45,6 +45,10 @@
 #pragma once
 
 #include "cute/util/type_traits.hpp"
+#include "cute/numeric/integral_constant.hpp"
+#include "cute/layout.hpp"
+#include "cutlass/gemm/collective/xe_padded_layout.hpp"
+#include "cutlass/util/packed_stride.hpp"
 
 namespace cutlass::apps::gemm {
 
@@ -151,5 +155,17 @@ template <class T, class = void>
 static constexpr bool has_bias = false;
 template <class T>
 static constexpr bool has_bias<T, cute::void_t<decltype(T::bias_ptr)>> = true;
+
+/// Packed (X,Y,L) stride with the unit-stride mode's extent rounded up to 16 bytes, so its row
+/// pitch is a whole 2D-block-copy alignment. gemm_launch() strides its operands with this, and the
+/// benchmark runner allocates them with it, so what it allocates is what the launch walks over.
+template <class Element, class Stride>
+inline auto padded_packed_stride(Stride, int x, int y, int l) {
+  static_assert(cute::sizeof_bits_v<Element> > 0, "padded_packed_stride needs a non-void element");
+  auto const xy = cutlass::gemm::collective::round_up_unit_stride_extents<128 / cute::sizeof_bits_v<Element>>(Stride{}, x, y);
+  x = cute::get<0>(xy);
+  y = cute::get<1>(xy);
+  return cutlass::make_cute_packed_stride(Stride{}, cute::make_shape(x, y, l));
+}
 
 } // namespace cutlass::apps::gemm

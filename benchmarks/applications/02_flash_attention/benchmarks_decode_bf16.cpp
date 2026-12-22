@@ -75,6 +75,67 @@ using BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ8K128V64_SgQ8K16_HDimQK128V128_Ca
 CUTLASS_CREATE_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ8K128V64_SgQ8K16_HDimQK128V128_NonCausal_FixedLen);
 CUTLASS_CREATE_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ8K128V64_SgQ8K16_HDimQK128V128_Causal_FixedLen);
 
+// Tiles XeFmhaFwdDecodeBase<128>::select picks for bf16 BHLD inputs when it does not split KV:
+// the Q tile covers the packed q rows (q heads per kv head x seq_len_qo), so K/V are read once per kv head.
+using BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ16K128V64_SgQ8K16_HDimQK64V128_Causal_FixedLen = FMHAConfigGenWithTileShape</*Mode*/FMHAMode::Decode,
+  /*ElementQ*/ cutlass::bfloat16_t, /*ElementK*/ cutlass::bfloat16_t, /*ElementV*/ cutlass::bfloat16_t, /*ElementO*/ cutlass::bfloat16_t,
+  /*LayoutQ*/ cutlass::layout::RowMajor, /*LayoutK*/ cutlass::layout::ColumnMajor, /*LayoutV*/ cutlass::layout::RowMajor, /*LayoutO*/ cutlass::layout::RowMajor,
+  /*ElementScale*/ float, /*Causal*/ true, /*VarLen*/ false, /*Persistent*/ false, /*UseScale*/ false,
+  /*WgTileQ*/ 16, /*WgTileK*/ 128, /*WgTileV*/ 64, /*SgTileQ*/ 8, /*SgTileK*/ 16,
+  /*QKTileK*/ 64, /*HeadDim*/ 128, /*GqaFusion*/ true
+>::type;
+
+using BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ40K64V64_SgQ8K16_HDimQK128V128_Causal_FixedLen = FMHAConfigGenWithTileShape</*Mode*/FMHAMode::Decode,
+  /*ElementQ*/ cutlass::bfloat16_t, /*ElementK*/ cutlass::bfloat16_t, /*ElementV*/ cutlass::bfloat16_t, /*ElementO*/ cutlass::bfloat16_t,
+  /*LayoutQ*/ cutlass::layout::RowMajor, /*LayoutK*/ cutlass::layout::ColumnMajor, /*LayoutV*/ cutlass::layout::RowMajor, /*LayoutO*/ cutlass::layout::RowMajor,
+  /*ElementScale*/ float, /*Causal*/ true, /*VarLen*/ false, /*Persistent*/ false, /*UseScale*/ false,
+  /*WgTileQ*/ 40, /*WgTileK*/ 64, /*WgTileV*/ 64, /*SgTileQ*/ 8, /*SgTileK*/ 16,
+  /*QKTileK*/ 128, /*HeadDim*/ 128, /*GqaFusion*/ true
+>::type;
+
+CUTLASS_CREATE_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ16K128V64_SgQ8K16_HDimQK64V128_Causal_FixedLen);
+CUTLASS_CREATE_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ40K64V64_SgQ8K16_HDimQK128V128_Causal_FixedLen);
+
+// Small grids (batch x kv heads < 32) run the Q8 / Q16 tiles with GQA KV prefetch enabled.
+using BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ8K128V64_SgQ8K16_HDimQK128V128_Causal_FixedLen_KVPrefetch = FMHAConfigGenWithTileShape</*Mode*/FMHAMode::Decode,
+  /*ElementQ*/ cutlass::bfloat16_t, /*ElementK*/ cutlass::bfloat16_t, /*ElementV*/ cutlass::bfloat16_t, /*ElementO*/ cutlass::bfloat16_t,
+  /*LayoutQ*/ cutlass::layout::RowMajor, /*LayoutK*/ cutlass::layout::ColumnMajor, /*LayoutV*/ cutlass::layout::RowMajor, /*LayoutO*/ cutlass::layout::RowMajor,
+  /*ElementScale*/ float, /*Causal*/ true, /*VarLen*/ false, /*Persistent*/ false, /*UseScale*/ false,
+  /*WgTileQ*/ 8, /*WgTileK*/ 128, /*WgTileV*/ 64, /*SgTileQ*/ 8, /*SgTileK*/ 16,
+  /*QKTileK*/ 128, /*HeadDim*/ 128, /*GqaFusion*/ true, /*DisableGqaKVPrefetch*/ 0
+>::type;
+
+using BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ16K128V64_SgQ8K16_HDimQK64V128_Causal_FixedLen_KVPrefetch = FMHAConfigGenWithTileShape</*Mode*/FMHAMode::Decode,
+  /*ElementQ*/ cutlass::bfloat16_t, /*ElementK*/ cutlass::bfloat16_t, /*ElementV*/ cutlass::bfloat16_t, /*ElementO*/ cutlass::bfloat16_t,
+  /*LayoutQ*/ cutlass::layout::RowMajor, /*LayoutK*/ cutlass::layout::ColumnMajor, /*LayoutV*/ cutlass::layout::RowMajor, /*LayoutO*/ cutlass::layout::RowMajor,
+  /*ElementScale*/ float, /*Causal*/ true, /*VarLen*/ false, /*Persistent*/ false, /*UseScale*/ false,
+  /*WgTileQ*/ 16, /*WgTileK*/ 128, /*WgTileV*/ 64, /*SgTileQ*/ 8, /*SgTileK*/ 16,
+  /*QKTileK*/ 64, /*HeadDim*/ 128, /*GqaFusion*/ true, /*DisableGqaKVPrefetch*/ 0
+>::type;
+
+CUTLASS_CREATE_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ8K128V64_SgQ8K16_HDimQK128V128_Causal_FixedLen_KVPrefetch);
+CUTLASS_CREATE_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ16K128V64_SgQ8K16_HDimQK64V128_Causal_FixedLen_KVPrefetch);
+
+// Split-KV tiles select() picks when the kv heads alone do not fill the GPU (persistent scheduler).
+using BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ16K128V64_SgQ8K16_HDimQK64V128_Causal_FixedLen_Persistent = FMHAConfigGenWithTileShape</*Mode*/FMHAMode::Decode,
+  /*ElementQ*/ cutlass::bfloat16_t, /*ElementK*/ cutlass::bfloat16_t, /*ElementV*/ cutlass::bfloat16_t, /*ElementO*/ cutlass::bfloat16_t,
+  /*LayoutQ*/ cutlass::layout::RowMajor, /*LayoutK*/ cutlass::layout::ColumnMajor, /*LayoutV*/ cutlass::layout::RowMajor, /*LayoutO*/ cutlass::layout::RowMajor,
+  /*ElementScale*/ float, /*Causal*/ true, /*VarLen*/ false, /*Persistent*/ true, /*UseScale*/ false,
+  /*WgTileQ*/ 16, /*WgTileK*/ 128, /*WgTileV*/ 64, /*SgTileQ*/ 8, /*SgTileK*/ 16,
+  /*QKTileK*/ 64, /*HeadDim*/ 128
+>::type;
+
+using BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ24K128V64_SgQ8K16_HDimQK128V128_Causal_FixedLen_Persistent = FMHAConfigGenWithTileShape</*Mode*/FMHAMode::Decode,
+  /*ElementQ*/ cutlass::bfloat16_t, /*ElementK*/ cutlass::bfloat16_t, /*ElementV*/ cutlass::bfloat16_t, /*ElementO*/ cutlass::bfloat16_t,
+  /*LayoutQ*/ cutlass::layout::RowMajor, /*LayoutK*/ cutlass::layout::ColumnMajor, /*LayoutV*/ cutlass::layout::RowMajor, /*LayoutO*/ cutlass::layout::RowMajor,
+  /*ElementScale*/ float, /*Causal*/ true, /*VarLen*/ false, /*Persistent*/ true, /*UseScale*/ false,
+  /*WgTileQ*/ 24, /*WgTileK*/ 128, /*WgTileV*/ 64, /*SgTileQ*/ 8, /*SgTileK*/ 16,
+  /*QKTileK*/ 128, /*HeadDim*/ 128
+>::type;
+
+CUTLASS_CREATE_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ16K128V64_SgQ8K16_HDimQK64V128_Causal_FixedLen_Persistent);
+CUTLASS_CREATE_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ24K128V64_SgQ8K16_HDimQK128V128_Causal_FixedLen_Persistent);
+
 /* ---------------------------------------- Custom Tiles ------------------------------------------ */
 // Tile shape aligned with the decode example (non-persistent, KV_TILE_SIZE=_512, NUM_SG=_8):
 //   ShapeQK  = Shape<_1, _512, _64>
@@ -123,6 +184,12 @@ void register_flash_attention_decode_benchmarks_bf16() {
 
   CUTLASS_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ8K128V64_SgQ8K16_HDimQK128V128_NonCausal_FixedLen);
   CUTLASS_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ8K128V64_SgQ8K16_HDimQK128V128_Causal_FixedLen);
+  CUTLASS_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ16K128V64_SgQ8K16_HDimQK64V128_Causal_FixedLen);
+  CUTLASS_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ40K64V64_SgQ8K16_HDimQK128V128_Causal_FixedLen);
+  CUTLASS_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ8K128V64_SgQ8K16_HDimQK128V128_Causal_FixedLen_KVPrefetch);
+  CUTLASS_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ16K128V64_SgQ8K16_HDimQK64V128_Causal_FixedLen_KVPrefetch);
+  CUTLASS_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ16K128V64_SgQ8K16_HDimQK64V128_Causal_FixedLen_Persistent);
+  CUTLASS_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ24K128V64_SgQ8K16_HDimQK128V128_Causal_FixedLen_Persistent);
 
   CUTLASS_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ1K512V32_SgQ1K64_HDimQK64V128_NonCausal_FixedLen);
   CUTLASS_FMHA_BENCHMARK(BmgFMHADecode_BF16_BF16_BF16_BF16_RCR_WgQ1K512V32_SgQ1K64_HDimQK64V128_Causal_VarLen);

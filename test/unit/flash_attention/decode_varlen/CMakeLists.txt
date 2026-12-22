@@ -41,6 +41,7 @@ set(FMHA_DECODE_VARLEN_TESTS
   "128 fp4_e2m1 Fp4E2M1"
   "128 qfp16_kvfp8_e4m3_mmafp16 Qfp16KvFp8E4M3MmaFp16"
   "64 bf16 Bf16"
+  "64 fp4_e2m1 Fp4E2M1"
 )
 
 set(FMHA_DECODE_VARLEN_SOURCES)
