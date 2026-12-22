@@ -40,10 +40,10 @@ lists each driver's own flags. The two conv drivers take `--suite=sim` for a sho
 small cases.
 
 The targets define `XPU_ENABLED_XE3P=1`, as the source library's build does: the kernels pick
-their Xe3p code paths (including `grf_size<512>` for the prefill) on that macro.
+their Xe3p code paths (including the 512-GRF requests) on that macro.
 
-Build with `IGC_ExtraOCLOptions=-cl-intel-512-GRF-per-thread`. Without it the AOT build ignores the
-kernels' `grf_size<512>` and the prefill spills. Each driver's `<driver>_tu_*.cpp`
+The kernels request 512 GRF with `maximum_registers<512>`; no `IGC_ExtraOCLOptions` setting is
+needed. Each driver's `<driver>_tu_*.cpp`
 files split its kernel instantiations over translation units so they compile in
 parallel; the chunk kernels both prefill drivers launch compile once, in
 `xe35_gdn_prefill_chunk_kernels.cpp`.
@@ -89,6 +89,9 @@ the git history of this directory.
   rejects the fused norm at width 8 and nothing can launch those two instances. If that
   dispatch is ever reached with the fused norm, it throws `std::logic_error` instead of
   leaving q/k/v unwritten.
+- `xe35_grf_request.hpp` (new) and every header that sets a kernel's GRF size: the size is
+  requested through `xe35_grf::request<N>()`, which gives `maximum_registers<512>` for 512 and
+  `grf_size<N>` otherwise, because DPC++ drops `grf_size<512>` in ahead-of-time builds.
 
 A change to CuTe / CUTLASS that breaks these kernels is fixed here, in the copy, and
 listed above.

@@ -32,7 +32,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include "xe35_grf_request.hpp"
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -328,9 +328,8 @@ inline constexpr int kConvNormGrfSize = 256;
 template <int GrfSize = kConvGrfSize>
 inline auto make_conv_kernel_props() {
   namespace syclex = sycl::ext::oneapi::experimental;
-  namespace intelex = sycl::ext::intel::experimental;
   return syclex::properties{syclex::sub_group_size<sub_group_size>,
-                            intelex::grf_size<GrfSize>};
+                            xe35_grf::request<GrfSize>()};
 }
 
 }  // namespace gdn::detail
