@@ -46,7 +46,7 @@
 #include <cute/util/sycl_vec.hpp>
 
 // 2D block payload intrinsics
-SYCL_EXTERNAL extern "C" int* __builtin_IB_subgroup_createBlock2DAddressPayload(long base, int width_minus_one, int height_minus_one, int pitch_minus_one,
+SYCL_EXTERNAL extern "C" int* __builtin_IB_subgroup_createBlock2DAddressPayload(uint64_t base, int width_minus_one, int height_minus_one, int pitch_minus_one,
                                                                                 int blockX, int blockY, int blockWidth, int blockHeight, int numBlocks);
 SYCL_EXTERNAL extern "C" int* __builtin_IB_subgroup_copyBlock2DAddressPayload(int* AP);
 
@@ -54,7 +54,7 @@ SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_addBlock2DAddressPayloadBloc
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_addBlock2DAddressPayloadBlockY(int* addrPayload, int blockY);
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBlockX(int* addrPayload, int blockX);
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBlockY(int* addrPayload, int blockY);
-SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBase(int* addrPayload, long base);
+SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBase(int* addrPayload, uint64_t base);
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadWidth(int* addrPayload, int width_minus_one);
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadHeight(int* addrPayload, int height_minus_one);
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadPitch(int* addrPayload, int pitch_minus_one);
@@ -71,7 +71,7 @@ block_2d_payload(void const *base, int width_bytes, int height, int pitch_bytes,
                  int block_width, int block_height, int num_blocks = 1, int x = 0, int y = 0) {
 #ifdef __SYCL_DEVICE_ONLY__
   return __builtin_IB_subgroup_createBlock2DAddressPayload(
-      reinterpret_cast<long>(base), width_bytes - 1, height - 1, pitch_bytes - 1, x, y,
+      reinterpret_cast<uint64_t>(base), width_bytes - 1, height - 1, pitch_bytes - 1, x, y,
       block_width, block_height, num_blocks);
 #else
   return nullptr;
@@ -127,7 +127,7 @@ CUTE_DEVICE void block_2d_payload_set_xy(int *p, int x, int y) {
 // Move the surface to another (64-byte aligned) base of the same geometry.
 CUTE_DEVICE void block_2d_payload_set_base(int *p, void const *base) {
 #ifdef __SYCL_DEVICE_ONLY__
-  __builtin_IB_subgroup_setBlock2DAddressPayloadBase(p, reinterpret_cast<long>(base));
+  __builtin_IB_subgroup_setBlock2DAddressPayloadBase(p, reinterpret_cast<uint64_t>(base));
 #endif
 }
 

@@ -303,7 +303,7 @@ packed_b_gemm_device(ATensor const& A,               // (M,K)
   int* payload = nullptr;
 #ifdef __SYCL_DEVICE_ONLY__
   payload = __builtin_IB_subgroup_createBlock2DAddressPayload(
-      reinterpret_cast<long>(packed_b), Pack::kRowBytes - 1, int(Pack::rows(N, Pack::padded_k(K))) - 1,
+      reinterpret_cast<uint64_t>(packed_b), Pack::kRowBytes - 1, int(Pack::rows(N, Pack::padded_k(K))) - 1,
       Pack::kRowBytes - 1, 0, 0, Pack::kLanes, Pack::kRowsPerAtom, 1);
 #endif
   Storage* b_registers = reinterpret_cast<Storage*>(raw_pointer_cast(tCrB.data()));
