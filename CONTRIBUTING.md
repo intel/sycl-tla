@@ -72,7 +72,7 @@ Create a branch, make the change, then build and run only what it touches:
 
 These targets build and run the test, so they need an Intel GPU.
 
-- A bug fix comes with a test that fails without it.
+- A bug fix should come with a test that fails without it.
 - Name new functions, types and files as described in
   [API naming](media/docs/cpp/sycl_tla_api_naming.md).
 - Keep the existing copyright lines. Start a new file with the same license header as its neighbors.

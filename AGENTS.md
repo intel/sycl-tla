@@ -8,6 +8,7 @@ inherited from upstream and describe NVIDIA hardware.
 
 - Build and test commands, supported targets and CI: [`copilot-instructions.md`](.github/copilot-instructions.md).
   They are written for every tool, not only Copilot.
+- Reading order for newcomers, and how to send a pull request: [`CONTRIBUTING.md`](CONTRIBUTING.md).
 - What to look for in a review: [`REVIEW.md`](REVIEW.md).
 - Before adding a public name: [`sycl_tla_api_naming.md`](media/docs/cpp/sycl_tla_api_naming.md).
 - Directory layout: [`code_organization.md`](media/docs/cpp/code_organization.md).
