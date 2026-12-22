@@ -74,6 +74,8 @@ dependencies in `pyproject.toml`.
 
 Read the log as well as the exit code: an example prints `Disposition: Passed` when its check passed.
 
+If a build or test fails, look at the table "If something fails" in `CONTRIBUTING.md` first.
+
 ## When changing code
 
 - Keep the change small and limited to the task.

@@ -77,6 +77,23 @@ These targets build and run the test, so they need an Intel GPU.
   [API naming](media/docs/cpp/sycl_tla_api_naming.md).
 - Keep the existing copyright lines. Start a new file with the same license header as its neighbors.
 
+## If something fails
+
+| What you see | Likely cause | What to do |
+|---|---|---|
+| CMake passes, but compiling fails at once with unknown SYCL options or missing SYCL headers | CMake picked `g++` or `clang` from the system | Source `setvars.sh`, set `icx` / `icpx` as in step 2, and configure in a new build directory |
+| `In SYCL target list ... is invalid` | Misspelled `DPCPP_SYCL_TARGET` | Use a name from the [target table](media/docs/cpp/build/building_with_sycl_support.md#building-with-oneapi-basekit) |
+| `uses unknown extension 'SPV_INTEL_...'`, or a SYCL feature is missing | The compiler, driver and graphics compiler (IGC) versions do not match, or two oneAPI versions are mixed | Compare with the [validated versions](README.md#validated-software-configurations) and check `icpx --version` |
+| The compiler is killed | Out of memory; some files need tens of GB | Build one target, and use a lower `-j` |
+| Odd build errors after changing compiler, target or branch | Stale CMake cache | Delete the build directory and configure again |
+| `Disposition: Failed`, or a crash at start | Often the driver, or a target that does not match the GPU | Check `sycl-ls` and the driver version, then open an issue with both |
+| An Intel epilogue does not compile for your layout | Xe epilogues support only some row-major / column-major combinations | Start from an existing Xe epilogue and its test |
+| `No module named 'cutlass_cppgen'` | The Python package is not installed | `pip install -e .` in the repository root |
+| Python cannot load a CUTLASS `.so` file | It is not on the library path | Add `build/tools/library` to `LD_LIBRARY_PATH` |
+
+Still stuck? Open an [issue](https://github.com/intel/sycl-tla/issues) with the GPU, the compiler and driver
+versions, the full CMake command and the first error.
+
 ## 5. Open a pull request
 
 1. Target `main`, and start the title with tags, for example
