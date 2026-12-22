@@ -42,7 +42,7 @@ namespace arch {
 
 /// Controls PTX cache operations
 struct CacheOperation {
-  enum Kind : unsigned char {
+  enum Kind {
     /// Cache at all levels - accessed again
     Always,
     /// Cache at global level

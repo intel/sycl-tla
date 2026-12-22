@@ -226,6 +226,17 @@ public:
       return;
     }
 
+#if defined(__SYCL_DEVICE_ONLY__) && !defined(__SYCL_CUDA_ARCH__)
+    // The tensor views already provide typed element access on SYCL devices.
+    bool const source_needed = epilogue_op.is_source_needed();
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < size(accumulators); ++i) {
+      if (elem_less(tCcD(i), residue_tCcD)) {
+        tCgD(i) = source_needed ? epilogue_op(accumulators(i), tCgC(i))
+                                : epilogue_op(accumulators(i));
+      }
+    }
+#else
     using FragCType = remove_cvref_t<decltype(tCgC(0))>;
     using FragDType = remove_cvref_t<decltype(tCgD(0))>;
 
@@ -249,6 +260,7 @@ public:
         arch::global_store<FragDType, sizeof(FragDType)>(fragD, &tCgD(i), pred);
       }
     }
+#endif
   }
 
 private:
