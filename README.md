@@ -333,6 +333,8 @@ The official list of SYCL*TLA developers and contributors is available here: [CO
 
 # Contributing
 
+New here? [CONTRIBUTING.md](CONTRIBUTING.md) goes from a fresh clone to a pull request.
+
 ## Pull Request Templates
 
 We provide concise PR templates to streamline documentation:
