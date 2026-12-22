@@ -64,6 +64,11 @@ cutlass_test_unit_add_executable(
   cutlass_test_unit_cute_intel_xe_bfloat16_conversion
   xe_bfloat16_conversion.cpp
 )
+# hreduce16_float_add / _max, both input forms; its own executable so the CRI hardware CI can run it.
+cutlass_test_unit_add_executable(
+  cutlass_test_unit_cute_intel_xe_subgroup_hreduce
+  xe_subgroup_hreduce.cpp
+)
 # Named barrier SLM ordering race guard; its own executable so the CRI hardware CI can run it.
 cutlass_test_unit_add_executable(
   cutlass_test_unit_cute_intel_xe_named_barrier_slm_ordering
