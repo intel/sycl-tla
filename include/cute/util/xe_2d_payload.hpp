@@ -56,7 +56,7 @@ SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBloc
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBlockY(int* addrPayload, int blockY);
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBase(int* addrPayload, long base);
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadWidth(int* addrPayload, int width_minus_one);
-SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadHeigth(int* addrPayload, int height_minus_one);
+SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadHeight(int* addrPayload, int height_minus_one);
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadPitch(int* addrPayload, int pitch_minus_one);
 
 namespace cute {
@@ -150,6 +150,25 @@ struct Block2D {
   CUTE_DEVICE void add_x(int dx) const { block_2d_payload_add_x(payload, dx); }
   CUTE_DEVICE void add_y(int dy) const { block_2d_payload_add_y(payload, dy); }
   CUTE_DEVICE void set_base(void const *base) const { block_2d_payload_set_base(payload, base); }
+
+  template <int Field>
+  CUTE_DEVICE void set_field(int32_t value) const {
+    static_assert(Field == 2 || Field == 3 || Field == 4 || Field == 5 || Field == 6,
+                  "Only surface width/height/pitch or block X/Y payload fields can be set.");
+#ifdef __SYCL_DEVICE_ONLY__
+    asm volatile(
+        "{\n"
+        ".decl PAYLOAD_D v_type=G type=D num_elts=8 alias=<%0,0>\n"
+        ".decl VAL_D v_type=G type=D num_elts=1 alias=<%1,0>\n"
+        "mov (M1_NM, 1) PAYLOAD_D(0,%2)<1> VAL_D(0,0)<0;1,0>\n"
+        "}\n"
+        :
+        : "rw.u"(payload), "rw.u"(value), "P"(Field));
+#else
+    (void) value;
+    CUTE_INVALID_CONTROL_PATH("Xe 2D payload updates are only available on SYCL device.");
+#endif
+  }
 };
 
 // ---------------------------------------------------------------------------------------

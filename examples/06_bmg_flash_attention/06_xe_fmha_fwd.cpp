@@ -279,7 +279,7 @@ void print_usage(char const* argv0) {
       << "  --cache_flush=<int>        Cache flush mode: 0=disabled, 1=rotate buffers\n"
       << "  --kv_dequant=auto|inkernel|prepass  K/V conversion for fixed-length mixed-precision prefill\n"
       << "  --check_kv_dequant         Compare conversion modes (tolerance when tiles differ or scales are folded)\n"
-      << "  --verify=<int>             Enable verification when nonzero\n"
+      << "  --verify=<0|1|2>           0|none, 1|device (default), 2|host\n"
       << "  Other runtime options are forwarded to the selected concrete binary.\n";
 }
 

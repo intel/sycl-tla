@@ -57,9 +57,12 @@
     than silently ignoring it, so a caller never gets a numerically wrong result from a
     dropped scale or bias.
 
-    Strides are derived from M/N/K/L exactly as the 00_gemm benchmark derives them
-    (cutlass::make_cute_packed_stride over the layouts baked into the Config), so a shape
-    launched here runs the same kernel arguments the benchmark runs.
+    Strides are derived from M/N/K/L as the 00_gemm benchmark derives them: the packed stride
+    (cutlass::make_cute_packed_stride over the layouts baked into the Config) of the shape with the
+    unit-stride mode's extent rounded up to 16 bytes (padded_packed_stride, gemm_traits.hpp). For a
+    shape whose unit-stride extents are already a whole 16 bytes this is the tight packed stride;
+    for any other shape the caller's buffers must have the padded pitch (see gemm_api.hpp), so a
+    shape launched here runs the same kernel arguments the benchmark runs.
 
     Memory is the caller's: A/B/C/D and the scale tensors are device pointers, and
     `workspace` is used as-is when non-null. Pass workspace == nullptr to have the call
@@ -80,6 +83,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <string>
@@ -96,6 +100,7 @@
 
 #include "gemm_launch_options.hpp"
 #include "gemm_registry.hpp"
+#include "gemm_tile_selector.hpp"
 #include "gemm_traits.hpp"
 #include "gemm_type_aliases.hpp"
 
@@ -173,10 +178,14 @@ struct GemmArgumentBuilder {
 
     int const l = options.l;
 
-    auto stride_A = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, k, l));
-    auto stride_B = cutlass::make_cute_packed_stride(StrideB{}, cute::make_shape(n, k, l));
-    auto stride_C = cutlass::make_cute_packed_stride(StrideC{}, cute::make_shape(m, n, l));
-    auto stride_D = cutlass::make_cute_packed_stride(StrideD{}, cute::make_shape(m, n, l));
+    // Whichever mode of an operand is the unit-stride one (M, N or K), its row pitch is rounded up
+    // to 16 bytes and the caller allocates that pitch (see gemm_api.hpp); the logical M, N and K
+    // stay unconstrained.
+    auto stride_A = padded_packed_stride<ElementA>(StrideA{}, m, k, l);
+    auto stride_B = padded_packed_stride<ElementB>(StrideB{}, n, k, l);
+    // A configuration without a source has a void ElementC; C then shares D's pitch.
+    auto stride_C = padded_packed_stride<cute::replace_void_t<ElementC, ElementD>>(StrideC{}, m, n, l);
+    auto stride_D = padded_packed_stride<ElementD>(StrideD{}, m, n, l);
 
     arguments = Config::defaultArguments();
     arguments.mode = ::cutlass::gemm::GemmUniversalMode::kGemm;
@@ -210,8 +219,10 @@ struct GemmArgumentBuilder {
       fusion.bias_ptr = static_cast<decltype(fusion.bias_ptr)>(bias);
     }
 
+    // The runner pads the pitch of C and D (padded_stride), so the epilogue may widen their
+    // unit-stride extent to a whole surface width (pitch_padded_by_caller).
     arguments.epilogue = {fusion, static_cast<ElementC const *>(options.c), stride_C,
-                          static_cast<ElementD *>(d), stride_D};
+                          static_cast<ElementD *>(d), stride_D, /*pitch_padded_by_caller=*/true};
     arguments.hw_info.device_id = options.device_id;
     arguments.hw_info.sm_count =
         options.sm_count > 0
@@ -309,8 +320,8 @@ Status gemm_launch(void const *a, void const *b, void *d, int m, int n, int k,
 namespace detail {
 
 /// The device facts the tile solver reads (gemm_tile_rules.hpp), queried from SYCL device
-/// `device_id`: XeCores, EUs per XeCore and the last-level cache size. Queries only; nothing runs
-/// on the device.
+/// `device_id`: XeCores, EUs per XeCore, cache, clock, memory and DPAS rate. Queries only; nothing
+/// runs on the device.
 /// A compute-unit count that the XeCore count does not divide leaves the facts invalid.
 inline benchmark::tile_solver::DeviceFacts query_device_facts(int device_id) {
   auto &dev = compat::get_device(device_id);
@@ -320,6 +331,23 @@ inline benchmark::tile_solver::DeviceFacts query_device_facts(int device_id) {
   bool const divides = facts.xe_cores > 0 && compute_units % facts.xe_cores == 0;
   facts.eus_per_xe_core = divides ? compute_units / facts.xe_cores : 0;
   facts.llc_bytes = double(dev.get_info<sycl::info::device::global_mem_cache_size>());
+  facts.clock_mhz = double(dev.get_info<sycl::info::device::max_clock_frequency>());
+  facts.memory_bytes = double(dev.get_info<sycl::info::device::global_mem_size>());
+#if defined(SYCL_INTEL_TARGET)
+  if (dev.has(sycl::aspect::ext_intel_memory_bus_width)) {
+    facts.memory_bus_bits = double(dev.get_info<sycl::ext::intel::info::device::memory_bus_width>());
+  }
+  if (dev.has(sycl::aspect::ext_intel_memory_clock_rate)) {
+    facts.memory_clock_mhz = double(dev.get_info<sycl::ext::intel::info::device::memory_clock_rate>());
+  }
+#endif
+  // The class comes from the PCI device id (device_class_from_pci_device_id). An experiment on
+  // another class uses the offline tool's --device-class option.
+  if (dev.has(sycl::aspect::ext_intel_device_id)) {
+    facts.device_class = benchmark::tile_solver::device_class_from_pci_device_id(
+        dev.get_info<sycl::ext::intel::info::device::device_id>());
+  }
+  facts.dpas_rate = facts.device_class == benchmark::tile_solver::DeviceClass::kA ? 2.0 : 1.0;
   return facts;
 }
 
@@ -353,12 +381,14 @@ inline benchmark::tile_solver::DeviceFacts const &device_facts(int device_id) {
 
 /// Resolves `gemm_type` at this shape to one of the compiled configurations via the solver,
 /// or null. The same solver, same preference order the 00_gemm benchmark uses when a
-/// config-file line names a bare gemm type: cost-model solver -> type default -> first
-/// compiled. The solver predicts on device `device_id`. `group_size` >= 0 narrows the solver to
-/// the tiles of that block-scaling group size. Ignores any tile dimension override in `options`;
-/// a caller with one active wants solve_for_tile() below instead.
+/// config-file line names a bare gemm type: built-in tile solver (hybrid by default) -> type
+/// default -> first compiled. The solver predicts on device `device_id`, on `xe_cores` of its
+/// XeCores when that is > 0. `group_size` >= 0 narrows the solver to the tiles of that
+/// block-scaling group size. Ignores any tile dimension override in `options`; a caller with one
+/// active wants solve_for_tile() below instead.
 inline LaunchEntry const *solve(char const *gemm_type, int m, int n, int k, int group_size,
-                                int device_id) {
+                                int device_id, GemmTileSolver solver = GemmTileSolver::kDefault,
+                                int xe_cores = 0) {
   // Resolved once, up front, so every lookup below -- including the default-tile lookup in
   // pick_best_solution() -- keys off the canonical type name, whether the caller passed that name
   // or a short alias for it.
@@ -374,10 +404,17 @@ inline LaunchEntry const *solve(char const *gemm_type, int m, int n, int k, int 
 
   benchmark::TileFilter filter;
   filter.group_size = group_size;
+  benchmark::tile_solver::DeviceFacts device;
+  auto device_of = [&]() -> benchmark::tile_solver::DeviceFacts const & {
+    device = device_facts(device_id);
+    if (xe_cores > 0) {
+      device.xe_cores = xe_cores;
+    }
+    return device;
+  };
   int const chosen = benchmark::pick_best_solution(*candidates, name_of, geom_of, is_default_of,
-                                                   std::string(type), m, n, k,
-                                                   [device_id]() -> benchmark::tile_solver::DeviceFacts const & { return device_facts(device_id); },
-                                                   filter);
+                                                   std::string(type), m, n, k, device_of, filter,
+                                                   nullptr, solver);
   return chosen < 0 ? nullptr : &(*candidates)[chosen];
 }
 
@@ -424,6 +461,94 @@ inline LaunchEntry const *solve_for_tile(char const *gemm_type,
   return &(*candidates)[chosen];
 }
 
+/// Fills the device fields of a tile selector query (gemm_tile_solve.hpp TileQuery) for the device
+/// `options` launches on (device_facts()); `options.sm_count` > 0 replaces the XeCore count.
+inline void describe_device(TileQuery &query, GemmLaunchOptions const &options) {
+  apps::gemm::describe_tile_device(device_facts(options.device_id), query);
+  if (options.sm_count > 0) {
+    query.xe_cores = options.sm_count;
+  }
+}
+
+/// The configuration gemm_launch(gemm_type, ...) runs when the caller names no tile geometry
+/// (no tile at all, or only the MX group size): the tile selector's pick (gemm_tile_selector.hpp:
+/// the built-in tile solver by default, the one CUTLASS_GEMM_TILE_SELECTOR names, or off), else
+/// solve() above. The group size is part of the problem (the layout of the caller's scale
+/// operands), not a choice of tile, so the selector chooses among the compiled tiles with that
+/// group size. With the selector off and no verbose output this is solve(), called the same way
+/// as without the hook.
+///
+/// Untested here: `detail::candidates(type)` is the real, AOT-registered kernel list, so this
+/// function's own wiring (the group-size filter's position remapping between it and
+/// TileSelection::choose(), and the `built_in` fallback lambda) has no host-only unit test; the
+/// pieces it wires together do (TileSelection::choose() in test_tile_solver.cpp,
+/// pick_best_solution()'s full chain in test_tile_solver_non_cri.cpp).
+inline LaunchEntry const *select_tile(char const *gemm_type, int m, int n, int k,
+                                      GemmLaunchOptions const &options) {
+  int const group_size = options.tile.group_size;
+  TileSelection &selection = TileSelection::process();
+  GemmTileSolver const solver = options.tile_solver;
+  // Also a per-call choice that resolves to kOff (kOff itself, or any choice on a non-CRI build):
+  // with the hook off there is nothing for it to ask, so the launch runs exactly as without it.
+  if (!selection.enabled() && (solver == GemmTileSolver::kDefault ||
+                               benchmark::resolve_tile_solver(solver) == GemmTileSolver::kOff)) {
+    return solve(gemm_type, m, n, k, group_size, options.device_id, solver, options.sm_count);
+  }
+
+  char const *type = resolve_gemm_type_alias(gemm_type);
+  auto const *candidates = detail::candidates(type);
+  if (candidates == nullptr || candidates->empty()) {
+    return nullptr;
+  }
+
+  // The selector and its cache see only the tiles with this group size; `matching` maps their
+  // positions back to `candidates`.
+  benchmark::TileFilter filter;
+  filter.group_size = group_size;
+  auto matches = [&](LaunchEntry const &e) { return filter.matches(e.geom); };
+  auto matching = [&](int position) -> LaunchEntry const * {
+    for (auto const &e : *candidates) {
+      if (matches(e) && position-- == 0) {
+        return &e;
+      }
+    }
+    return nullptr;
+  };
+  auto make_tiles = [&] {
+    std::vector<TileCandidate> tiles;
+    for (auto const &e : *candidates) {
+      if (matches(e)) {
+        tiles.push_back(TileCandidate{e.geom.wg_m, e.geom.wg_n, e.geom.wg_k, e.geom.sg_m,
+                                      e.geom.sg_n, e.geom.group_size, e.name.c_str()});
+      }
+    }
+    return tiles;
+  };
+  auto describe = [&](TileQuery &query) { describe_device(query, options); };
+  auto built_in = [&] {
+    // A built-in solver (process default or per-call choice) that declines falls back to a solve on this
+    // launch's device; the built-in solver's own gate (TileSolver::fitted_for()) decides whether
+    // it can use that device.
+    LaunchEntry const *entry = solve(type, m, n, k, group_size, options.device_id, solver,
+                                     options.sm_count);
+    int position = 0;
+    for (auto const &e : *candidates) {
+      if (&e == entry) {
+        return position;
+      }
+      position += matches(e) ? 1 : 0;
+    }
+    return -1;
+  };
+
+  // -1 (cached like any answer) means solve() above found no tile of this group size: there is
+  // nothing to launch, and it is not solved again.
+  int const chosen = selection.choose(type, m, n, k, options.l, options.device_id,
+                                      options.sm_count, group_size, make_tiles, describe,
+                                      built_in, solver);
+  return chosen < 0 ? nullptr : matching(chosen);
+}
+
 } // namespace detail
 
 /// See gemm_api.hpp for the documented declaration; defined here, inline.
@@ -440,7 +565,7 @@ inline Status gemm_launch(char const *gemm_type, void const *a, void const *b, v
   if (options.tile.names_geometry()) {
     entry = detail::solve_for_tile(gemm_type, options);
   } else {
-    entry = detail::solve(gemm_type, m, n, k, options.tile.group_size, options.device_id);
+    entry = detail::select_tile(gemm_type, m, n, k, options);
   }
   if (entry == nullptr) {
     return Status::kErrorNotSupported;
@@ -464,7 +589,7 @@ inline size_t gemm_workspace_size(char const *gemm_type, int m, int n, int k,
   if (options.tile.names_geometry()) {
     entry = detail::solve_for_tile(gemm_type, options);
   } else {
-    entry = detail::solve(gemm_type, m, n, k, options.tile.group_size, options.device_id);
+    entry = detail::select_tile(gemm_type, m, n, k, options);
   }
   return entry == nullptr ? 0 : entry->workspace(m, n, k, options);
 }

@@ -137,13 +137,19 @@ struct VariableLength {
   int max_length;
   int* cumulative_length = nullptr;
   int* cumulative_scale_length = nullptr;
+  // Per-sequence lengths (batch entries). When set they replace cumulative_length for length(),
+  // so a caller that holds seqused_k needs no cumulative sum; offset() still needs cumulative_length.
+  int* lengths = nullptr;
 
   CUTE_HOST_DEVICE operator int() const {
     return max_length;
   }
 
-  // Without cumulative lengths every sequence is empty (e.g. no KV cache).
+  // Without lengths or cumulative lengths every sequence is empty (e.g. no KV cache).
   CUTE_HOST_DEVICE int length(int idx) const {
+    if (lengths != nullptr) {
+      return lengths[idx];
+    }
     return cumulative_length == nullptr ? 0 : cumulative_length[idx + 1] - cumulative_length[idx];
   }
 

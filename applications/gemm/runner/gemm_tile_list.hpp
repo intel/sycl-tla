@@ -41,8 +41,8 @@
     this and drove nothing, so a type could go without a marked default, or with a stale one,
     with no build or run-time signal either way.
 
-    Per type, these are the tiles the cost-model tile solver (gemm_tile_solver.hpp) chooses
-    among -- and with it the full set the solver can ever resolve a shape to -- plus that type's
+    Per type, these are the tiles the built-in tile pick (the learned model of gemm_tile_nn.hpp
+    and the cost model of gemm_tile_solver.hpp) chooses among -- and with it the full set a shape can ever resolve to -- plus that type's
     default tile. The twelve searched types (bf16, fp16, fp32, tf32, fp8 e4m3, fp8 e5m2, mx fp8 e4m3, mx fp8 e5m2, mx fp4
     e2m1 and the scalar-scale-A mx fp8 e4m3, mx fp8 e5m2 and mx fp4 e2m1) carry 4 to 22 searched tiles each,
     chosen for coverage of the problem shapes (152 tiles in all).

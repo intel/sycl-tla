@@ -29,6 +29,9 @@
 set(TEST_BASE --l=2)
 
 set(TEST_MODE_0 ${TEST_BASE} --mode=0)
+set(TEST_MODE_2 ${TEST_BASE} --mode=2)
+set(TEST_MIXED_E4M3_E5M2 ${TEST_BASE} --a_dtype=e4m3 --b_dtype=e5m2)
+set(TEST_MIXED_E5M2_E4M3 ${TEST_BASE} --mode=2 --a_dtype=e5m2 --b_dtype=e4m3)
 
 cutlass_example_add_executable(
   08_bmg_gemm_f8
@@ -43,6 +46,9 @@ cutlass_example_add_executable(
   TEST_COMMAND_OPTIONS
   TEST_BASE
   TEST_MODE_0
+  TEST_MODE_2
+  TEST_MIXED_E4M3_E5M2
+  TEST_MIXED_E5M2_E4M3
 )
 cutlass_set_test_cost(ctest_examples_08_bmg_gemm_f8_scaling_test_base 35)
 

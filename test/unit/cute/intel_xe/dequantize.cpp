@@ -32,6 +32,8 @@
 
 #include <cute/tensor.hpp>
 #include <cute/tensor_sg.hpp>
+#include <cute/atom/copy_atom.hpp>
+#include <cute/atom/mma_atom.hpp>
 #include <sycl/sycl.hpp>
 #include <cute/util/compat.hpp>
 
@@ -203,4 +205,310 @@ TEST(CuTe_Xe_Dequantize, VV_e5m2_to_bf16) {
 
 TEST(CuTe_Xe_Dequantize, VV_e4m3_to_bf16) {
   XeDequantizeVVTest<cutlass::float_e4m3_t, cutlass::bfloat16_t, 3>::run();
+}
+
+template <class TVLayout, class LogicalShape, class ElementType>
+void remap_tv_to_mn(cutlass::host_vector<ElementType> const& src_tv,
+                    cutlass::host_vector<ElementType>& dst_mn,
+                    LogicalShape const& logical_shape)
+{
+  auto tv_shape = shape(TVLayout{});
+  int logical_n = int(get<1>(logical_shape));
+  for (int tv_idx = 0; tv_idx < static_cast<int>(src_tv.size()); ++tv_idx) {
+    auto tv_coord = idx2crd(tv_idx, tv_shape);
+    auto mn_coord = TVLayout{}(tv_coord);
+    int m = int(get<0>(mn_coord));
+    int n = int(get<1>(mn_coord));
+    int mn_idx = m * logical_n + n;
+    dst_mn[mn_idx] = src_tv[tv_idx];
+  }
+}
+
+template <class TiledDequantizeType,
+          class LowpType,
+          class ScaleType,
+          class HighpType>
+void dequantize_kernel_blockwise(LowpType* lowp_global,
+                              ScaleType* scale_global,
+                              HighpType* highp_global)
+{
+  auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+  const int lane_id = sg.get_local_linear_id();
+
+  constexpr int SubgroupSize = intel::sg_size;
+  using LowpValCount = decltype(size<1>(typename TiledDequantizeType::LowpTVLayout{}));
+  using ScaleValCount = decltype(size<1>(typename TiledDequantizeType::ScaleTVLayout{}));
+  constexpr int NumLowpVals = LowpValCount::value;
+  constexpr int NumScaleVals = ScaleValCount::value;
+
+  LowpType lowp_local[NumLowpVals];
+  ScaleType scale_local[NumScaleVals];
+  HighpType highp_local[NumLowpVals];
+
+  CUTE_UNROLL
+  for (int val = 0; val < NumLowpVals; ++val) {
+    int idx = val * SubgroupSize + lane_id;
+    lowp_local[val] = lowp_global[idx];
+    highp_local[val] = HighpType{};
+  }
+
+  CUTE_UNROLL
+  for (int val = 0; val < NumScaleVals; ++val) {
+    int idx = val * SubgroupSize + lane_id;
+    scale_local[val] = scale_global[idx];
+  }
+
+  auto lowp = make_tensor(make_rmem_ptr(lowp_local), LowpValCount{});
+  auto scale = make_tensor(make_rmem_ptr(scale_local), ScaleValCount{});
+  auto highp = make_tensor(make_rmem_ptr(highp_local), LowpValCount{});
+  dequantize(TiledDequantizeType{}, lowp, scale, highp);
+
+  CUTE_UNROLL
+  for (int val = 0; val < NumLowpVals; ++val) {
+    int idx = val * SubgroupSize + lane_id;
+    highp_global[idx] = highp_local[val];
+  }
+}
+
+template <class TiledDequantizeType,
+          class LowpType,
+          class ScaleType,
+          class HighpType>
+void dequantize_kernel_tensorwise(LowpType* lowp_global,
+                                 ScaleType  scale,
+                                 HighpType* highp_global)
+{
+  auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+  const int lane_id = sg.get_local_linear_id();
+  constexpr int SubgroupSize = intel::sg_size;
+  using LowpValCount = decltype(size<1>(typename TiledDequantizeType::LowpTVLayout{}));
+  constexpr int NumLowpVals = LowpValCount::value;
+
+  LowpType lowp_local[NumLowpVals];
+  HighpType highp_local[NumLowpVals];
+
+  CUTE_UNROLL
+  for (int val = 0; val < NumLowpVals; ++val) {
+    int idx = val * SubgroupSize + lane_id;
+    lowp_local[val] = lowp_global[idx];
+    highp_local[val] = HighpType{};
+  }
+
+  auto lowp = make_tensor(make_rmem_ptr(lowp_local), LowpValCount{});
+  auto highp = make_tensor(make_rmem_ptr(highp_local), LowpValCount{});
+  dequantize(TiledDequantizeType{}, lowp, scale, highp);
+
+  CUTE_UNROLL
+  for (int val = 0; val < NumLowpVals; ++val) {
+    int idx = val * SubgroupSize + lane_id;
+    highp_global[idx] = highp_local[val];
+  }
+}
+
+TEST(CuTe_Xe_Dequantize, dequantize_blockwise_scale) {
+  using HighpType = bfloat16_t;
+  using LowpType = cutlass::float_e4m3_t;
+  using ScaleType = cutlass::float_ue8m0_t;
+
+  using MMAOperation = XE_DPAS_TT<8, float, HighpType>;
+  using TileShape = Shape<_128, _64, _128>;
+  using SubgroupLayout = Layout<Shape<_8, _1, _1>>;
+  using TiledMMAType = typename TiledMMAHelper<
+      MMA_Atom<MMAOperation>,
+      Layout<TileShape>,
+      SubgroupLayout>::TiledMMA;
+  auto tiled_mma = TiledMMAType{};
+
+  auto mnk = tiled_mma.tile_mnk();
+  auto gmem_b = make_tensor(
+      make_gmem_ptr(static_cast<LowpType*>(nullptr)),
+      make_layout(make_shape(get<1>(mnk), get<2>(mnk))));
+  auto lowp_tiled_copy = make_block_2d_copy_B(tiled_mma, gmem_b);
+
+  constexpr int kBlockSize = 64;
+  auto coord_scale = make_identity_tensor(make_shape(
+      get<0>(select<1,2>(tiled_mma.tile_mnk())),
+      ceil_div(get<1>(select<1,2>(tiled_mma.tile_mnk())), Int<kBlockSize>{})));
+  auto gmem_scale = make_tensor(
+      make_gmem_ptr(static_cast<ScaleType*>(nullptr)),
+      make_layout(shape(coord_scale)));
+  auto scale_copy_op = block_2d_selector<ScaleType, ScaleType>(coord_scale.layout(), gmem_scale.stride());
+  auto scale_tiled_copy = make_block_2d_copy(scale_copy_op, gmem_scale);
+
+  auto tiled_dequantize = make_tiled_dequantize<kBlockSize>(
+      lowp_tiled_copy,
+      scale_tiled_copy,
+      tiled_mma);
+
+  // define LogicalShapes which are private in TiledDequantize
+  using CoordTensor = decltype(make_identity_tensor(select<1, 2>(tiled_mma.tile_mnk())));
+  using LowpFragment = decltype(lowp_tiled_copy.get_slice(0).partition_sg_fragment_D(CoordTensor{}));
+  using HighpFragment = decltype(tiled_mma.get_slice(0).partition_sg_fragment_B(CoordTensor{}));
+  using LowpTVLayout = decltype(LowpFragment{}.tv_layout());
+  using HighpTVLayout = decltype(HighpFragment{}.tv_layout());
+  using ScaleCoordTensor = decltype(coord_scale);
+  using ScaleFragment = decltype(scale_tiled_copy.get_slice(0).partition_sg_fragment_D(ScaleCoordTensor{}));
+  using ScaleTVLayout = decltype(ScaleFragment{}.tv_layout());
+  constexpr auto LowpLogicalShape = atuple_coshape(coalesce(LowpTVLayout{}));
+  constexpr auto ScaleLogicalShape = atuple_coshape(coalesce(ScaleTVLayout{}));
+  constexpr auto HighpLogicalShape = atuple_coshape(coalesce(HighpTVLayout{}));
+
+  using TiledDequantizeType = decltype(tiled_dequantize);
+  using LowpValCount = decltype(size<1>(LowpTVLayout{}));
+  using ScaleValCount = decltype(size<1>(ScaleTVLayout{}));
+  constexpr int NumLowpVals = LowpValCount::value;
+  constexpr int NumScaleVals = ScaleValCount::value;
+  constexpr int SubgroupSize = intel::sg_size;
+  constexpr int TotalLowpVals = NumLowpVals * SubgroupSize;
+  constexpr int TotalScaleVals = NumScaleVals * SubgroupSize;
+  constexpr int LogicalM = decltype(get<0>(LowpLogicalShape))::value;
+  constexpr int LogicalN = decltype(get<1>(LowpLogicalShape))::value;
+  constexpr int ScaleLogicalN = decltype(get<1>(ScaleLogicalShape))::value;
+
+  static_assert(LogicalM * LogicalN == TotalLowpVals,
+                "Lowp logical shape must match Lowp TV storage size");
+  static_assert(LogicalM * ScaleLogicalN == TotalScaleVals,
+                "Scale logical shape must match Scale TV storage size");
+
+  // TV-ordered host buffers
+  cutlass::host_vector<LowpType> host_lowp(TotalLowpVals);
+  cutlass::host_vector<ScaleType> host_scale(TotalScaleVals);
+  cutlass::host_vector<HighpType> host_highp(TotalLowpVals);
+  constexpr float kScaleCandidates[] = {0.5f, 1.0f, 2.0f, 4.0f, 8.0f, 16.0f};
+  constexpr int kNumScaleCandidates =
+      int(sizeof(kScaleCandidates) / sizeof(kScaleCandidates[0]));
+
+  for (int v = 0; v < NumLowpVals; ++v) {
+    for (int t = 0; t < SubgroupSize; ++t) {
+      int idx = v * SubgroupSize + t;
+      host_lowp[idx] = static_cast<LowpType>(((v + t) % 16) * 0.5f + 0.5f);
+    }
+  }
+  for (int v = 0; v < NumScaleVals; ++v) {
+    for (int t = 0; t < SubgroupSize; ++t) {
+      int idx = v * SubgroupSize + t;
+      int candidate_idx = (v + t) % kNumScaleCandidates;
+      host_scale[idx] = static_cast<ScaleType>(kScaleCandidates[candidate_idx]);
+    }
+  }
+
+  cutlass::device_vector<LowpType> device_lowp = host_lowp;
+  cutlass::device_vector<ScaleType> device_scale = host_scale;
+  cutlass::device_vector<HighpType> device_highp(TotalLowpVals);
+
+  launch<dequantize_kernel_blockwise<TiledDequantizeType, LowpType, ScaleType, HighpType>,
+      DequantizeKernelName<TiledDequantizeType, LowpType, ScaleType, HighpType>>(
+    launch_policy{compat::dim3(1), compat::dim3(SubgroupSize),
+        kernel_properties{sycl_exp::sub_group_size<SubgroupSize>}},
+      device_lowp.data(),
+      device_scale.data(),
+      device_highp.data());
+
+  compat::wait_and_throw();
+  host_highp = device_highp;
+
+  cutlass::host_vector<LowpType> host_lowp_mn(TotalLowpVals);
+  cutlass::host_vector<ScaleType> host_scale_mn(TotalScaleVals);
+  cutlass::host_vector<HighpType> host_highp_mn(TotalLowpVals);
+
+  // Convert TV-ordered host buffers into logical MN order (row-major).
+  remap_tv_to_mn<LowpTVLayout>(host_lowp, host_lowp_mn, LowpLogicalShape);
+  remap_tv_to_mn<HighpTVLayout>(host_highp, host_highp_mn, HighpLogicalShape);
+  remap_tv_to_mn<ScaleTVLayout>(host_scale, host_scale_mn, ScaleLogicalShape);
+
+  for (int m = 0; m < LogicalM; ++m) {
+    for (int n = 0; n < LogicalN; ++n) {
+      int lowp_idx = m * LogicalN + n;
+      int scale_idx = m * ScaleLogicalN + (n / kBlockSize);
+      auto expected = static_cast<HighpType>(host_lowp_mn[lowp_idx]) * static_cast<HighpType>(host_scale_mn[scale_idx]);
+      EXPECT_NEAR(host_highp_mn[lowp_idx], expected, 1e-3f);
+    }
+  }
+}
+
+TEST(CuTe_Xe_Dequantize, dequantize_tensorwise_scale) {
+  using HighpType = bfloat16_t;
+  using LowpType = cutlass::float_e4m3_t;
+  using ScaleType = cutlass::float_ue8m0_t;
+
+  using MMAOperation = XE_DPAS_TT<8, float, HighpType>;
+  using TileShape = Shape<_128, _64, _128>;
+  using SubgroupLayout = Layout<Shape<_8, _1, _1>>;
+  using TiledMMAType = typename TiledMMAHelper<
+      MMA_Atom<MMAOperation>,
+      Layout<TileShape>,
+      SubgroupLayout>::TiledMMA;
+  auto tiled_mma = TiledMMAType{};
+
+  auto mnk = tiled_mma.tile_mnk();
+  auto gmem_b = make_tensor(
+      make_gmem_ptr(static_cast<LowpType*>(nullptr)),
+      make_layout(make_shape(get<1>(mnk), get<2>(mnk))));
+  auto lowp_tiled_copy = make_block_2d_copy_B(tiled_mma, gmem_b);
+
+  auto tiled_dequantize = make_tiled_dequantize(
+      lowp_tiled_copy,
+      tiled_mma);
+
+  // define LogicalShape which are private in TiledDequantize
+  using CoordTensor = decltype(make_identity_tensor(select<1, 2>(tiled_mma.tile_mnk())));
+  using LowpFragment = decltype(lowp_tiled_copy.get_slice(0).partition_sg_fragment_D(CoordTensor{}));
+  using HighpFragment = decltype(tiled_mma.get_slice(0).partition_sg_fragment_B(CoordTensor{}));
+  using LowpTVLayout = decltype(LowpFragment{}.tv_layout());
+  using HighpTVLayout = decltype(HighpFragment{}.tv_layout());
+  constexpr auto LowpLogicalShape = atuple_coshape(coalesce(LowpTVLayout{}));
+
+  using TiledDequantizeType = decltype(tiled_dequantize);
+  using LowpValCount = decltype(size<1>(LowpTVLayout{}));
+  constexpr int NumLowpVals = LowpValCount::value;
+  constexpr int SubgroupSize = intel::sg_size;
+  constexpr int TotalLowpVals = NumLowpVals * SubgroupSize;
+
+  constexpr int LogicalM = decltype(get<0>(LowpLogicalShape))::value;
+  constexpr int LogicalN = decltype(get<1>(LowpLogicalShape))::value;
+  static_assert(LogicalM * LogicalN == TotalLowpVals,
+                "Lowp logical shape must match Lowp TV storage size");
+
+  constexpr float kScaleValueF = 4.0f;
+  ScaleType scale_value = static_cast<ScaleType>(kScaleValueF);
+
+  cutlass::host_vector<LowpType> host_lowp(TotalLowpVals);
+  cutlass::host_vector<HighpType> host_highp(TotalLowpVals);
+
+  for (int v = 0; v < NumLowpVals; ++v) {
+    for (int t = 0; t < SubgroupSize; ++t) {
+      int idx = v * SubgroupSize + t;
+      host_lowp[idx] = static_cast<LowpType>(((v + t) % 16) * 0.5f + 0.5f);
+    }
+  }
+
+  cutlass::device_vector<LowpType> device_lowp = host_lowp;
+  cutlass::device_vector<HighpType> device_highp(TotalLowpVals);
+
+  launch<dequantize_kernel_tensorwise<TiledDequantizeType, LowpType, ScaleType, HighpType>,
+      DequantizeKernelName<TiledDequantizeType, LowpType, ScaleType, HighpType>>(
+    launch_policy{compat::dim3(1), compat::dim3(SubgroupSize),
+        kernel_properties{sycl_exp::sub_group_size<SubgroupSize>}},
+      device_lowp.data(),
+      scale_value,
+      device_highp.data());
+
+  compat::wait_and_throw();
+  host_highp = device_highp;
+
+  cutlass::host_vector<LowpType> host_lowp_mn(TotalLowpVals);
+  cutlass::host_vector<HighpType> host_highp_mn(TotalLowpVals);
+
+  // Convert TV-ordered host buffers into logical MN order (row-major).
+  remap_tv_to_mn<LowpTVLayout>(host_lowp, host_lowp_mn, LowpLogicalShape);
+  remap_tv_to_mn<HighpTVLayout>(host_highp, host_highp_mn, LowpLogicalShape);
+
+  auto scale_highp = static_cast<HighpType>(scale_value);
+  for (int m = 0; m < LogicalM; ++m) {
+    for (int n = 0; n < LogicalN; ++n) {
+      int lowp_idx = m * LogicalN + n;
+      auto expected = static_cast<HighpType>(float(host_lowp_mn[lowp_idx]) * float(scale_highp));
+      EXPECT_NEAR(host_highp_mn[lowp_idx], expected, 1e-3f);
+    }
+  }
 }

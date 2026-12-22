@@ -178,4 +178,5 @@ add_executable(cutlass_gemm_tile_solver_tool EXCLUDE_FROM_ALL tools/gemm_tile_so
 # valid ones: the test checks the selection logic, not the model.
 add_custom_target(cutlass_gemm_tile_solver_check
                   COMMAND cutlass_gemm_tile_solver_tool --xe-cores 32 --eus-per-xe-core 8 check
+                  COMMAND cutlass_gemm_tile_solver_tool --xe-cores 32 --eus-per-xe-core 8 --device-class a check
                   DEPENDS cutlass_gemm_tile_solver_tool COMMENT "tile solver self-test")

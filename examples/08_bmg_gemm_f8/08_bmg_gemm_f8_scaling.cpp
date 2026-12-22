@@ -34,7 +34,8 @@
    The GemmMode enum describes the 3 modes of operation:
 
   - ConvertOnly:                   Narrower type is simply converted to the wider type before MMA
-  - ConvertAndScale:               Narrower type is converted to wider type, then scaled
+  - ConvertAndScale:               Narrower type is converted to wider type, then scaled per row/column and K group
+  - ConvertAndScaleTensorwise:     Narrower type is converted to wider type, then scaled by one scalar
 
   - Requirements:
       - dequantization group size (options.g) must be multiple of k-block size
@@ -72,7 +73,8 @@ using namespace cute;
 
 enum GemmMode {
   ConvertOnly,
-  ConvertAndScale
+  ConvertAndScale,
+  ConvertAndScaleTensorwise
 };
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -84,14 +86,15 @@ struct Options {
   bool error;
 
   int mode;
-  int m, n, k, l, iterations, verify;
+  int m, n, k, l, iterations, warmup, verify;
   int g;
   float alpha, beta;
+  std::string a_dtype, b_dtype;
 
   Options():
     help(false),
     error(false),
-    m(5120), n(4096), k(4096), l(1), iterations(20), verify(1),
+    m(5120), n(4096), k(4096), l(1), iterations(20), warmup(0), verify(1),
     g(128), mode(0),
     alpha(1.f), beta(0.f)
   { }
@@ -114,7 +117,21 @@ struct Options {
     cmd.get_cmd_line_argument("alpha", alpha, 1.f);
     cmd.get_cmd_line_argument("beta", beta, 0.f);
     cmd.get_cmd_line_argument("iterations", iterations, 100);
+    cmd.get_cmd_line_argument("warmup", warmup, 0);
     cmd.get_cmd_line_argument("verify", verify, 1);
+    cmd.get_cmd_line_argument("a_dtype", a_dtype, std::string());
+    cmd.get_cmd_line_argument("b_dtype", b_dtype, std::string());
+
+    for (auto const& dtype : {a_dtype, b_dtype}) {
+      if (!dtype.empty() && dtype != "e4m3" && dtype != "e5m2") {
+        std::cerr << "Invalid FP8 type: " << dtype << " (expected e4m3 or e5m2)" << std::endl;
+        error = true;
+      }
+    }
+    if (mode < GemmMode::ConvertOnly || mode > GemmMode::ConvertAndScaleTensorwise) {
+      std::cerr << "Invalid --mode: " << mode << std::endl;
+      error = true;
+    }
   }
 
   /// Prints the usage statement.
@@ -128,10 +145,13 @@ struct Options {
       << "  --k=<int>                   Sets the K extent of the GEMM\n"
       << "  --l=<int>                   Sets the L extent (batch count) of the GEMM\n"
       << "  --g=<int>                   The size of each group for the scales and zeros. To broadcast a vector of scales or zeros, set the group size to K.\n"
-      << "  --mode=<int>                The mode to run the gemm. 0 is Convert Only, 1 is Convert and Scale\n"
+      << "  --mode=<int>                0 is Convert Only, 1 is Convert and Scale (groupwise), 2 is Convert and Scale (tensorwise)\n"
       << "  --alpha=<s32>               Epilogue scalar alpha\n"
       << "  --beta=<s32>                Epilogue scalar beta\n"
+      << "  --a_dtype=<e4m3|e5m2>       FP8 type of A (defaults to --b_dtype)\n"
+      << "  --b_dtype=<e4m3|e5m2>       FP8 type of B (defaults to --a_dtype); neither runs e5m2 then e4m3\n"
       << "  --iterations=<int>          Iterations\n"
+      << "  --warmup=<int>              Untimed runs before the timed iterations\n"
       << "  --verify=<int>              Specify whether to verify.\n\n";
 
     return out;
@@ -139,6 +159,11 @@ struct Options {
 };
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
+
+template <class Element>
+constexpr char const* fp8_name() {
+  return std::is_same_v<Element, cutlass::float_e4m3_t> ? "float_e4m3_t" : "float_e5m2_t";
+}
 
 template <
   class Gemm
@@ -342,10 +367,15 @@ struct ExampleRunner {
     stride_B = cutlass::make_cute_packed_stride(StrideB{}, shape_B);
     stride_C = cutlass::make_cute_packed_stride(StrideC{}, shape_CD);
     stride_D = cutlass::make_cute_packed_stride(StrideD{}, shape_CD);
-    stride_SA = cutlass::make_cute_packed_stride(StrideScaleA{}, shape_scale_zeroA);
-    stride_SB = cutlass::make_cute_packed_stride(StrideScaleB{}, shape_scale_zeroB);
-    stride_ZA = cutlass::make_cute_packed_stride(StrideZeroA{}, shape_scale_zeroA);
-    stride_ZB = cutlass::make_cute_packed_stride(StrideZeroB{}, shape_scale_zeroB);
+    // Tensorwise scales use a fully static stride, which needs no packing.
+    if constexpr (!cute::is_static_v<StrideScaleA>) {
+      stride_SA = cutlass::make_cute_packed_stride(StrideScaleA{}, shape_scale_zeroA);
+      stride_ZA = cutlass::make_cute_packed_stride(StrideZeroA{}, shape_scale_zeroA);
+    }
+    if constexpr (!cute::is_static_v<StrideScaleB>) {
+      stride_SB = cutlass::make_cute_packed_stride(StrideScaleB{}, shape_scale_zeroB);
+      stride_ZB = cutlass::make_cute_packed_stride(StrideZeroB{}, shape_scale_zeroB);
+    }
 
     block_A.reset(static_cast<std::size_t>(M) * K * L);
     block_A_dq.reset(static_cast<std::size_t>(M) * K * L);
@@ -435,6 +465,11 @@ struct ExampleRunner {
     }
 
     if (options.iterations > 0) {
+      for (int i = 0; i < options.warmup; ++i) {
+        gemm_op.run();
+      }
+      compat::wait();
+
       GPU_Clock timer;
       timer.start();
       for (int i = 0; i < options.iterations; ++i) {
@@ -445,11 +480,7 @@ struct ExampleRunner {
       float cute_time = timer.seconds() / options.iterations;
       double tflops = (2.0 * options.m * options.n * options.k * options.l) * 1e-12;
       std::cout << "Problem Size: " << options.m << 'x' << options.n << 'x' << options.k << 'x' << options.l << std::endl;
-      if constexpr (std::is_same_v<ElementA, float_e4m3_t>) {
-        std::cout << "Datatype: float_e4m3_t"<< std::endl;
-      } else if constexpr (std::is_same_v<ElementA, float_e5m2_t>) {
-        std::cout << "Datatype: float_e5m2_t"<< std::endl;
-      }
+      std::cout << "Datatype: A=" << fp8_name<ElementA>() << " B=" << fp8_name<ElementB>() << std::endl;
       printf("Cutlass GEMM Performance:     [%4.3f]TFlop/s  (%6.4f)ms\n", tflops / cute_time, cute_time*1000);
     }
 
@@ -458,7 +489,7 @@ struct ExampleRunner {
 
 };
 
-template<typename ElementType>
+template<typename ElementTypeA, typename ElementTypeB>
 int launcher(Options& options)
 {
   //
@@ -472,12 +503,11 @@ int launcher(Options& options)
   bool passed;
 
   using MmaType = half_t;
-  using QuantType = ElementType;
 
   using ElementAccumulator = float;
   using ElementComputeEpilogue = float;
-  using ElementInputA = QuantType;
-  using ElementInputB = QuantType;
+  using ElementInputA = ElementTypeA;
+  using ElementInputB = ElementTypeB;
   using ElementOutput = float;
 
   using LayoutA = cutlass::layout::RowMajor;
@@ -488,9 +518,12 @@ int launcher(Options& options)
   using ElementScale = MmaType;
 
   using StrideScale = cute::Stride<_1, int64_t, int64_t>;
+  // A fully static stride selects the mainloop's scalar-broadcast (tensorwise) path.
+  using StrideScaleTensorwise = cute::Stride<_0, _0, _0>;
 
-  using GmemTiledCopyA = XE_2D_U8x32x32_LD_N;
-  using GmemTiledCopyB = XE_2D_U8x32x32_LD_V;
+  // void lets MainloopXeL1StagedFP8Scaling pick the copy atoms.
+  using GmemTiledCopyA = void;
+  using GmemTiledCopyB = void;
 
   using TileShape = Shape<_256, _256, _32>;
 
@@ -500,7 +533,8 @@ int launcher(Options& options)
       Layout<Shape<_8, _4, _1>, Stride<_4, _1, _0>>>::TiledMMA;
 
   constexpr int PipelineStages = 2;
-  using GEMMDispatchPolicy = cutlass::gemm::MainloopIntelXeXMX16FP8Scaling<PipelineStages>;
+  // For the older copy atoms (XE_2D_U8x32x32_LD_N/V), use cutlass::gemm::MainloopIntelXeXMX16FP8Scaling.
+  using GEMMDispatchPolicy = cutlass::gemm::MainloopXeL1StagedFP8Scaling<PipelineStages>;
   using EpilogueDispatchPolicy = cutlass::epilogue::IntelXeXMX16;
 
   using EpilogueOp = cutlass::epilogue::fusion::LinearCombination<ElementOutput, ElementComputeEpilogue,
@@ -545,6 +579,18 @@ int launcher(Options& options)
           GmemTiledCopyB, void, void, cute::identity
   >;
 
+  using ConvertAndScaleTensorwiseCollectiveMainloop = cutlass::gemm::collective::CollectiveMma<
+          GEMMDispatchPolicy,
+          TileShape,
+          cute::tuple<ElementInputA, ElementScale, StrideScaleTensorwise>,
+          cutlass::gemm::TagToStrideA_t<LayoutA>,
+          cute::tuple<ElementInputB, ElementScale, StrideScaleTensorwise>,
+          cutlass::gemm::TagToStrideB_t<LayoutB>,
+          TiledMma,
+          GmemTiledCopyA, void, void, cute::identity,
+          GmemTiledCopyB, void, void, cute::identity
+  >;
+
   if(options.mode ==  GemmMode::ConvertOnly) {
     std::cout << "Running in ConvertOnly mode." << std::endl;
     using GemmKernel = cutlass::gemm::kernel::GemmUniversal<
@@ -563,8 +609,26 @@ int launcher(Options& options)
     >;
     using Gemm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
     CUTLASS_CHECK(ExampleRunner<Gemm>{}.run(options, hw_info));
+  } else if(options.mode == GemmMode::ConvertAndScaleTensorwise){
+    std::cout << "Running in ConvertAndScaleTensorwise mode." << std::endl;
+    using GemmKernel = cutlass::gemm::kernel::GemmUniversal<
+      Shape<int, int, int, int>,
+      ConvertAndScaleTensorwiseCollectiveMainloop,
+      CollectiveEpilogue
+    >;
+    using Gemm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
+    CUTLASS_CHECK(ExampleRunner<Gemm>{}.run(options, hw_info));
   }
   return 0;
+}
+
+template<typename ElementTypeA>
+void launch_b(Options& options) {
+  if (options.b_dtype == "e4m3") {
+    launcher<ElementTypeA, cutlass::float_e4m3_t>(options);
+  } else {
+    launcher<ElementTypeA, cutlass::float_e5m2_t>(options);
+  }
 }
 
 int main(int argc, const char** argv) {
@@ -585,7 +649,17 @@ int main(int argc, const char** argv) {
     std::cerr << "Aborting execution." << std::endl;
     return -1;
   }
-  launcher<cutlass::float_e5m2_t>(options);
-  launcher<cutlass::float_e4m3_t>(options);
+  if (options.a_dtype.empty() && options.b_dtype.empty()) {
+    launcher<cutlass::float_e5m2_t, cutlass::float_e5m2_t>(options);
+    launcher<cutlass::float_e4m3_t, cutlass::float_e4m3_t>(options);
+    return 0;
+  }
+  if (options.a_dtype.empty()) options.a_dtype = options.b_dtype;
+  if (options.b_dtype.empty()) options.b_dtype = options.a_dtype;
+  if (options.a_dtype == "e4m3") {
+    launch_b<cutlass::float_e4m3_t>(options);
+  } else {
+    launch_b<cutlass::float_e5m2_t>(options);
+  }
   return 0;
 }

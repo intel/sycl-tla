@@ -60,7 +60,8 @@ void convert_dtype(const SrcT* d_src, DstT* d_dst, size_t size) {
 // Bounded slice + scalar overload: source_offset selects the first converted element (in
 // logical, sub-byte-safe SrcT units), count bounds the kernel to that slice, and scalar applies
 // a per-call dequantization multiplier so callers do not need a separate scaling pass. Slices
-// stay well within int range, so this runs directly on device.
+// stay well within int range, so this runs directly on device (see convert_dtype_host below for
+// the host-staged equivalent).
 template <typename SrcT, typename DstT, typename Runner>
 void convert_dtype(const SrcT* d_src, size_t source_offset, size_t count, DstT* d_dst, float scalar = 1.0f) {
   if (count == 0) {
@@ -79,6 +80,41 @@ void convert_dtype(const SrcT* d_src, size_t source_offset, size_t count, DstT* 
       d_dst[indx] = static_cast<DstT>(static_cast<float>(d_src[source_offset + indx]) * scalar);
     }).wait();
   }
+}
+
+// Host-staged counterpart to the slice + scalar convert_dtype() overload above: copies the slice
+// to the host, converts it there and copies the result back, so no device kernel is launched.
+// Host verification (--verify=2|host) uses it for its many small per-head / per-page slices.
+template <typename SrcT, typename DstT, typename Runner>
+void convert_dtype_host(const SrcT* d_src, size_t source_offset, size_t count, DstT* d_dst, float scalar = 1.0f) {
+  if (count == 0) {
+    return;
+  }
+  std::vector<DstT> dst_host(count);
+  if constexpr (cute::sizeof_bits_v<SrcT> < 8) {
+    size_t const bit_offset = source_offset * size_t(cute::sizeof_bits_v<SrcT>);
+    size_t const byte_offset = bit_offset / 8;
+    size_t const end_bit = (source_offset + count) * size_t(cute::sizeof_bits_v<SrcT>);
+    size_t const byte_count = cute::ceil_div(end_bit, size_t(8)) - byte_offset;
+    std::vector<uint8_t> src_host(byte_count);
+    cutlass::device_memory::copy_to_host(
+        src_host.data(), reinterpret_cast<uint8_t const*>(d_src) + byte_offset, src_host.size());
+    compat::wait();
+
+    auto source_iter = cute::subbyte_iterator<const SrcT>(src_host.data(), static_cast<uint8_t>(bit_offset % 8));
+    for (size_t indx = 0; indx < count; ++indx) {
+      dst_host[indx] = static_cast<DstT>(static_cast<float>(source_iter[indx].get()) * scalar);
+    }
+  } else {
+    std::vector<SrcT> src_host(count);
+    cutlass::device_memory::copy_to_host(src_host.data(), d_src + source_offset, count);
+    compat::wait();
+    for (size_t indx = 0; indx < count; ++indx) {
+      dst_host[indx] = static_cast<DstT>(static_cast<float>(src_host[indx]) * scalar);
+    }
+  }
+  compat::memcpy<DstT>(d_dst, dst_host.data(), count);
+  compat::wait();
 }
 
 template <typename SrcT, typename DstT, typename Runner>

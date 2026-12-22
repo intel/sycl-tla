@@ -113,6 +113,9 @@ struct CacheFlushHelper {
   /// @param scale_m, scale_n The padded leading dimensions of the A and B scale tensors.
   /// @param blk_A, blk_B, blk_C      The operands the copies are made from (blk_C null when beta == 0).
   /// @param blk_SA, blk_SB   The scale operands (block-scaled only).
+  /// @param elems_A, elems_B, elems_C  Elements in the operand allocations when they hold more
+  ///                         than M*K*L (M*N*L, ...): an operand stored with a padded row pitch.
+  ///                         0 means the tight count.
   void initialize(
       CacheFlushMode flush_mode,
       int iterations,
@@ -122,14 +125,17 @@ struct CacheFlushHelper {
       ElementB const* blk_B,
       ElementC const* blk_C,
       ElementScaleA const* blk_SA,
-      ElementScaleB const* blk_SB) {
+      ElementScaleB const* blk_SB,
+      std::size_t elems_A = 0,
+      std::size_t elems_B = 0,
+      std::size_t elems_C = 0) {
 
     mode = flush_mode;
 
     // -- Compute element counts and byte sizes for each buffer --
-    auto size_A       = (blk_A == nullptr) ? 0 : static_cast<std::size_t>(M) * K * L;
-    auto size_B       = (blk_B == nullptr) ? 0 : static_cast<std::size_t>(K) * N * L;
-    auto size_C       = (blk_C == nullptr) ? 0 : static_cast<std::size_t>(M) * N * L;
+    auto size_A       = (blk_A == nullptr) ? 0 : (elems_A ? elems_A : static_cast<std::size_t>(M) * K * L);
+    auto size_B       = (blk_B == nullptr) ? 0 : (elems_B ? elems_B : static_cast<std::size_t>(K) * N * L);
+    auto size_C       = (blk_C == nullptr) ? 0 : (elems_C ? elems_C : static_cast<std::size_t>(M) * N * L);
     auto size_A_bytes = size_A * sizeof_bits_v<ElementA> / 8;
     auto size_B_bytes = size_B * sizeof_bits_v<ElementB> / 8;
     auto size_C_bytes = size_C * sizeof_bits_v<ElementC> / 8;

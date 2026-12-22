@@ -253,11 +253,13 @@ struct XeFmhaFwdPrefillMixedPrecision<128> {
       return visit(FMHANonCausal{});
     } else {
       int total_wgs_128 = ceil_div(args.seq_len_qo, 128) * num_heads;
+      int total_kv = args.seq_len_kv_cache + args.seq_len_kv;
+      int kv_cache = total_kv - std::min(args.seq_len_qo, args.seq_len_kv);
       // prefer 256 when q is large or cache fills waves; use 128 as fallback for medium q.
       bool use_256 = args.seq_len_qo >= 4096 ||
-                     (args.seq_len_kv_cache >= 2 * args.seq_len_qo && args.seq_len_qo > 128 &&
+                     (kv_cache >= 2 * args.seq_len_qo && args.seq_len_qo > 128 &&
                       (total_wgs_256 % (2 * num_xe_cores) == 0 || total_wgs_256 >= 4 * num_xe_cores)) ||
-                     (args.seq_len_qo >= 512 && args.seq_len_kv_cache >= args.seq_len_qo && total_wgs_256 == 2 * num_xe_cores);
+                     (args.seq_len_qo >= 512 && kv_cache >= args.seq_len_qo && total_wgs_256 == 2 * num_xe_cores);
       bool use_64 = !use_256 && (total_wgs_128 <= 128 || (total_wgs_128 <= 160 && args.seq_len_qo < 512));
 
       if (args.is_causal) {
