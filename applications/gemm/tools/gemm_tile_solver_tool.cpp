@@ -34,6 +34,9 @@
 //   gemm_tile_solver_tool <device> select <rows.csv>          picks and relative costs for "dtype,M,N,K" rows
 //   gemm_tile_solver_tool <device> cost   <rows.csv>          relative cost for "dtype,M,N,K,WGMxWGNxWGKxSGMxSGN" rows
 //   gemm_tile_solver_tool list                                the tile list of every type, "dtype,tile"
+//   gemm_tile_solver_tool hybrid-gate                         the hybrid's constants (gemm_solver.hpp): the margin
+//                                                               within which the cost model's pick runs, and the
+//                                                               narrow-N gate, as a CSV header and one row
 //   gemm_tile_solver_tool <device> check  [rows.csv]          self-test, exit 1 on a failure: select_tile()
 //                                                               equals a brute-force pick over the type's list
 //                                                               (whole, per group size, random compiled subsets)
@@ -46,7 +49,9 @@
 // <device> is the device facts the model reads (gemm_tile_rules.hpp), as the SYCL device of the
 // measurements being scored reports them: --xe-cores N --eus-per-xe-core N, both required,
 // and --llc-bytes N (global_mem_cache_size; left out = unknown, as the launcher treats a 0).
-// The device's class, where it is not the default: --device-class a (DeviceFacts::device_class).
+// The device's class, where it is not the default: --device-class a (DeviceFacts::device_class), or
+// --dpas-rate N, the fact a run reports (the class that reports that rate). A class alone sets the rate
+// the launcher reports for it (dpas_rate_of); both together must agree, or the tool prints the usage (exit 2).
 // dtype is a name of tile_solver::kDtypeNames. A header line is skipped.
 
 #include <algorithm>
@@ -56,9 +61,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 // The CMake build defines SYCL_INTEL_TARGET (as 1) for every target of the tree, this host-only tool
@@ -253,30 +260,53 @@ double percentile(std::vector<double>& v, double p) {
   return v[std::min<size_t>(v.size() - 1, size_t(p * v.size()))];
 }
 
-// Parses a whole positive number; anything else leaves `out` untouched (and the facts invalid).
+// Parses a whole positive finite number into `out`; anything else (inf, 1e999, nan, a value too large
+// for an integer fact included) leaves `out` untouched and returns false. icpx compiles host code
+// with fast math by default, which may fold std::isfinite and comparisons with NaN, so finiteness is
+// checked on the bits, first (tile_nn::finite).
 template <class T>
-void parse_positive(char const* text, T* out) {
+bool parse_positive(char const* text, T* out) {
   char* end = nullptr;
   double const v = std::strtod(text, &end);
-  if (end != text && *end == '\0' && v > 0.0) *out = T(v);
+  if (end == text || *end != '\0' || !cutlass::benchmark::tile_nn::finite(v) || !(v > 0.0)) return false;
+  if constexpr (std::is_integral_v<T>) {
+    if (v > double(std::numeric_limits<T>::max())) return false;
+  }
+  *out = T(v);
+  return true;
 }
 
 // Takes the device flags and their values out of argv, leaving the program name and the
-// positional arguments. A device flag with a missing or non-positive value leaves its fact 0, so
-// the facts are invalid and main() prints the usage.
-bool g_bad_device_flag = false;  // a --device-class value that is not a class name: main() exits 2
+// positional arguments. A required fact (--xe-cores, --eus-per-xe-core) with a missing or
+// non-positive value stays 0, so the facts are invalid and main() prints the usage. A given
+// --llc-bytes or --dpas-rate that is not a positive finite number, or a --device-class that is not a
+// class name, or a --dpas-rate that is not the rate of the --device-class given with it, sets
+// g_bad_device_flag: main() prints the usage too. Left out, they mean "not reported"; a class given
+// without a rate takes the rate the launcher reports for it.
+bool g_bad_device_flag = false;
 
 ts::DeviceFacts take_device_flags(int& argc, char** argv) {
   ts::DeviceFacts device;
+  double dpas_rate = 0.0;
+  bool class_given = false;
+  bool class_valid = false;
   int out = 1;
+  auto optional_positive = [](char const* flag, char const* value, auto* fact) {
+    if (parse_positive(value, fact)) return;
+    std::fprintf(stderr, "%s %s: expected a positive finite number\n", flag, value);
+    g_bad_device_flag = true;
+  };
   for (int i = 1; i < argc; ++i) {
     char const* flag = argv[i];
     char const* value = i + 1 < argc ? argv[i + 1] : "";
     if (std::strcmp(flag, "--xe-cores") == 0) parse_positive(value, &device.xe_cores);
     else if (std::strcmp(flag, "--eus-per-xe-core") == 0) parse_positive(value, &device.eus_per_xe_core);
-    else if (std::strcmp(flag, "--llc-bytes") == 0) parse_positive(value, &device.llc_bytes);
+    else if (std::strcmp(flag, "--llc-bytes") == 0) optional_positive(flag, value, &device.llc_bytes);
+    else if (std::strcmp(flag, "--dpas-rate") == 0) optional_positive(flag, value, &dpas_rate);
     else if (std::strcmp(flag, "--device-class") == 0) {
-      if (!ts::parse_device_class(value, &device.device_class)) {
+      class_given = true;
+      class_valid = ts::parse_device_class(value, &device.device_class);
+      if (!class_valid) {
         std::fprintf(stderr, "--device-class %s: expected a or default\n", value);
         g_bad_device_flag = true;
       }
@@ -285,6 +315,17 @@ ts::DeviceFacts take_device_flags(int& argc, char** argv) {
     ++i;
   }
   argc = out;
+  device.dpas_rate = dpas_rate;
+  if (!class_given) {
+    device.device_class = ts::device_class_of_dpas_rate(dpas_rate);
+  } else if (class_valid) {
+    if (dpas_rate == 0.0) {
+      device.dpas_rate = ts::dpas_rate_of(device.device_class);
+    } else if (ts::device_class_of_dpas_rate(dpas_rate) != device.device_class) {
+      std::fprintf(stderr, "--dpas-rate %g is not the rate of the --device-class given\n", dpas_rate);
+      g_bad_device_flag = true;
+    }
+  }
   return device;
 }
 
@@ -294,13 +335,15 @@ int main(int argc, char** argv) {
   ts::DeviceFacts const device = take_device_flags(argc, argv);
   bool const list_mode = argc >= 2 && std::strcmp(argv[1], "list") == 0;
   bool const check_mode = argc >= 2 && std::strcmp(argv[1], "check") == 0;
-  if (g_bad_device_flag || argc < 2 || (!list_mode && ((argc < 3 && !check_mode) || !device.valid()))) {
+  bool const gate_mode = argc >= 2 && std::strcmp(argv[1], "hybrid-gate") == 0;
+  bool const no_device_mode = list_mode || gate_mode;
+  if (g_bad_device_flag || argc < 2 || (!no_device_mode && ((argc < 3 && !check_mode) || !device.valid()))) {
     std::fprintf(stderr,
-                 "usage: %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] [--device-class a]"
+                 "usage: %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] [--device-class a | --dpas-rate N]"
                  " select|cost|time <rows.csv> [reps]\n"
-                 "       %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] [--device-class a]"
+                 "       %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] [--device-class a | --dpas-rate N]"
                  " check [rows.csv]\n"
-                 "       %s list\n", argv[0], argv[0], argv[0]);
+                 "       %s list | hybrid-gate\n", argv[0], argv[0], argv[0]);
     return 2;
   }
   std::string const mode = argv[1];
@@ -310,6 +353,12 @@ int main(int argc, char** argv) {
       for (int i = 0; i < list.count; ++i)
         std::printf("%s,%s\n", ts::dtype_name(ts::Dtype(d)), tile_text(list.tiles[i]).c_str());
     }
+    return 0;
+  }
+  if (gate_mode) {
+    namespace cb = cutlass::benchmark;
+    std::printf("margin,narrow_max_n,narrow_width_factor\n%.12g,%lld,%d\n", cb::kCostModelMargin,
+                (long long)cb::kNarrowNMaxN, cb::kNarrowNWidthFactor);
     return 0;
   }
   if (check_mode) {

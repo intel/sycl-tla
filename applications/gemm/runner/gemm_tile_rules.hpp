@@ -82,6 +82,16 @@ inline bool parse_device_class(char const* text, DeviceClass* out) {
   return false;
 }
 
+/// The DPAS issue rate per EU and clock a device of class `c` reports (DeviceFacts::dpas_rate): the one place
+/// a class sets it (gemm_launch.hpp) and the one place the host tools read a class back from it.
+inline constexpr double dpas_rate_of(DeviceClass c) { return c == DeviceClass::kA ? 2.0 : 1.0; }
+
+/// The class whose dpas_rate_of() is `rate`: kA for its rate, kDefault for any other value (0 = not
+/// reported included). For the host tools, which are given the facts a run reported and not the PCI id.
+inline constexpr DeviceClass device_class_of_dpas_rate(double rate) {
+  return rate == dpas_rate_of(DeviceClass::kA) ? DeviceClass::kA : DeviceClass::kDefault;
+}
+
 /// Rates of a class relative to the coefficients below: the L1 touches and the L2 lines an XeCore
 /// serves per DPAS issue (scaling kL1TouchesPerDpas and kL2LinesPerDpas) and the DRAM lines per
 /// XeCore (scaling kDramLinesPerDpasPerXeCore).

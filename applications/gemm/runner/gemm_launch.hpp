@@ -347,7 +347,7 @@ inline benchmark::tile_solver::DeviceFacts query_device_facts(int device_id) {
     facts.device_class = benchmark::tile_solver::device_class_from_pci_device_id(
         dev.get_info<sycl::ext::intel::info::device::device_id>());
   }
-  facts.dpas_rate = facts.device_class == benchmark::tile_solver::DeviceClass::kA ? 2.0 : 1.0;
+  facts.dpas_rate = benchmark::tile_solver::dpas_rate_of(facts.device_class);
   return facts;
 }
 
