@@ -67,7 +67,8 @@ using storage_vector_t = vector_t<int_byte_t<bits_to_bytes(sizeof_bits_v<T>)>,
 
 using uint = unsigned int;
 using ushort = unsigned short;
-using ulong = unsigned long;
+using ulong = conditional_t<sizeof(unsigned long) == 8, unsigned long, unsigned long long>;
+static_assert(sizeof(ulong) == 8, "OpenCL ulong must be 64 bits");
 using uchar = unsigned char;
 
 using uchar2 = vector_t<uchar, 2>;

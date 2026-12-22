@@ -121,6 +121,7 @@ option(CUTLASS_SYCL_RUNNING_CI "Enable this option when building in a CI environ
                                 It activates CI specific configurations, such as additional checks or selectively
                                 disabling tests that cannot run in CI." OFF)
 option(CUTLASS_SYCL_BUILTIN_ENABLE "Enable this option to use builtin functions instead of SPIR-V for Block Copy & MMA operations" OFF)
+option(CUTLASS_SYCL_WERROR "Treat warnings as errors in Intel SYCL builds; turn OFF for a compiler that adds new warnings" ON)
 
 if (CUTLASS_ENABLE_SYCL)
   set(CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
@@ -202,6 +203,11 @@ if (CUTLASS_ENABLE_SYCL)
         -Wno-unused-function
         -Wno-unknown-pragmas
       )
+      if(CUTLASS_SYCL_WERROR)
+        add_compile_options(-Werror)
+        # The driver also checks its options when linking.
+        add_link_options(-Werror)
+      endif()
   endif()
   add_compile_definitions(CUTLASS_ENABLE_SYCL)
   find_package(DPCPP)

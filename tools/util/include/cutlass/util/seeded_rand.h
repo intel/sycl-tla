@@ -3,13 +3,12 @@
  * SPDX-License-Identifier: BSD-3-Clause
  **************************************************************************************************/
 /*! \file
-    \brief A seeded std::rand() stream with private state, for the host reference fills.
+    \brief A seeded std::rand() stream for the host reference fills.
 
-    std::srand / std::rand share one global state behind a lock, which makes large host fills
-    slow and makes concurrent fills interleave. SeededRand yields the same values as
-    std::srand(seed) followed by std::rand() calls, without touching the global state.
-    On glibc the stream is replayed exactly (checked against std::rand); on any other C
-    library it forwards to std::srand / std::rand, so behaviour there is unchanged.
+    On glibc std::srand / std::rand share a locked global state, which makes large host fills
+    slow and makes concurrent fills interleave. SeededRand replays std::srand(seed) followed by
+    std::rand() calls without touching the C runtime state. On other C libraries it forwards
+    to std::srand / std::rand, so behaviour there is unchanged.
 */
 
 #pragma once
@@ -107,12 +106,14 @@ public:
 
 #else
 
-// Other C libraries: the global stream, exactly as before.
+// Other C libraries: use the C runtime's stream, exactly as before.
 class SeededRand {
 public:
   explicit SeededRand(unsigned seed) { std::srand(seed); }
   int operator()() { return std::rand(); }
-  static constexpr bool kCanDiscard = false;   // one global stream: no private position to move
+  static constexpr bool kCanDiscard = false;   // no private position for independent chunks
+  // Callers name discard() outside any kCanDiscard check, so it has to exist here too.
+  void discard(uint64_t n) { while (n--) std::rand(); }
 };
 
 #endif

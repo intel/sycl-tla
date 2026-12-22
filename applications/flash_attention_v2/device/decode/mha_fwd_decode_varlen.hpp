@@ -44,6 +44,7 @@
 #pragma once
 
 #include "device/mha_fwd_entry.hpp"
+#include "device/decode/mha_fwd_decode_blhd_flat_config.hpp"
 #include "utils/mha_port.hpp"
 
 namespace MHA_NAMESPACE::device {
@@ -75,13 +76,13 @@ struct XeFmhaFwdDecodeVarlen<64> {
 
     using HeadDimSize = _64;
 
-    using KVTileSizeBase = std::conditional_t<dtype::is_fp8<D>, _128, _64>;
+    using KVTileSizeBase = std::conditional_t<dtype::is_fp8<D> || dtype::is_bf16<D>, _128, _64>;
     using KVTileSize = std::conditional_t<dtype::is_mx<D>, _256, KVTileSizeBase>;
     using PVTileN = std::conditional_t<dtype::is_mx<D>, _32, _64>;
     using QKTileK = _64;
     using QKTileK16 = QKTileK;
     using SGTileQ = _8;
-    using SubgroupsK = std::conditional_t<dtype::is_mx<D>, _8, _4>;
+    using SubgroupsK = std::conditional_t<dtype::is_mx<D> || dtype::is_bf16<D>, _8, _4>;
 
     using KVTileSizeLargeBase = std::conditional_t<dtype::is_bf16<D>, _64, _128>;
     using KVTileSizeLargeRows = std::conditional_t<
@@ -296,7 +297,7 @@ struct XeFmhaFwdDecodeVarlen<128> {
 #endif
     using PVTileN = std::conditional_t<dtype::is_mx<D>, PVTileNMx, PVTileNNonMx>;
     using QKTileK = std::conditional_t<dtype::is_mx<D>, _64, _128>;
-    using QKTileK16 = _64;
+    using QKTileK16 = std::conditional_t<dtype::is_fp8<D>, QKTileK, _64>;
     using SGTileQ = _8;
     using SubgroupsK = _8;
 
@@ -312,12 +313,51 @@ struct XeFmhaFwdDecodeVarlen<128> {
     using ShapeQK8 = Shape<_8, KVTileSize, QKTileK>;
     using ShapePV8 = Shape<_8, PVTileN, KVTileSize>;
     using ShapeOut8 = Shape<_8, HeadDimSize>;
+    using ShapeOut8_V32 = Shape<_8, _32>;
+    using ShapePV8_V64 = Shape<_8, _64, KVTileSize>;
+    using ShapeOut8_V64 = Shape<_8, _64>;
     using SubgroupLayoutQK8 = Layout<Shape<Int<8 / SGTileQ::value>, SubgroupsK, _1>>;
+    using SubgroupLayoutQK8_1SG = Layout<Shape<_1, _1, _1>>;
+    using SubgroupLayoutQK8_4SG = Layout<Shape<Int<8 / SGTileQ::value>, _4, _1>>;
+
+    using ShapeQK8_1SG = Shape<_8, _32, QKTileK>;
+    using ShapePV8_1SG_V64 = Shape<_8, _64, _32>;
+    using ShapePV8_1SG_V128 = Shape<_8, _128, _32>;
+    using ShapeQK8KV64 = Shape<_8, _64, QKTileK>;
+    using ShapePV8KV64_V128 = Shape<_8, _128, _64>;
+    using ShapeQK8KV128 = Shape<_8, _128, _128>;
+    using ShapePV8KV128_V64 = Shape<_8, _64, _128>;
+    using ShapePV8KV128_V128 = Shape<_8, _128, _128>;
+    using ShapeQK8KV256 = Shape<_8, _256, _128>;
+    using ShapePV8KV256 = Shape<_8, std::conditional_t<BlockScale && !dtype::is_mxfp8<D>, _64, _128>, _256>;
+    using ShapePV8KV256_V64 = Shape<_8, _64, _256>;
+    using ShapeQK8KV512 = Shape<_8, _512, QKTileK>;
+    using ShapePV8KV512_V32 = Shape<_8, _32, _512>;
+    using ShapePV8KV512_V64 = Shape<_8, _64, _512>;
 
     using ShapeQK16 = Shape<_16, KVTileSize, QKTileK16>;
     using ShapePV16 = Shape<_16, PVTileN, KVTileSize>;
     using ShapeOut16 = Shape<_16, HeadDimSize>;
+    using ShapePV16_V64 = Shape<_16, _64, KVTileSize>;
+    using ShapeOut16_V64 = Shape<_16, _64>;
     using SubgroupLayoutQK16 = Layout<Shape<Int<16 / SGTileQ::value>, SubgroupsK, _1>>;
+    using SubgroupLayoutQK16_2SG = Layout<Shape<_2, _1, _1>>;
+    using SubgroupLayoutQK16_8SG = Layout<Shape<Int<16 / SGTileQ::value>, _4, _1>>;
+
+    using ShapeQK16_2SG = Shape<_16, _32, QKTileK>;
+    using ShapePV16_2SG_V64 = Shape<_16, _64, _32>;
+    using ShapeQK16FullD = Shape<_16, _128, _128>;
+    using ShapePV16KV128_V64 = Shape<_16, _64, _128>;
+    using ShapePV16KV128_V128 = Shape<_16, _128, _128>;
+    using ShapeQK16KV256 = Shape<_16, _256, std::conditional_t<BlockScale && !dtype::is_mxfp8<D>, _64, _128>>;
+    using ShapePV16KV256 = Shape<_16, std::conditional_t<BlockScale && !dtype::is_mxfp8<D>, _64, _128>, _256>;
+    using ShapePV16KV256_V64 = Shape<_16, _64, _256>;
+    using ShapeQK16KV512 = Shape<_16, _512, QKTileK>;
+    using ShapePV16KV512_V64 = Shape<_16, _64, _512>;
+
+    using ShapeQK16Small = Shape<_16, KVTileSizeLargeRows, QKTileK16>;
+    using ShapePV16Small = Shape<_16, PVTileN, KVTileSizeLargeRows>;
+    using SubgroupLayoutQK16Small = Layout<Shape<Int<16 / SGTileQ::value>, SubgroupsKLargeRows, _1>>;
 
     using ShapeQK24 = Shape<_24, KVTileSize, QKTileK>;
     using ShapePV24 = Shape<_24, PVTileN, KVTileSize>;
@@ -344,20 +384,263 @@ struct XeFmhaFwdDecodeVarlen<128> {
     using ShapeOut64 = Shape<_64, HeadDimSize>;
     using SubgroupLayoutQK64 = Layout<Shape<Int<64 / SGTileQ::value>, SubgroupsK64, _1>>;
 
-    #define FMHA_RUN_VARLEN(CAUSAL, QK, PV, OUT, SGL)                                      \
+    #define FMHA_RUN_VARLEN_PF(CAUSAL, QK, PV, OUT, SGL, DIS_PF)                           \
       (fmha_blhd_layout(args)                                                              \
          ? visit(XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, PipelineStages, \
                                  ElementQ, ElementK, ElementV, ElementScale>{},             \
-                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, -1, true>{}) \
+                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, \
+                                   DIS_PF, true>{})                                        \
          : visit(XeFmhaFwdConfig<CAUSAL, BlockScale, QK, PV, OUT, SGL, void, PipelineStages, \
                                  ElementQ, ElementK, ElementV, ElementScale>{},             \
-                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler>{}))
+                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, \
+                                   DIS_PF>{}))
+
+    #define FMHA_RUN_VARLEN(CAUSAL, QK, PV, OUT, SGL)                                      \
+      FMHA_RUN_VARLEN_PF(CAUSAL, QK, PV, OUT, SGL,                                         \
+                         (dtype::is_fp8<D> && cute::get<0>(QK{}) <= 8 ? 1 : -1))
+
+    #define FMHA_RUN_PERSISTENT_NOPF(QK, PV, OUT, SGL)                                     \
+      (fmha_blhd_layout(args)                                                              \
+         ? visit(XeFmhaFwdConfig<false, BlockScale, QK, PV, OUT, SGL, void, PipelineStages, \
+                                 ElementQ, ElementK, ElementV, ElementScale>{},             \
+                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, \
+                                   1, true>{})                                              \
+         : visit(XeFmhaFwdConfig<false, BlockScale, QK, PV, OUT, SGL, void, PipelineStages, \
+                                 ElementQ, ElementK, ElementV, ElementScale>{},             \
+                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, \
+                                   1>{}))
+
+    #define FMHA_RUN_GQA_VARLEN(QK, PV, OUT, SGL, DISABLE_PF, STAGES)                               \
+      (fmha_blhd_layout(args)                                                                       \
+         ? visit(XeFmhaFwdConfig<false, /*BlockScale=*/false, QK, PV, OUT, SGL, void, STAGES,       \
+                                 ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/true>{}, \
+                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>,          \
+                                   DISABLE_PF, /*BlhdLayout=*/true, /*DecodeVarLen=*/true>{})       \
+         : visit(XeFmhaFwdConfig<false, /*BlockScale=*/false, QK, PV, OUT, SGL, void, STAGES,       \
+                                 ElementQ, ElementK, ElementV, ElementScale, /*kGqaFusion=*/true>{}, \
+                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>,          \
+                                   DISABLE_PF, /*BlhdLayout=*/false, /*DecodeVarLen=*/true>{}))
 
     // One query token sees its whole KV sequence, so causal calls run the non-causal kernel.
     #define FMHA_RUN_Q(QK, PV, OUT, SGL) FMHA_RUN_VARLEN(false, QK, PV, OUT, SGL)
 
     // Packed Q rows = GQA group * Q length; decode varlen requires Q length = 1.
     const int total_rows = args.num_heads_q / args.num_heads_kv;
+
+#if INTEL_TARGET_XE35
+    int64_t const base_units = int64_t(args.batch) * args.num_heads_kv;
+    int64_t const total_kv_len = int64_t(args.seq_len_kv) + args.seq_len_kv_cache;
+    bool const strided_nhd = fmha_blhd_layout(args) && args.num_heads_kv >= 2;
+
+    if constexpr (dtype::is_fp8<D>) {
+      bool const fp8_k_fits_l2 = (base_units * total_kv_len) <= (256ll * 1024);
+      bool const fp8_bu16 = base_units >= 16 && base_units < 32;
+
+      if (total_kv_len > 256 && total_kv_len <= 512) {
+        // fmha-split-label: fp8_kv512_v32_rows8
+        if (fp8_bu16 && total_rows <= 8)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK8KV512, ShapePV8KV512_V32, ShapeOut8_V32, SubgroupLayoutQK8, 1, PipelineStages);
+        // fmha-split-label: fp8_kv512_v64_rows16
+        if ((fp8_bu16 || base_units == 32) && total_rows > 8 && total_rows <= 16)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK16KV512, ShapePV16KV512_V64, ShapeOut16_V64, SubgroupLayoutQK16, 1, PipelineStages);
+        // fmha-split-label: fp8_kv512_v64_rows8
+        if (base_units == 32 && total_rows <= 8)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK8KV512, ShapePV8KV512_V64, ShapeOut8_V64, SubgroupLayoutQK8, 1, PipelineStages);
+        // fmha-split-label: fp8_kv256_v128_rows16_8sg
+        if (base_units == 64 && total_rows > 8 && total_rows <= 16)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16_8SG, 1, PipelineStages);
+      }
+
+      // Zero-SLM (ReduceK == 1) 1-SG Q8 and 2-SG Q16 with prefetch + preload_v on high-batch grids.
+      if (base_units >= 128) {
+        // fmha-split-label: fp8_kv32_rows8_1sg
+        if (total_rows <= 8 && total_kv_len > 512 && total_kv_len <= 2048)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK8_1SG, ShapePV8_1SG_V64, ShapeOut8, SubgroupLayoutQK8_1SG, 0, PipelineStages);
+        // fmha-split-label: fp8_kv32_rows16_2sg
+        if (total_rows > 8 && total_rows <= 16 && total_kv_len <= 2048)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK16_2SG, ShapePV16_2SG_V64, ShapeOut16, SubgroupLayoutQK16_2SG, 0, PipelineStages);
+      }
+
+      // Single-kernel V-split doubles WG occupancy without a split-K reduction pass.
+      if (fp8_bu16 && total_kv_len > 512 && fp8_k_fits_l2) {
+        // fmha-split-label: fp8_v64_rows8
+        if (total_rows <= 8)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK8, ShapePV8_V64, ShapeOut8_V64, SubgroupLayoutQK8, 0, PipelineStages);
+        // fmha-split-label: fp8_v64_rows16
+        if (total_rows <= 16)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK16, ShapePV16_V64, ShapeOut16_V64, SubgroupLayoutQK16, 0, PipelineStages);
+      }
+
+      // Multi-wave KV=128 tiles for medium caches on saturated grids.
+      // fmha-split-label: fp8_rows8_kv128
+      if (total_rows <= 8
+          && ((base_units == 32 && total_kv_len > 512)
+              || (base_units >= 64 && total_kv_len > 512 && total_kv_len <= 2048)))
+        return FMHA_RUN_GQA_VARLEN(ShapeQK8KV128, ShapePV8KV128_V128, ShapeOut8, SubgroupLayoutQK8_4SG, 1, PipelineStages);
+      // fmha-split-label: fp8_rows16_kv128
+      if (total_rows > 8 && total_rows <= 16 && base_units >= 64 && total_kv_len <= 2048)
+        return FMHA_RUN_GQA_VARLEN(ShapeQK16FullD, ShapePV16KV128_V128, ShapeOut16, SubgroupLayoutQK16_8SG, 1, PipelineStages);
+
+      // Saturated grids (P=1): direct GQA kernel avoids split-K overhead and engages the
+      // 1-WG/XeCore SLM cap on long caches (> 4096) for both HND and NHD layouts.
+      if (base_units >= 32 && total_rows <= 16) {
+        bool const fp8_nhd_pf = strided_nhd && total_kv_len > 4096;
+        // fmha-split-label: fp8_gqa_rows8
+        if (total_rows <= 8)
+          return fp8_nhd_pf
+              ? FMHA_RUN_GQA_VARLEN(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8, 0, PipelineStages)
+              : FMHA_RUN_GQA_VARLEN(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8, 1, PipelineStages);
+        // fmha-split-label: fp8_gqa_rows16
+        return fp8_nhd_pf
+            ? FMHA_RUN_GQA_VARLEN(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16, 0, PipelineStages)
+            : FMHA_RUN_GQA_VARLEN(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16, 1, PipelineStages);
+      }
+    }
+
+    if constexpr (dtype::is_bf16<D>) {
+      // fmha-split-label: bf16_kv256_v64_rows8_8sg
+      if (total_rows <= 8 && base_units >= 16
+          && ((base_units < 64 && total_kv_len <= 512)
+              || (base_units < 32 && total_kv_len <= 2048)))
+        return FMHA_RUN_GQA_VARLEN(ShapeQK8KV256, ShapePV8KV256_V64, ShapeOut8_V64, SubgroupLayoutQK8, 1, PipelineStages);
+      if (total_kv_len <= 512) {
+        // fmha-split-label: bf16_kv256_v64_rows8_4sg
+        if (base_units >= 64 && total_rows <= 8)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK8KV256, ShapePV8KV256_V64, ShapeOut8_V64, SubgroupLayoutQK8_4SG, 1, PipelineStages);
+        // fmha-split-label: bf16_kv256_v128_rows8_8sg
+        if (base_units >= 16 && base_units < 32 && total_rows > 8 && total_rows <= 16)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK8KV256, ShapePV8KV256, ShapeOut8, SubgroupLayoutQK8, 1, PipelineStages);
+        // fmha-split-label: bf16_kv256_v64_rows16_8sg
+        if (base_units == 32 && total_rows > 8 && total_rows <= 16)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK16KV256, ShapePV16KV256_V64, ShapeOut16_V64, SubgroupLayoutQK16_8SG, 1, PipelineStages);
+        // fmha-split-label: bf16_kv256_v128_rows16_8sg
+        if (base_units >= 64 && total_rows > 8 && total_rows <= 16)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK16KV256, ShapePV16KV256, ShapeOut16, SubgroupLayoutQK16_8SG, 1, PipelineStages);
+      }
+      // fmha-split-label: bf16_v64_rows16
+      if (total_rows <= 16
+          && ((base_units >= 16 && base_units < 32 && total_kv_len <= 16384)
+              || (base_units >= 128 && total_rows > 8 && total_kv_len > 512 && total_kv_len <= 2048)))
+        return FMHA_RUN_GQA_VARLEN(ShapeQK16FullD, ShapePV16KV128_V64, ShapeOut16_V64, SubgroupLayoutQK16, 0, PipelineStages);
+      // Saturated grids (P=1): direct GQA avoids split-K launch/partition overhead;
+      // enable KV prefetch on strided NHD (e.g. Hkv >= 2) to hide 2D load latency.
+      if (base_units >= 32 && total_rows <= 16) {
+        // fmha-split-label: bf16_gqa_rows8
+        if (total_rows <= 8)
+          return strided_nhd
+              ? FMHA_RUN_GQA_VARLEN(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8, 0, PipelineStages)
+              : FMHA_RUN_GQA_VARLEN(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8, 1, PipelineStages);
+        // fmha-split-label: bf16_gqa_rows16
+        return strided_nhd
+            ? FMHA_RUN_GQA_VARLEN(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16, 0, PipelineStages)
+            : FMHA_RUN_GQA_VARLEN(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16, 1, PipelineStages);
+      }
+    }
+
+    if constexpr (dtype::is_mxfp8<D>) {
+      // Short-to-medium cache MXFP8 decode benefits from 4-SG KV=128 multi-wave occupancy over 8-SG KV=256.
+      // On strided NHD (Hkv >= 2), switch to 8-SG KV=256 above 2K so 4K avoids 4-SG latency stalls.
+      // fmha-split-label: mxfp8_rows8_kv128
+      if (base_units >= 64 && total_kv_len <= (strided_nhd ? 2064 : 4100) && total_rows <= 8)
+        return FMHA_RUN_VARLEN_PF(false, ShapeQK8KV128, ShapePV8KV128_V128, ShapeOut8, SubgroupLayoutQK8_4SG, 1);
+      // Match Fixed MXFP8 (QKTileK=128, PVTileN=128, VTiles=1); keep KV prefetch on strided NHD
+      // up to 16K and suppress it above 16K to avoid L2 thrashing at ultra-long KV (24k-128k).
+      bool const mxfp8_nhd_nopf = strided_nhd && total_kv_len > 16384;
+      if (total_rows <= 8)
+        // fmha-split-label: mxfp8_rows8_kv256
+        return mxfp8_nhd_nopf
+            ? FMHA_RUN_VARLEN_PF(false, ShapeQK8KV256, ShapePV8KV256, ShapeOut8, SubgroupLayoutQK8, 1)
+            : FMHA_RUN_VARLEN_PF(false, ShapeQK8KV256, ShapePV8KV256, ShapeOut8, SubgroupLayoutQK8, -1);
+      if (total_rows <= 16)
+        // fmha-split-label: mxfp8_rows16_kv256
+        return mxfp8_nhd_nopf
+            ? FMHA_RUN_VARLEN_PF(false, ShapeQK16KV256, ShapePV16KV256, ShapeOut16, SubgroupLayoutQK16, 1)
+            : FMHA_RUN_VARLEN_PF(false, ShapeQK16KV256, ShapePV16KV256, ShapeOut16, SubgroupLayoutQK16, -1);
+    }
+
+    if constexpr (dtype::is_qfp16_kvfp8_mmafp16<D>) {
+      if constexpr (BlockScale) {
+        // fmha-split-label: mixed_rows8_4sg
+        if (base_units >= 64 && total_kv_len > 512 && total_kv_len <= 2064 && total_rows <= 8)
+          return FMHA_RUN_Q(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8_4SG);
+      } else {
+        bool const mixed_k_fits_l2 = (base_units * total_kv_len) <= (256ll * 1024);
+        bool const mixed_bu16 = base_units >= 16 && base_units < 32;
+        if (total_kv_len > 256 && total_kv_len <= 512) {
+          // fmha-split-label: mixed_kv512_v32_rows8
+          if (mixed_bu16 && total_rows <= 8)
+            return FMHA_RUN_GQA_VARLEN(ShapeQK8KV512, ShapePV8KV512_V32, ShapeOut8_V32, SubgroupLayoutQK8, 1, PipelineStages);
+          // fmha-split-label: mixed_kv512_v64_rows16
+          if (mixed_bu16 && total_rows > 8 && total_rows <= 16)
+            return FMHA_RUN_GQA_VARLEN(ShapeQK8KV512, ShapePV8KV512_V64, ShapeOut8_V64, SubgroupLayoutQK8, 1, PipelineStages);
+        }
+        // Single-kernel V-split doubles WG occupancy without a split-K reduction pass while keeping K in L2.
+        // fmha-split-label: mixed_v64_rows16
+        if (mixed_bu16 && mixed_k_fits_l2 && total_rows <= 16 && total_kv_len > 512)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK16KV256, ShapePV16KV256_V64, ShapeOut16_V64, SubgroupLayoutQK16, 0, PipelineStages);
+        // fmha-split-label: mixed_kv256_v64_rows8_nopf
+        if (total_rows <= 8 && (base_units == 32 || base_units == 64) && total_kv_len <= 512)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK8KV256, ShapePV8KV256_V64, ShapeOut8_V64, SubgroupLayoutQK8, 1, PipelineStages);
+        // fmha-split-label: mixed_kv128_v64_rows8_pf
+        if (total_rows <= 8 && base_units == 32 && total_kv_len > 512 && total_kv_len <= 16384)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK8KV128, ShapePV8KV128_V64, ShapeOut8_V64, SubgroupLayoutQK8_4SG, 0, PipelineStages);
+        // Zero-SLM 1-SG Q8 with prefetch on high-batch grids.
+        // fmha-split-label: mixed_kv32_v128_rows8_1sg_pf
+        if (base_units >= 128
+            && ((total_rows <= 8 && total_kv_len > 512 && total_kv_len <= 2048)
+                || (total_rows > 8 && total_rows <= 16 && total_kv_len <= 512)
+                || (base_units == 128 && total_rows > 8 && total_rows <= 12
+                    && total_kv_len > 512 && total_kv_len <= 2048)))
+          return FMHA_RUN_GQA_VARLEN(ShapeQK8_1SG, ShapePV8_1SG_V128, ShapeOut8, SubgroupLayoutQK8_1SG, 0, PipelineStages);
+        // fmha-split-label: mixed_kv64_v128_rows8_4sg_pf
+        if (total_rows <= 8
+            && ((base_units == 64 && total_kv_len > 512 && total_kv_len <= 16384)
+                || (base_units >= 128 && total_kv_len <= 512)))
+          return FMHA_RUN_GQA_VARLEN(ShapeQK8KV64, ShapePV8KV64_V128, ShapeOut8, SubgroupLayoutQK8_4SG, 0, PipelineStages);
+        // fmha-split-label: mixed_rows16_8sg
+        if (total_rows > 8 && total_rows <= 16 && base_units >= 64 && total_kv_len <= 2048)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK16FullD, ShapePV16KV128_V128, ShapeOut16, SubgroupLayoutQK16_8SG, 1, PipelineStages);
+        // fmha-split-label: mixed_rows16_bu32
+        if (total_rows > 8 && total_rows <= 16 && base_units == 32 && total_kv_len <= 2560)
+          return FMHA_RUN_GQA_VARLEN(ShapeQK16FullD, ShapePV16KV128_V128, ShapeOut16, SubgroupLayoutQK16, 0, PipelineStages);
+        // Saturated grids on long caches: direct GQA KV=256 with 1-WG/XeCore SLM cap matches
+        // Fixed HND (prefetch off) and strided NHD (prefetch on) throughput on long KV caches.
+        if (base_units >= 64 && total_rows <= 16
+            && ((total_rows <= 8 && total_kv_len > 4096)
+                || (total_rows > 8 && total_kv_len > (strided_nhd ? 8192 : 16384)))) {
+          // fmha-split-label: mixed_gqa_rows8_kv256
+          if (total_rows <= 8)
+            return strided_nhd
+                ? FMHA_RUN_GQA_VARLEN(ShapeQK8KV256, ShapePV8KV256, ShapeOut8, SubgroupLayoutQK8, 0, PipelineStages)
+                : FMHA_RUN_GQA_VARLEN(ShapeQK8KV256, ShapePV8KV256, ShapeOut8, SubgroupLayoutQK8, 1, PipelineStages);
+          // fmha-split-label: mixed_gqa_rows16_kv256
+          return strided_nhd
+              ? FMHA_RUN_GQA_VARLEN(ShapeQK16KV256, ShapePV16KV256, ShapeOut16, SubgroupLayoutQK16, 0, PipelineStages)
+              : FMHA_RUN_GQA_VARLEN(ShapeQK16KV256, ShapePV16KV256, ShapeOut16, SubgroupLayoutQK16, 1, PipelineStages);
+        }
+      }
+      // Long caches (split-KV / BlockScale): KV=256 engages the 1-WG/XeCore SLM cap while
+      // preserving KV prefetch for strided NHD and dynamic split-KV for smaller grids.
+      if ((total_kv_len > 16384
+           || (total_kv_len >= 4096 && base_units >= 64 && BlockScale && total_rows <= 8)
+           || (total_kv_len > 8192 && base_units >= 64 && args.num_heads_kv >= 2
+               && (BlockScale || fmha_blhd_layout(args))))
+          && total_rows <= 16) {
+        // fmha-split-label: mixed_rows8_kv256
+        if (total_rows <= 8)
+          return FMHA_RUN_Q(ShapeQK8KV256, ShapePV8KV256, ShapeOut8, SubgroupLayoutQK8);
+        // fmha-split-label: mixed_rows16_kv256
+        return FMHA_RUN_Q(ShapeQK16KV256, ShapePV16KV256, ShapeOut16, SubgroupLayoutQK16);
+      }
+    }
+    if constexpr (dtype::is_bf16<D>) {
+      int64_t const base_units = int64_t(args.batch) * args.num_heads_kv;
+      int64_t const total_kv_len = int64_t(args.seq_len_kv) + args.seq_len_kv_cache;
+      if (base_units >= 32 && total_kv_len > 512 && total_rows <= 8)
+        // fmha-split-label: bf16_rows8_noprefetch
+        return FMHA_RUN_PERSISTENT_NOPF(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8);
+    }
+#endif
 
     if (total_rows <= 8)
       return FMHA_RUN_Q(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8);
@@ -378,7 +661,10 @@ struct XeFmhaFwdDecodeVarlen<128> {
     return FMHA_RUN_Q(ShapeQK64, ShapePV64, ShapeOut64, SubgroupLayoutQK64);
 
     #undef FMHA_RUN_Q
+    #undef FMHA_RUN_GQA_VARLEN
+    #undef FMHA_RUN_PERSISTENT_NOPF
     #undef FMHA_RUN_VARLEN
+    #undef FMHA_RUN_VARLEN_PF
   }
 };
 
@@ -536,10 +822,18 @@ struct XeFmhaFwdDecodeVarlen<256> {
     using ShapeOut8 = Shape<_8, HeadDimSize>;
     using SubgroupLayoutQK8 = Layout<Shape<Int<8 / SGTileQ::value>, SubgroupsK, _1>>;
 
+    using ShapeQK8Small = Shape<_8, KVTileSizeLargeRows, QKTileK>;
+    using ShapePV8Small = Shape<_8, PVTileN, KVTileSizeLargeRows>;
+    using SubgroupLayoutQK8Small = Layout<Shape<Int<8 / SGTileQ::value>, SubgroupsKLargeRows, _1>>;
+
     using ShapeQK16 = Shape<_16, KVTileSize, QKTileK16>;
     using ShapePV16 = Shape<_16, PVTileN, KVTileSize>;
     using ShapeOut16 = Shape<_16, HeadDimSize>;
     using SubgroupLayoutQK16 = Layout<Shape<Int<16 / SGTileQ::value>, SubgroupsK, _1>>;
+
+    using ShapeQK16Small = Shape<_16, KVTileSizeLargeRows, QKTileK16>;
+    using ShapePV16Small = Shape<_16, PVTileN, KVTileSizeLargeRows>;
+    using SubgroupLayoutQK16Small = Layout<Shape<Int<16 / SGTileQ::value>, SubgroupsKLargeRows, _1>>;
 
     using ShapeQK24 = Shape<_24, KVTileSize, QKTileK>;
     using ShapePV24 = Shape<_24, PVTileN, KVTileSize>;
@@ -550,6 +844,14 @@ struct XeFmhaFwdDecodeVarlen<256> {
     using ShapePV32 = Shape<_32, PVTileN, KVTileSize>;
     using ShapeOut32 = Shape<_32, HeadDimSize>;
     using SubgroupLayoutQK32 = Layout<Shape<Int<32 / SGTileQ::value>, SubgroupsK, _1>>;
+
+    using ShapeQK32Small = Shape<_32, KVTileSizeLargeRows, QKTileK>;
+    using ShapePV32Small = Shape<_32, PVTileN, KVTileSizeLargeRows>;
+    using SubgroupLayoutQK32Small = Layout<Shape<Int<32 / SGTileQ::value>, SubgroupsKLargeRows, _1>>;
+
+    using ShapeQK32Short32 = Shape<_32, _32, QKTileK>;
+    using ShapePV32Short32 = Shape<_32, PVTileN, _32>;
+    using SubgroupLayoutQK32Short32 = Layout<Shape<Int<32 / SGTileQ::value>, _1, _1>>;
 
     using ShapeQK40 = Shape<_40, KVTileSizeLargeRows, QKTileK>;
     using ShapePV40 = Shape<_40, PVTileN, KVTileSizeLargeRows>;
@@ -594,6 +896,15 @@ struct XeFmhaFwdDecodeVarlen<256> {
                               ElementQ, ElementK, ElementV, ElementScale>{},              \
             XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, -1, BLHD>{})
 
+    #define FMHA_RUN_PERSISTENT_NOPF(QK, PV, OUT, SGL)                                     \
+      (fmha_blhd_layout(args)                                                              \
+         ? visit(XeFmhaFwdConfig<false, BlockScale, QK, PV, OUT, SGL, void, PipelineStages, \
+                                 ElementQ, ElementK, ElementV, ElementScale>{},             \
+                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, 1, true>{}) \
+         : visit(XeFmhaFwdConfig<false, BlockScale, QK, PV, OUT, SGL, void, PipelineStages, \
+                                 ElementQ, ElementK, ElementV, ElementScale>{},             \
+                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, 1, false>{}))
+
     // One query token sees its whole KV sequence, so causal calls run the non-causal kernel.
     #define FMHA_RUN_Q(QK, PV, OUT, SGL)                                                   \
       (fmha_blhd_layout(args)                                                             \
@@ -601,24 +912,39 @@ struct XeFmhaFwdDecodeVarlen<256> {
          : FMHA_RUN_VARLEN(false, QK, PV, OUT, SGL, false))
 
     #define FMHA_RUN_PERHEAD(QK, PV, OUT, SGL)                                             \
-      visit(XeFmhaFwdConfig<false, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,       \
-                              ElementQ, ElementK, ElementV, ElementScale>{},               \
-            XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>,      \
-                              -1, true, true>{})
+      (fmha_blhd_layout(args)                                                              \
+         ? visit(XeFmhaFwdConfig<false, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,  \
+                                 ElementQ, ElementK, ElementV, ElementScale>{},            \
+                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>, \
+                                   -1, true, true>{})                                      \
+         : visit(XeFmhaFwdConfig<false, BlockScale, QK, PV, OUT, SGL, void, PipelineStages,  \
+                                 ElementQ, ElementK, ElementV, ElementScale>{},            \
+                 XeFmhaFwdSchedule<MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>, \
+                                   -1, false, true>{}))
 
     // Packed Q rows = GQA group * Q length; decode varlen requires Q length = 1.
     const int total_rows = args.num_heads_q / args.num_heads_kv;
     int dispatch_rows = total_rows;
 
 #if INTEL_TARGET_XE35
+    // Other flat variants win only with uniform lengths and lose with random ones, which the host cannot tell apart.
+    if constexpr (dtype::is_qbf16_kvfp8_mmabf16<D> && std::is_same_v<typename D::ElementK, cutlass::float_e4m3_t>) {
+      if (fmha_blhd_flat_varlen_mmabf16_eligible(args))
+        // fmha-split-label: blhd_flat_varlen_mmabf16_hkv4_g4
+        return visit(XeFmhaFwdBlhdFlatDecodeConfig<4, 4, 256, cutlass::bfloat16_t, true>{});
+    }
+#endif
+
+#if INTEL_TARGET_XE35
     if constexpr (dtype::is_bf16<D>) {
       int64_t const total_kv = int64_t(args.seq_len_kv_cache) + args.seq_len_kv;
       int64_t const base_units = int64_t(args.batch) * args.num_heads_kv;
-      if (fmha_blhd_layout(args) && args.seq_len_qo == 1
+      if (args.seq_len_qo == 1
           && total_kv > 0 && (total_rows == 8 || total_rows == 16)) {
         // Keep the automatically padded page layout unchanged when no page size is supplied.
         bool const has_page_size = args.page_size > 0;
-        if (base_units <= 4 && total_kv <= (total_rows == 8 ? 256 : 128)) {
+        if (base_units <= 4 && total_kv <= (total_rows == 8 ? 256 : 128)
+            && (fmha_blhd_layout(args) || args.page_table != nullptr)) {
           // Reuse KV16 for short per-head loops instead of specializing KV32.
           if (total_kv <= 64)
             // fmha-split-label: perhead_bf16_short16
@@ -633,25 +959,25 @@ struct XeFmhaFwdDecodeVarlen<256> {
           if (total_kv <= 32) {
             if (total_rows == 8)
               // fmha-split-label: rows8_bf16_short16
-              return FMHA_RUN_VARLEN(false, ShapeQK8Short16, ShapePV8Short16,
-                                     ShapeOut8, SubgroupLayoutQK8Short, true);
+              return FMHA_RUN_Q(ShapeQK8Short16, ShapePV8Short16,
+                                     ShapeOut8, SubgroupLayoutQK8Short);
             // fmha-split-label: rows16_bf16_short16
-            return FMHA_RUN_VARLEN(false, ShapeQK16Short16, ShapePV16Short16,
-                                   ShapeOut16, SubgroupLayoutQK16Short, true);
+            return FMHA_RUN_Q(ShapeQK16Short16, ShapePV16Short16,
+                                   ShapeOut16, SubgroupLayoutQK16Short);
           }
           if (total_rows == 8)
             // fmha-split-label: rows8_bf16_short64
-            return FMHA_RUN_VARLEN(false, ShapeQK8Short64, ShapePV8Short64,
-                                   ShapeOut8, SubgroupLayoutQK8Short64, true);
+            return FMHA_RUN_Q(ShapeQK8Short64, ShapePV8Short64,
+                                   ShapeOut8, SubgroupLayoutQK8Short64);
           // fmha-split-label: rows16_bf16_short64
-          return FMHA_RUN_VARLEN(false, ShapeQK16Short64, ShapePV16Short64,
-                                 ShapeOut16, SubgroupLayoutQK16Short64, true);
+          return FMHA_RUN_Q(ShapeQK16Short64, ShapePV16Short64,
+                                 ShapeOut16, SubgroupLayoutQK16Short64);
         }
         if (has_page_size && total_rows == 16 && base_units >= 32
             && total_kv > 64 && total_kv <= 512) {
           // fmha-split-label: rows16_bf16_medium64
-          return FMHA_RUN_VARLEN(false, ShapeQK16Short64, ShapePV16Short64,
-                                 ShapeOut16, SubgroupLayoutQK16, true);
+          return FMHA_RUN_Q(ShapeQK16Short64, ShapePV16Short64,
+                                 ShapeOut16, SubgroupLayoutQK16);
         }
         if (total_rows == 8
             && ((total_kv <= 256 && base_units >= 1024
@@ -661,15 +987,43 @@ struct XeFmhaFwdDecodeVarlen<256> {
           dispatch_rows = 16;
         }
       }
+      if (args.seq_len_qo == 1 && total_kv > 0 && total_rows > 24 && total_rows <= 32) {
+        if (total_kv <= 64)
+          // fmha-split-label: rows32_bf16_short32
+          return FMHA_RUN_Q(ShapeQK32Short32, ShapePV32Short32, ShapeOut32, SubgroupLayoutQK32Short32);
+        if (base_units >= 128 && total_kv > 4096) {
+          // 20 SGs/WG enforces 1 WG/XeCore with full L1 cache (no SLM carveout), avoiding L1
+          // thrashing on large-grid long-KV workloads while retaining KV=64 latency hiding.
+          dispatch_rows = 40;
+        } else {
+          // fmha-split-label: rows32_bf16_small
+          return FMHA_RUN_Q(ShapeQK32Small, ShapePV32Small, ShapeOut32, SubgroupLayoutQK32Small);
+        }
+      }
+      if (args.seq_len_qo == 1 && total_kv > 512 && total_rows <= 8) {
+        if (base_units >= 16 && base_units < 64)
+          // fmha-split-label: bf16_rows8_kv64
+          return FMHA_RUN_Q(ShapeQK8Short64, ShapePV8Short64, ShapeOut8, SubgroupLayoutQK8Short64);
+        if (base_units >= 64 && base_units < 256)
+          // fmha-split-label: bf16_rows8_kv64_noprefetch
+          return FMHA_RUN_PERSISTENT_NOPF(ShapeQK8Short64, ShapePV8Short64, ShapeOut8, SubgroupLayoutQK8Short64);
+        if (base_units >= 256) {
+          if (dispatch_rows == 16)
+            // fmha-split-label: bf16_rows16_noprefetch
+            return FMHA_RUN_PERSISTENT_NOPF(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16);
+          // fmha-split-label: bf16_rows8_noprefetch
+          return FMHA_RUN_PERSISTENT_NOPF(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8);
+        }
+      }
     }
-#endif
-
-    // BLHD bf16: with head-interleaved K/V the 40-row tile (64-row KV tile) hides memory latency better
-    // than the 32-row tile; BHLD keeps the 32-row tile.
+#else
+    // Non-Xe35 BLHD bf16 fallback: 40-row tile (64-row KV tile) hides memory latency better
+    // than the 32-row tile on head-interleaved K/V.
     if constexpr (dtype::is_bf16<D>) {
       if (fmha_blhd_layout(args) && dispatch_rows > 24 && dispatch_rows <= 32)
         dispatch_rows = 40;
     }
+#endif
 
     if constexpr (dtype::is_qbf16_kvfp8_mmabf16<D>) {
       using Selector = XeFmhaFwdDecodeVarlen<256>;
@@ -681,8 +1035,13 @@ struct XeFmhaFwdDecodeVarlen<256> {
           MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, -1, true>;
       using HndSchedule = XeFmhaFwdSchedule<
           MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler>;
+      using ShortScheduleHnd = XeFmhaFwdSchedule<
+          MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>, 1, false, true>;
+      using Pv64ScheduleHnd = XeFmhaFwdSchedule<
+          MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler, -1, false>;
 
-      if (nhd && rows > 1 && rows <= 32) {
+      // The per-head schedules build paged-KV kernels only, so BHLD needs a page table.
+      if (rows > 1 && rows <= 32 && (nhd || args.page_table != nullptr)) {
         int const cores = query_sm_count(*args.queue);
         int64_t const total_kv = int64_t(args.seq_len_kv) + args.seq_len_kv_cache;
         if (total_kv <= 128) {
@@ -690,28 +1049,36 @@ struct XeFmhaFwdDecodeVarlen<256> {
           if (rows <= 16 && int64_t(args.batch) * args.num_heads_q <= 2 * cores) {
             if (rows <= 8)
               // fmha-split-label: mixed_head8
-              return visit(Selector::MixedConfig<D, 8, 64>{}, ShortSchedule{});
+              return nhd ? visit(Selector::MixedConfig<D, 8, 64>{}, ShortSchedule{})
+                         : visit(Selector::MixedConfig<D, 8, 64>{}, ShortScheduleHnd{});
             // fmha-split-label: mixed_head16
-            return visit(Selector::MixedConfig<D, 16, 64>{}, ShortSchedule{});
+            return nhd ? visit(Selector::MixedConfig<D, 16, 64>{}, ShortSchedule{})
+                       : visit(Selector::MixedConfig<D, 16, 64>{}, ShortScheduleHnd{});
           }
           if (rows <= 8)
             // fmha-split-label: mixed_short8
-            return visit(Selector::MixedConfig<D, 8, 64, true>{}, ShortSchedule{});
+            return nhd ? visit(Selector::MixedConfig<D, 8, 64, true>{}, ShortSchedule{})
+                       : visit(Selector::MixedConfig<D, 8, 64, true>{}, ShortScheduleHnd{});
           if (rows <= 16)
             // fmha-split-label: mixed_short16
-            return visit(Selector::MixedConfig<D, 16, 64, true>{}, ShortSchedule{});
+            return nhd ? visit(Selector::MixedConfig<D, 16, 64, true>{}, ShortSchedule{})
+                       : visit(Selector::MixedConfig<D, 16, 64, true>{}, ShortScheduleHnd{});
           // fmha-split-label: mixed_short32
-          return visit(Selector::MixedConfig<D, 32, 64, true>{}, ShortSchedule{});
+          return nhd ? visit(Selector::MixedConfig<D, 32, 64, true>{}, ShortSchedule{})
+                     : visit(Selector::MixedConfig<D, 32, 64, true>{}, ShortScheduleHnd{});
         }
         if (int64_t(args.batch) * args.num_heads_kv <= cores) {
           if (rows <= 8)
             // fmha-split-label: mixed_pv64_8
-            return visit(Selector::MixedConfig<D, 8, 64>{}, NhdSchedule{});
+            return nhd ? visit(Selector::MixedConfig<D, 8, 64>{}, NhdSchedule{})
+                       : visit(Selector::MixedConfig<D, 8, 64>{}, Pv64ScheduleHnd{});
           if (rows <= 16)
             // fmha-split-label: mixed_pv64_16
-            return visit(Selector::MixedConfig<D, 16, 64>{}, NhdSchedule{});
+            return nhd ? visit(Selector::MixedConfig<D, 16, 64>{}, NhdSchedule{})
+                       : visit(Selector::MixedConfig<D, 16, 64>{}, Pv64ScheduleHnd{});
           // fmha-split-label: mixed_pv64_32
-          return visit(Selector::MixedConfig<D, 32, 64>{}, NhdSchedule{});
+          return nhd ? visit(Selector::MixedConfig<D, 32, 64>{}, NhdSchedule{})
+                     : visit(Selector::MixedConfig<D, 32, 64>{}, Pv64ScheduleHnd{});
         }
       }
 
@@ -731,6 +1098,16 @@ struct XeFmhaFwdDecodeVarlen<256> {
       return FMHA_RUN_MIXED(64);
       #undef FMHA_RUN_MIXED
     } else {
+#if INTEL_TARGET_XE35
+      if constexpr (dtype::is_fp8<D>) {
+        if (dispatch_rows <= 8)
+          // fmha-split-label: rows8_fp8_small
+          return FMHA_RUN_Q(ShapeQK8Small, ShapePV8Small, ShapeOut8, SubgroupLayoutQK8Small);
+        if (dispatch_rows <= 16)
+          // fmha-split-label: rows16_fp8_small
+          return FMHA_RUN_Q(ShapeQK16Small, ShapePV16Small, ShapeOut16, SubgroupLayoutQK16Small);
+      }
+#endif
       if (dispatch_rows <= 8)
         return FMHA_RUN_Q(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8);
       if (dispatch_rows <= 16)
@@ -751,6 +1128,7 @@ struct XeFmhaFwdDecodeVarlen<256> {
     }
 
     #undef FMHA_RUN_Q
+    #undef FMHA_RUN_PERSISTENT_NOPF
     #undef FMHA_RUN_VARLEN
     #undef FMHA_RUN_PERHEAD
   }

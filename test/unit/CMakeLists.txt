@@ -1,5 +1,5 @@
 # Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Copyright (c) 2025 INTEL CORPORATION. All rights reserved.
+# Copyright (C) 2025 - 2026 Intel Corporation, All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Redistribution and use in source and binary forms, with or without
@@ -194,6 +194,7 @@ if (CUTLASS_ENABLE_SYCL)
   set(SUBDIRS
     cute
     gemm
+    gemm_tile_selector
     util
   )
   # Enable Intel hardware specific tests

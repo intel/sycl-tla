@@ -46,6 +46,7 @@
 // <device> is the device facts the model reads (gemm_tile_rules.hpp), as the SYCL device of the
 // measurements being scored reports them: --xe-cores N --eus-per-xe-core N, both required,
 // and --llc-bytes N (global_mem_cache_size; left out = unknown, as the launcher treats a 0).
+// The device's class, where it is not the default: --device-class a (DeviceFacts::device_class).
 // dtype is a name of tile_solver::kDtypeNames. A header line is skipped.
 
 #include <algorithm>
@@ -61,9 +62,8 @@
 #include <vector>
 
 // The CMake build defines SYCL_INTEL_TARGET (as 1) for every target of the tree, this host-only tool
-// included, but the tool has no device and compiles without -fsycl-targets, so tile_solver_enabled()
-// would read "device build that is not CRI" and switch the solver off: check and time would then
-// test the type-default path. The tool is about the model, so it drops the define.
+// included, but the tool has no device and compiles without -fsycl-targets. The tool is about the
+// model, so it drops the define: the non-CRI gate (kTileSolverTarget) must not depend on its value.
 #undef SYCL_INTEL_TARGET
 
 #include "../runner/gemm_solver.hpp"
@@ -174,18 +174,19 @@ int check_select_equals_brute_force(ts::Dtype d, long long m, long long n, long 
   return 1;
 }
 
-// pick_best_solution() with the model's pick missing from the compiled configs, once with no
-// --group_size and once per group size of the type (the solver is then narrowed to that size, and so
-// is the next-best fallback).
+// pick_best_solution() on the cost model with the model's pick missing from the compiled configs, once
+// with no --group_size and once per group size of the type (the solver is then narrowed to that size).
+// The hook scores only the compiled tiles, so the tile the model ranks next runs.
 int check_fallbacks(ts::DeviceFacts const& device) {
   namespace cb = cutlass::benchmark;
   int failures = 0;
   // Everything below tests the solver's path; a gate that read "off" (a build define the tool did not
-  // drop, the env var) would make every pick the type default and every comparison meaningless.
-  if (!cb::tile_solver_enabled()) {
-    std::fprintf(stderr, "FAIL tile_solver_enabled() is false in the host tool\n");
+  // drop) would make every pick the type default and every comparison meaningless.
+  if (!cb::kTileSolverTarget) {
+    std::fprintf(stderr, "FAIL kTileSolverTarget is false in the host tool\n");
     return 1;
   }
+  auto const cost_model = cutlass::apps::gemm::GemmTileSolver::kCostModel;
   auto name_of = [](FakeEntry const& e) -> std::string const& { return e.name; };
   auto geom_of = [](FakeEntry const& e) { return e.geom; };
   auto is_default_of = [](FakeEntry const& e) { return e.is_default; };
@@ -208,8 +209,8 @@ int check_fallbacks(ts::DeviceFacts const& device) {
       filter.group_size = gs;
       std::string const label = type + (gs >= 0 ? " gs=" + std::to_string(gs) : std::string());
       std::string why;
-      int const full =
-          cb::pick_best_solution(cands, name_of, geom_of, is_default_of, type, m, n, k, device_of, filter, &why);
+      int const full = cb::pick_best_solution(cands, name_of, geom_of, is_default_of, type, m, n, k, device_of,
+                                              filter, &why, cost_model);
       ts::Selection sel{};
       if (!ts::select_tile(d, m, n, k, device, &sel, gs) || full < 0 ||
           !(cb::solver_tile_of(cands[full].geom) == sel.tile)) {
@@ -228,18 +229,18 @@ int check_fallbacks(ts::DeviceFacts const& device) {
       if (expect_pos < 0) {
         continue;  // the picked tile was the only one of this group size
       }
-      int const fb =
-          cb::pick_best_solution(trimmed, name_of, geom_of, is_default_of, type, m, n, k, device_of, filter, &why);
+      int const fb = cb::pick_best_solution(trimmed, name_of, geom_of, is_default_of, type, m, n, k, device_of,
+                                            filter, &why, cost_model);
       ts::Tile const want = ts::dtype_list(d).tiles[expect_pos];
-      if (fb < 0 || !(cb::solver_tile_of(trimmed[fb].geom) == want) || why != "tile solver (next-best compiled tile)") {
+      if (fb < 0 || !(cb::solver_tile_of(trimmed[fb].geom) == want)) {
         std::fprintf(stderr, "FAIL %s: tile missing from the compiled configs, got %d (%s), want next-best %s\n",
                      label.c_str(), fb, why.c_str(), tile_text(want).c_str());
         ++failures;
       }
       // The same shape again: the cached answer must be the same pick.
-      if (cb::pick_best_solution(trimmed, name_of, geom_of, is_default_of, type, m, n, k, device_of, filter, &why) !=
-          fb) {
-        std::fprintf(stderr, "FAIL %s: the cached next-best fallback changed the pick\n", label.c_str());
+      if (cb::pick_best_solution(trimmed, name_of, geom_of, is_default_of, type, m, n, k, device_of, filter, &why,
+                                 cost_model) != fb) {
+        std::fprintf(stderr, "FAIL %s: the cached answer changed the pick\n", label.c_str());
         ++failures;
       }
     }
@@ -263,6 +264,8 @@ void parse_positive(char const* text, T* out) {
 // Takes the device flags and their values out of argv, leaving the program name and the
 // positional arguments. A device flag with a missing or non-positive value leaves its fact 0, so
 // the facts are invalid and main() prints the usage.
+bool g_bad_device_flag = false;  // a --device-class value that is not a class name: main() exits 2
+
 ts::DeviceFacts take_device_flags(int& argc, char** argv) {
   ts::DeviceFacts device;
   int out = 1;
@@ -272,6 +275,12 @@ ts::DeviceFacts take_device_flags(int& argc, char** argv) {
     if (std::strcmp(flag, "--xe-cores") == 0) parse_positive(value, &device.xe_cores);
     else if (std::strcmp(flag, "--eus-per-xe-core") == 0) parse_positive(value, &device.eus_per_xe_core);
     else if (std::strcmp(flag, "--llc-bytes") == 0) parse_positive(value, &device.llc_bytes);
+    else if (std::strcmp(flag, "--device-class") == 0) {
+      if (!ts::parse_device_class(value, &device.device_class)) {
+        std::fprintf(stderr, "--device-class %s: expected a or default\n", value);
+        g_bad_device_flag = true;
+      }
+    }
     else { argv[out++] = argv[i]; continue; }
     ++i;
   }
@@ -285,17 +294,16 @@ int main(int argc, char** argv) {
   ts::DeviceFacts const device = take_device_flags(argc, argv);
   bool const list_mode = argc >= 2 && std::strcmp(argv[1], "list") == 0;
   bool const check_mode = argc >= 2 && std::strcmp(argv[1], "check") == 0;
-  if (argc < 2 || (!list_mode && ((argc < 3 && !check_mode) || !device.valid()))) {
+  if (g_bad_device_flag || argc < 2 || (!list_mode && ((argc < 3 && !check_mode) || !device.valid()))) {
     std::fprintf(stderr,
-                 "usage: %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] select|cost|time <rows.csv> [reps]\n"
-                 "       %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] check [rows.csv]\n"
+                 "usage: %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] [--device-class a]"
+                 " select|cost|time <rows.csv> [reps]\n"
+                 "       %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] [--device-class a]"
+                 " check [rows.csv]\n"
                  "       %s list\n", argv[0], argv[0], argv[0]);
     return 2;
   }
   std::string const mode = argv[1];
-  // tile_solver_enabled() reads this once; an exported CUTLASS_GEMM_DISABLE_TILE_SOLVER=1 would
-  // switch the solver off under check and time, which are about the solver.
-  setenv("CUTLASS_GEMM_DISABLE_TILE_SOLVER", "0", 1);
   if (mode == "list") {
     for (int d = 0; d < ts::kNumDtypes; ++d) {
       ts::DtypeList const list = ts::dtype_list(ts::Dtype(d));

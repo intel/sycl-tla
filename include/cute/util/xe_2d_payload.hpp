@@ -46,7 +46,7 @@
 #include <cute/util/sycl_vec.hpp>
 
 // 2D block payload intrinsics
-SYCL_EXTERNAL extern "C" int* __builtin_IB_subgroup_createBlock2DAddressPayload(long base, int width_minus_one, int height_minus_one, int pitch_minus_one,
+SYCL_EXTERNAL extern "C" int* __builtin_IB_subgroup_createBlock2DAddressPayload(uint64_t base, int width_minus_one, int height_minus_one, int pitch_minus_one,
                                                                                 int blockX, int blockY, int blockWidth, int blockHeight, int numBlocks);
 SYCL_EXTERNAL extern "C" int* __builtin_IB_subgroup_copyBlock2DAddressPayload(int* AP);
 
@@ -54,9 +54,9 @@ SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_addBlock2DAddressPayloadBloc
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_addBlock2DAddressPayloadBlockY(int* addrPayload, int blockY);
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBlockX(int* addrPayload, int blockX);
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBlockY(int* addrPayload, int blockY);
-SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBase(int* addrPayload, long base);
+SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBase(int* addrPayload, uint64_t base);
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadWidth(int* addrPayload, int width_minus_one);
-SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadHeigth(int* addrPayload, int height_minus_one);
+SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadHeight(int* addrPayload, int height_minus_one);
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadPitch(int* addrPayload, int pitch_minus_one);
 
 namespace cute {
@@ -71,7 +71,7 @@ block_2d_payload(void const *base, int width_bytes, int height, int pitch_bytes,
                  int block_width, int block_height, int num_blocks = 1, int x = 0, int y = 0) {
 #ifdef __SYCL_DEVICE_ONLY__
   return __builtin_IB_subgroup_createBlock2DAddressPayload(
-      reinterpret_cast<long>(base), width_bytes - 1, height - 1, pitch_bytes - 1, x, y,
+      reinterpret_cast<uint64_t>(base), width_bytes - 1, height - 1, pitch_bytes - 1, x, y,
       block_width, block_height, num_blocks);
 #else
   return nullptr;
@@ -127,7 +127,7 @@ CUTE_DEVICE void block_2d_payload_set_xy(int *p, int x, int y) {
 // Move the surface to another (64-byte aligned) base of the same geometry.
 CUTE_DEVICE void block_2d_payload_set_base(int *p, void const *base) {
 #ifdef __SYCL_DEVICE_ONLY__
-  __builtin_IB_subgroup_setBlock2DAddressPayloadBase(p, reinterpret_cast<long>(base));
+  __builtin_IB_subgroup_setBlock2DAddressPayloadBase(p, reinterpret_cast<uint64_t>(base));
 #endif
 }
 
@@ -150,6 +150,25 @@ struct Block2D {
   CUTE_DEVICE void add_x(int dx) const { block_2d_payload_add_x(payload, dx); }
   CUTE_DEVICE void add_y(int dy) const { block_2d_payload_add_y(payload, dy); }
   CUTE_DEVICE void set_base(void const *base) const { block_2d_payload_set_base(payload, base); }
+
+  template <int Field>
+  CUTE_DEVICE void set_field(int32_t value) const {
+    static_assert(Field == 2 || Field == 3 || Field == 4 || Field == 5 || Field == 6,
+                  "Only surface width/height/pitch or block X/Y payload fields can be set.");
+#ifdef __SYCL_DEVICE_ONLY__
+    asm volatile(
+        "{\n"
+        ".decl PAYLOAD_D v_type=G type=D num_elts=8 alias=<%0,0>\n"
+        ".decl VAL_D v_type=G type=D num_elts=1 alias=<%1,0>\n"
+        "mov (M1_NM, 1) PAYLOAD_D(0,%2)<1> VAL_D(0,0)<0;1,0>\n"
+        "}\n"
+        :
+        : "rw.u"(payload), "rw.u"(value), "P"(Field));
+#else
+    (void) value;
+    CUTE_INVALID_CONTROL_PATH("Xe 2D payload updates are only available on SYCL device.");
+#endif
+  }
 };
 
 // ---------------------------------------------------------------------------------------

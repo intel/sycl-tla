@@ -19,7 +19,7 @@
 #   ./benchmarks/00_gemm/cutlass_benchmarks_gemm_sycl \
 #       --config_file=../benchmarks/config_files/00_gemm/cri/selected_shapes_qwen3_8.in
 #
-# These lines name no tile, so the tile solver (gemm_tile_solver.hpp) picks one for each; a group_size alone narrows it to that block-scaling group size.
+# These lines name no tile, so the built-in tile selector (gemm_solver.hpp built_in_tile_solver()) picks one for each; a group_size alone narrows it to that block-scaling group size.
 
 gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=4 --n=2560 --k=3072 --group_size=32
 gemm_mx --A=e4m3:row --B=e4m3:row --C=fp32:row --D=bf16:row --ACC=fp32 --m=8 --n=2560 --k=3072 --group_size=32

@@ -36,6 +36,7 @@
     tolerance 0.2. The inputs come from std::mt19937 (seed 42), not torch, so the data differs.
 */
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -217,6 +218,96 @@ void run_fast_exp_check() {
       << "fast_exp=true is bit-identical to fast_exp=false; approximation not applied";
 }
 
+#if INTEL_TARGET_XE35
+template <class Format>
+void check_peak_weights(int queries, int keys, int heads, int dot, bool causal, bool fast_exp,
+                        int subsequent_tile_dot = 0, int peak_keys = 1) {
+  constexpr int kKeysPerTile = 64;
+  constexpr int kRowsPerHalf = 16;
+  using Input = typename Format::ElementQ;
+  auto queue = compat::get_default_queue();
+  auto active_query = [](int row, int head) {
+    return head == 0 || row % kRowsPerHalf == (row / kRowsPerHalf) % kRowsPerHalf;
+  };
+  std::vector<Input> query(queries * heads * kHeadDim);
+  for (int row = 0; row < queries; ++row) {
+    for (int head = 0; head < heads; ++head) {
+      std::fill_n(query.begin() + (row * heads + head) * kHeadDim, kHeadDim, Input(float(active_query(row, head))));
+    }
+  }
+  std::vector<Input> key(keys * kHeadDim), value(keys * kHeadDim);
+  std::vector<cutlass::bfloat16_t> output(query.size());
+  cutlass::DeviceAllocation<Input> device_query(query.size()), device_key(key.size()), device_value(value.size());
+  cutlass::DeviceAllocation<cutlass::bfloat16_t> device_output(output.size());
+  cutlass::DeviceAllocation<float> descales(3);
+  float const units[] = {1.f, 1.f, 1.f};
+  descales.copy_from_host(units);
+  device_query.copy_from_host(query.data());
+
+  cutlass::mha::device::FmhaFwdArguments args;
+  args.queue = &queue;
+  args.dtype_q = Format::name;
+  args.batch = args.num_heads_kv = 1;
+  args.num_heads_q = heads;
+  args.seq_len_qo = args.seq_len_kv = queries;
+  args.seq_len_kv_cache = keys - queries;
+  args.head_size_qk = args.head_size_vo = kHeadDim;
+  args.is_causal = causal;
+  args.fast_exp = fast_exp;
+  args.softmax_scale = 1.f / std::sqrt(float(kHeadDim));
+  args.q = device_query.get();
+  args.k = device_key.get();
+  args.v = device_value.get();
+  args.o = device_output.get();
+  args.stride_q = args.stride_o = {heads * kHeadDim, kHeadDim, queries * heads * kHeadDim};
+  args.stride_k = args.stride_v = {kHeadDim, kHeadDim, keys * kHeadDim};
+  args.descale_q = descales.get();
+  args.descale_k = descales.get() + 1;
+  args.descale_v = descales.get() + 2;
+
+  for (int peak : {0, keys - peak_keys}) {
+    if (peak != 0 && (causal || subsequent_tile_dot)) continue;
+    SCOPED_TRACE(::testing::Message() << "peak=" << peak << " dot=" << dot << " fast_exp=" << fast_exp
+                                      << " subsequent_tile_dot=" << subsequent_tile_dot << " peak_keys=" << peak_keys);
+    std::fill(key.begin(), key.end(), Input(0.f));
+    for (int row = 0; row < keys; ++row) {
+      bool const in_peak = row >= peak && row < peak + peak_keys;
+      int const score = in_peak ? dot : row % kKeysPerTile == 0 ? subsequent_tile_dot : 0;
+      std::fill_n(key.begin() + row * kHeadDim, score / 2, Input(2.f));
+      std::fill_n(value.begin() + row * kHeadDim, kHeadDim, Input(float(score != 0)));
+      value[row * kHeadDim] = Input(float(score == 0));
+      value[row * kHeadDim + 1] = Input(1.f);
+    }
+    device_key.copy_from_host(key.data());
+    device_value.copy_from_host(value.data());
+    int const status = detail::fmha_fwd_run_select<false, detail::XeFmhaFwdPrefillBase<kHeadDim>,
+                                                   false, true>(dtype::List<Format>{}, args);
+    ASSERT_EQ(status, 0);
+    device_output.copy_to_host(output.data());
+    double const first = std::exp(double(dot) * args.softmax_scale);
+    double const subsequent = std::exp(double(subsequent_tile_dot) * args.softmax_scale);
+    for (int row = 0; row < queries; ++row) {
+      int const visible = causal ? keys - queries + row + 1 : keys;
+      int const repeated = subsequent_tile_dot ? (visible - 1) / kKeysPerTile : 0;
+      int const background = visible - peak_keys - repeated;
+      double const peaks = peak_keys * first + repeated * subsequent;
+      for (int head = 0; head < heads; ++head) {
+        double const peak_weight = active_query(row, head) ? peaks / (peaks + background)
+                                                          : double(peak_keys + repeated) / visible;
+        for (int col = 0; col < kHeadDim; ++col) {
+          double const expected = col == 0 ? 1. - peak_weight : col == 1 ? 1. : peak_weight;
+          float const actual = float(output[(row * heads + head) * kHeadDim + col]);
+          if (!(std::abs(actual - expected) <= 0.01)) {
+            FAIL() << "row=" << row << " head=" << head << " col=" << col << " got=" << actual
+                   << " expected=" << expected;
+          }
+        }
+      }
+    }
+  }
+}
+#endif
+
 } // namespace xe_fmha_prefill_fast_exp_test
 
 using namespace xe_fmha_prefill_fast_exp_test;
@@ -228,3 +319,34 @@ TEST(XE_FMHA_Fwd_PrefillFastExp, fp8_e4m3) {
 TEST(XE_FMHA_Fwd_PrefillFastExp, fp8_e5m2) {
   run_fast_exp_check<dtype::Fp8E5M2>();
 }
+
+#if INTEL_TARGET_XE35
+TEST(XE_FMHA_Fwd_PrefillFastExp, q16_small_probabilities) {
+  check_peak_weights<dtype::Fp8E4M3>(512, 4096, 1, 80, true, false);
+  check_peak_weights<dtype::Fp8E4M3>(512, 65536, 1, 144, true, false);
+  check_peak_weights<dtype::Fp8E5M2>(512, 4096, 1, 80, true, false);
+}
+
+TEST(XE_FMHA_Fwd_PrefillFastExp, mono_key_permutation) {
+  for (bool fast_exp : {false, true}) {
+    check_peak_weights<dtype::Fp8E4M3>(32768, 32768, 2, 96, false, fast_exp);
+  }
+}
+
+TEST(XE_FMHA_Fwd_PrefillFastExp, mono_masked_first_tile) {
+  check_peak_weights<dtype::Fp8E4M3>(32768, 32768, 2, 10, true, true);
+}
+
+TEST(XE_FMHA_Fwd_PrefillFastExp, repeated_tile_peaks) {
+  check_peak_weights<dtype::Fp8E4M3>(512, 65536, 1, 126, true, false, 80);
+  check_peak_weights<dtype::Fp8E4M3>(32768, 32768, 2, 126, false, false, 80);
+  check_peak_weights<dtype::Fp8E4M3>(32768, 32768, 2, 102, false, true, 56);
+  check_peak_weights<dtype::Fp8E4M3>(32768, 32768, 2, 134, false, true, 88);
+}
+
+TEST(XE_FMHA_Fwd_PrefillFastExp, dense_peak_tile) {
+  for (bool fast_exp : {false, true}) {
+    check_peak_weights<dtype::Fp8E4M3>(32768, 32768, 2, 96, false, fast_exp, 0, 64);
+  }
+}
+#endif

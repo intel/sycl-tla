@@ -125,6 +125,8 @@ struct FmhaFwdArguments {
   int const* cu_seqlens_q = nullptr;
   int const* cu_seqlens_kv = nullptr;
   int const* cu_seqlens_kv_cache = nullptr;
+  // Decode varlen only: batch KV lengths read directly. Replaces cu_seqlens_kv when set.
+  int const* seqused_kv = nullptr;
 
   // Paged KV. A page_size of 0 selects one page covering the complete KV sequence.
   // Paged KV requires the page size to be the selected kernel's minimum page rows (the KV tile size,

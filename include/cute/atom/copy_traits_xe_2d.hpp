@@ -296,6 +296,16 @@ struct Xe2DPreparedPayloads {
   CUTE_DEVICE Xe2DPreparedPayloads& operator+=(int step) {
     return *this += make_coord(_0{}, step);
   }
+
+  // Clamp the surface height (minus one) of all N payloads when `SeqMode` matches YMode.
+  template <int SeqMode>
+  CUTE_DEVICE void set_seq_height_minus_one(int32_t height_minus_one) {
+    if constexpr (decltype(BaseT::get_y_mode())::value == SeqMode && !BaseT::nontrivial_tiled_strides) {
+      for_each(make_seq<N>{}, [&](auto i) {
+        cute::intel::Block2D{payloads[decltype(i)::value]}.template set_field<3>(height_minus_one);
+      });
+    }
+  }
 };
 
 namespace detail {
