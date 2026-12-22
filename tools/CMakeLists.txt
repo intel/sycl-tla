@@ -29,6 +29,7 @@
 cmake_policy(SET CMP0112 NEW)
 
 add_subdirectory(util)
+add_subdirectory(gemm_tile_selector)
 
 if (CUTLASS_ENABLE_SYCL)
   add_subdirectory(copy_debug)

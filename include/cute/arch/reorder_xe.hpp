@@ -832,21 +832,52 @@ struct Xe_Reorder<ReorderKind::UU, float_e4m3_t, half_t>
   using SRegisters = intel::uchar4[1];
   using DRegisters = intel::ushort4[1];
 
+  // Reorder one 64B GRF slice (SrcIdx) from src into one 128B GRF pair (DstIdx) of dst.
+  template <int SrcIdx, int DstIdx = 0, class WideSrc, class WideDst = intel::ushort4>
+  CUTE_HOST_DEVICE static void
+  reorder_partial(WideSrc const& src, WideDst& dst)
+  {
+    static_assert(SrcIdx >= 0 && (SrcIdx + 1) * sizeof(intel::uchar4) <= sizeof(WideSrc),
+                  "SrcIdx out of bounds for partial reorder source");
+    static_assert(DstIdx >= 0 && (DstIdx + 1) * sizeof(intel::ushort4) <= sizeof(WideDst),
+                  "DstIdx out of bounds for partial reorder destination");
+#if defined(CUTE_ARCH_REORDER_XE_ENABLED) && (SYCL_INTEL_TARGET == 35)
+    if constexpr (sizeof(WideDst) == sizeof(intel::ushort4)) {
+      asm (
+        "{\n"
+        ".decl IN_B v_type=G type=B num_elts=64 alias=<%1,%2>\n"
+        ".decl OUT_HF v_type=G type=HF num_elts=64 alias=<%0,0>\n"
+        "fcvt (M1_NM, 32) OUT_HF(0,0)<1> IN_B(0,0)<1;1,0>\n"
+        "fcvt (M1_NM, 32) OUT_HF(1,0)<1> IN_B(0,32)<1;1,0>\n"
+        "}\n"
+        : "=rw"(dst)
+        : "rw"(src), "P"(SrcIdx * 64)
+      );
+    } else {
+      asm (
+        "{\n"
+        ".decl IN_B v_type=G type=B num_elts=64 alias=<%1,%2>\n"
+        ".decl OUT_HF v_type=G type=HF num_elts=64 alias=<%0,%3>\n"
+        "fcvt (M1_NM, 32) OUT_HF(0,0)<1> IN_B(0,0)<1;1,0>\n"
+        "fcvt (M1_NM, 32) OUT_HF(1,0)<1> IN_B(0,32)<1;1,0>\n"
+        "}\n"
+        : "+rw"(dst)
+        : "rw"(src), "P"(SrcIdx * 64), "P"(DstIdx * 128)
+      );
+    }
+#else
+    auto const* pS = reinterpret_cast<intel::uchar4 const*>(&src) + SrcIdx;
+    auto* pD = reinterpret_cast<intel::ushort4*>(&dst) + DstIdx;
+    reorder(*pS, *pD);
+#endif
+  }
+
   CUTE_HOST_DEVICE static void
   reorder(intel::uchar4 const& src0, intel::ushort4& dst0)
   {
 #if defined(CUTE_ARCH_REORDER_XE_ENABLED)
 #if (SYCL_INTEL_TARGET == 35)
-    asm (
-      "{\n"
-      ".decl IN_B v_type=G type=B num_elts=64 alias=<%1,0>\n"
-      ".decl OUT_HF v_type=G type=HF num_elts=64 alias=<%0,0>\n"
-      "fcvt (M1_NM, 32) OUT_HF(0,0)<1> IN_B(0,0)<1;1,0>\n"
-      "fcvt (M1_NM, 32) OUT_HF(1,0)<1> IN_B(0,32)<1;1,0>\n"      
-      "}\n"
-      : "=rw"(dst0)
-      : "rw"(src0)
-    );
+    reorder_partial<0, 0>(src0, dst0);
 #else
     asm (     /* 6 cycles/output register */
       "{\n"
@@ -872,21 +903,52 @@ struct Xe_Reorder<ReorderKind::VV, float_e4m3_t, half_t>
   using SRegisters = intel::uchar4[1];
   using DRegisters = intel::ushort4[1];
 
+  // Reorder one 64B GRF slice (SrcIdx) from src into one 128B GRF pair (DstIdx) of dst.
+  template <int SrcIdx, int DstIdx = 0, class WideSrc, class WideDst = intel::ushort4>
+  CUTE_HOST_DEVICE static void
+  reorder_partial(WideSrc const& src, WideDst& dst)
+  {
+    static_assert(SrcIdx >= 0 && (SrcIdx + 1) * sizeof(intel::uchar4) <= sizeof(WideSrc),
+                  "SrcIdx out of bounds for partial reorder source");
+    static_assert(DstIdx >= 0 && (DstIdx + 1) * sizeof(intel::ushort4) <= sizeof(WideDst),
+                  "DstIdx out of bounds for partial reorder destination");
+#if defined(CUTE_ARCH_REORDER_XE_ENABLED) && (SYCL_INTEL_TARGET == 35)
+    if constexpr (sizeof(WideDst) == sizeof(intel::ushort4)) {
+      asm (
+        "{\n"
+        ".decl IN_B v_type=G type=B num_elts=64 alias=<%1,%2>\n"
+        ".decl OUT_HF v_type=G type=HF num_elts=64 alias=<%0,0>\n"
+        "fcvt (M1_NM, 32) OUT_HF(0,0)<1> IN_B(0,0)<4;2,1>\n"
+        "fcvt (M1_NM, 32) OUT_HF(1,0)<1> IN_B(0,2)<4;2,1>\n"
+        "}\n"
+        : "=rw"(dst)
+        : "rw"(src), "P"(SrcIdx * 64)
+      );
+    } else {
+      asm (
+        "{\n"
+        ".decl IN_B v_type=G type=B num_elts=64 alias=<%1,%2>\n"
+        ".decl OUT_HF v_type=G type=HF num_elts=64 alias=<%0,%3>\n"
+        "fcvt (M1_NM, 32) OUT_HF(0,0)<1> IN_B(0,0)<4;2,1>\n"
+        "fcvt (M1_NM, 32) OUT_HF(1,0)<1> IN_B(0,2)<4;2,1>\n"
+        "}\n"
+        : "+rw"(dst)
+        : "rw"(src), "P"(SrcIdx * 64), "P"(DstIdx * 128)
+      );
+    }
+#else
+    auto const* pS = reinterpret_cast<intel::uchar4 const*>(&src) + SrcIdx;
+    auto* pD = reinterpret_cast<intel::ushort4*>(&dst) + DstIdx;
+    reorder(*pS, *pD);
+#endif
+  }
+
   CUTE_HOST_DEVICE static void
   reorder(intel::uchar4 const& src0, intel::ushort4& dst0)
   {
 #if defined(CUTE_ARCH_REORDER_XE_ENABLED)
 #if (SYCL_INTEL_TARGET == 35)
-    asm (
-      "{\n"
-      ".decl IN_B v_type=G type=B num_elts=64 alias=<%1,0>\n"
-      ".decl OUT_HF v_type=G type=HF num_elts=64 alias=<%0,0>\n"
-      "fcvt (M1_NM, 32) OUT_HF(0,0)<1> IN_B(0,0)<4;2,1>\n"
-      "fcvt (M1_NM, 32) OUT_HF(1,0)<1> IN_B(0,2)<4;2,1>\n"
-      "}\n"
-      : "=rw"(dst0)
-      : "rw"(src0)
-    );
+    reorder_partial<0, 0>(src0, dst0);
 #else
     asm (     /* 6 cycles/output register */
       "{\n"

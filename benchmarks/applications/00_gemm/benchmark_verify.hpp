@@ -38,6 +38,7 @@
 #include "cutlass/util/reference/device/tensor_compare.h"
 #include "cutlass/util/reference/host/gemm_complex_mkl.h"
 #include "cutlass/relatively_equal.h"
+#include "cutlass/util/verify_mode.hpp"
 #include "cute/tensor.hpp"
 
 #include <algorithm>
@@ -53,12 +54,9 @@ using namespace cute;
 
 namespace cutlass::benchmark {
 
-// Verification mode enum
-enum class VerifyMode {
-  None = 0,           // No verification (skip both device and host)
-  Device = 1,         // Device verification - uses reference::device::GemmComplex
-  Host = 2            // Host verification - uses reference::host::GemmComplexMkl
-};
+// --verify mode shared with the examples (cutlass/util/verify_mode.hpp). Device uses
+// reference::device::GemmComplex, Host uses reference::host::GemmComplexMkl.
+using VerifyMode = cutlass::VerifyMode;
 
 /// A relative term and an absolute floor, the pair every comparison against the reference is
 /// held to. Same shape as MoE's VerificationHelper::Tolerance, so the two read alike.

@@ -41,6 +41,7 @@
 #include "cute/algorithm/reorder.hpp"
 #include "cute/algorithm/subgroup_algorithms.hpp"
 #include "cute/algorithm/tensor_algorithms.hpp"
+#include "cute/container/array_aligned.hpp"
 
 #include "utils/mha_copy_slm.hpp"
 #include "utils/mha_varlen.hpp"
@@ -124,21 +125,35 @@ public:
         TiledMMAPV{}, ReduceFragA{}.tv_layout(), ReduceSGLayout{}, tensor_o);
   }
 
-  template <class TensorOCopy>
+  template <bool IsPackedBlhdO = false, class TensorOCopy>
   static auto make_default_tiled_copy_O(TensorOCopy const& tensor_o) {
     auto default_copy = make_default_tiled_copy_O_base(tensor_o);
     // For 16-bit outputs, pack two values into each d32 block2D(d32.16x8nn).
     // This increases bytes per message and avoids the slower d16 store(d16.16x8nn).
     using DefaultStoreOp = typename decltype(default_copy)::CopyOp;
+    // Packed BLHD runs are guaranteed multiples of kBlhdQCopyRows (4) rows, so cap store
+    // atom height at 4 when ReduceK == 1 (8-row SG tile) to avoid crossing a run boundary.
+    constexpr int kAtomH = (IsPackedBlhdO && DefaultStoreOp::AtomHeight > 4)
+        ? 4 : DefaultStoreOp::AtomHeight;
     if constexpr (sizeof_bits_v<ElementO> == 16 && DefaultStoreOp::AtomWidth <= 16) {
       static_assert(DefaultStoreOp::CopyBits == 16 && DefaultStoreOp::AtomWidth % 2 == 0);
-      using D32StoreOp = XE_STORE_2D<32, DefaultStoreOp::AtomHeight,
+      using D32StoreOp = XE_STORE_2D<32, kAtomH,
                                     DefaultStoreOp::AtomWidth, StoreCachePolicy_>;
       if constexpr (ReduceK{} == _1{}) {
         return make_block_2d_copy_CD(D32StoreOp{}, TiledMMAPV{}, tensor_o);
       } else {
         return make_block_2d_copy_CD_subtiled<ElementO>(
           D32StoreOp{}, TiledMMAPV{}, atuple_coshape(ReduceFragA{}.tv_layout()),
+          ReduceSGLayout{}, tensor_o.stride()).with(tensor_o);
+      }
+    } else if constexpr (kAtomH != DefaultStoreOp::AtomHeight) {
+      using ClampedStoreOp = XE_STORE_2D<DefaultStoreOp::CopyBits, kAtomH,
+                                         DefaultStoreOp::AtomWidth, StoreCachePolicy_>;
+      if constexpr (ReduceK{} == _1{}) {
+        return make_block_2d_copy_CD(ClampedStoreOp{}, TiledMMAPV{}, tensor_o);
+      } else {
+        return make_block_2d_copy_CD_subtiled<ElementO>(
+          ClampedStoreOp{}, TiledMMAPV{}, atuple_coshape(ReduceFragA{}.tv_layout()),
           ReduceSGLayout{}, tensor_o.stride()).with(tensor_o);
       }
     } else {
@@ -175,8 +190,8 @@ public:
 
   struct SharedStorageNone {};
   struct SharedStorageReduceK {
-    cute::array<ElementA, size(SGTileShapeA{}) * SGPerWG{}> a_data;
-    cute::array<ElementA,   AlignedSGTileA_Q{} * SGPerWG{}> a_sum_data, a_max_data;
+    cute::array_aligned<ElementA, size(SGTileShapeA{}) * SGPerWG{}, 16> a_data;
+    cute::array_aligned<ElementA,   AlignedSGTileA_Q{} * SGPerWG{}, 16> a_sum_data, a_max_data;
   };
 
   using SharedStorage = conditional_t<(ReduceK{} > _1{}), SharedStorageReduceK, SharedStorageNone>;
@@ -389,7 +404,7 @@ public:
       if constexpr (IsPackedBlhdO) {
         static_assert(is_void_v<TiledCopyO_>,
                       "Packed BLHD output requires the default stride-aware copy");
-        return make_default_tiled_copy_O(copy_surface);
+        return make_default_tiled_copy_O<true>(copy_surface);
       } else {
         return TiledCopyO{copy_surface};
       }

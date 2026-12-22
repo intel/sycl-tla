@@ -99,6 +99,10 @@ set(TEST_VARLEN_DECODE
 set(TEST_VARLEN_PAGE_DECODE ${TEST_VARLEN_DECODE} "--page_size=256")
 set(TEST_VARLEN_CAUSAL_DECODE ${TEST_VARLEN_PAGE_DECODE} "--is_causal")
 set(TEST_FMHA_DISPATCHER_HELP "--help")
+# --verify=2|host: host reference on the last timed result. Small shapes keep the host reference fast.
+set(TEST_HOST_VERIFY_PREFILL "--batch=2 --num_heads_q=4 --num_heads_kv=4 --seq_len_qo=256 --seq_len_kv=256 --verify=2 --warmup=1 --iterations=1")
+set(TEST_HOST_VERIFY_DECODE "--batch=2 --num_heads_q=4 --num_heads_kv=4 --seq_len_kv=512 --verify=2 --warmup=1 --iterations=1")
+set(TEST_HOST_VERIFY_LSE ${TEST_LSE_PREFILL} "--verify=2")
 
 # Keep an NHD (BLHD) counterpart for every HND (BHLD) attention case. Each mode
 # has one test list shared by both layouts, and both are registered the same way
@@ -344,6 +348,11 @@ foreach(HEAD_DIM ${FMHA_FWD_HEAD_DIMS})
     if(HEAD_DIM EQUAL 128 AND (FORMAT STREQUAL "fp8_e4m3" OR FORMAT STREQUAL "fp8_e5m2"))
       list(APPEND PREFILL_TESTS TEST_FAST_EXP_PREFILL)
     endif()
+    if(HEAD_DIM EQUAL 128 AND FORMAT STREQUAL "bf16")
+      list(APPEND PREFILL_TESTS TEST_HOST_VERIFY_PREFILL)
+      list(APPEND DECODE_TESTS TEST_HOST_VERIFY_DECODE)
+      list(APPEND LSE_TESTS TEST_HOST_VERIFY_LSE)
+    endif()
 
     cutlass_fmha_get_blhd_tests(PREFILL_BLHD_TESTS ${PREFILL_TESTS})
     cutlass_fmha_get_blhd_tests(DECODE_BLHD_TESTS ${DECODE_TESTS})
@@ -373,6 +382,14 @@ foreach(HEAD_DIM ${FMHA_FWD_HEAD_DIMS})
       ${PREFILL_TESTS}
       ${PREFILL_BLHD_TESTS}
     )
+
+    if(SYCL_TARGET_INTEL_GPU_CRI AND HEAD_DIM EQUAL 128 AND
+       (FORMAT STREQUAL "fp8_e4m3" OR FORMAT STREQUAL "fp8_e5m2"))
+      # Rotate acc0..acc7 across the mad -> math.exp pairs in the Xe3p FP8 Q16xK64
+      # softmax ring so IGC does not serialize all exp inputs through acc0.
+      target_link_options(${PREFILL_TARGET} PRIVATE
+        -Xs "-options \"-igc_opts 'VISAOptions=-roundRobinAccSub'\"")
+    endif()
 
     if(DECODE_TARGET)
       cutlass_fmha_add_target(

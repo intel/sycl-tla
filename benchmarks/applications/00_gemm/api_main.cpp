@@ -200,7 +200,7 @@ int main(int argc, const char** argv) {
         "  --m,--n,--k,--l           GEMM problem shape.\n"
         "  --alpha,--beta            Epilogue scalars.\n"
         "  --bm_name=<name>          Benchmark name prefix in the report.\n"
-        "  --verify=none|device|host How results are checked.\n\n"
+        "  --verify=<0|1|2>          0|none, 1|device (default), 2|host\n\n"
         "Command line options:\n\n"
         "  --list_gemm_types         List the gemm types this binary can run, with their\n"
         "                            family, operand dtypes/layouts, and the tiles the API\n"
@@ -237,13 +237,20 @@ int main(int argc, const char** argv) {
   register_api_benchmarks();
 
   std::string line;
+  bool registration_error = false;
   while (std::getline(file, line)) {
     if (!line.empty() && line.find("#") != 0) {
-      register_benchmarks<cutlass::benchmark::GEMMOptions>(
-          cutlass::benchmark::resolve_gemm_type_line(line));
+      if (register_benchmarks<cutlass::benchmark::GEMMOptions>(
+              cutlass::benchmark::resolve_gemm_type_line(line)) != 0) {
+        registration_error = true;
+      }
     }
   }
   file.close();
+
+  if (registration_error) {
+    return -1;
+  }
 
   int argc_bm = 0;
   ::benchmark::SetDefaultTimeUnit(::benchmark::kMillisecond);

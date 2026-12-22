@@ -44,6 +44,7 @@
 
 // Kernel launch property requesting N GRF registers per work-item (256 or 512).
 #define MHA_GRF_SIZE(N)  sycl::ext::intel::experimental::grf_size<N>
+#define MHA_MAX_REGISTERS(N)  sycl::ext::intel::experimental::maximum_registers<N>
 
 // Optimizer hint that `cond` holds; a no-op on host compilers without __builtin_assume (e.g. g++).
 #if defined(__has_builtin)

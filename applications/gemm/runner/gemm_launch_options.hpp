@@ -62,6 +62,26 @@ struct GemmTileOverride {
   }
 };
 
+/// Which built-in tile solver picks an unpinned tile (gemm_solver.hpp built_in_tile_solver()).
+/// kDefault (the call names no solver): CUTLASS_GEMM_TILE_SELECTOR if it is set ("hybrid", "model",
+/// "cost-model" or "off"), else kHybrid. Any other value is this call's own choice, which wins
+/// over the variable. An explicit
+/// tile (GemmLaunchOptions::tile) wins over all of them.
+enum class GemmTileSolver {
+  kDefault,
+  /// The learned model, running the cost model's pick when it predicts that pick within
+  /// gemm_solver.hpp's kCostModelMargin of its own or when N is narrow and the learned pick is
+  /// mostly padding (NarrowNGate); the cost model alone for a problem or tile the learned model
+  /// was not trained on.
+  kHybrid,
+  /// The learned model alone (gemm_tile_nn.hpp).
+  kLearnedModel,
+  /// The cost-model solver alone (gemm_tile_solver.hpp).
+  kCostModel,
+  /// No solver: the type's default tile.
+  kOff,
+};
+
 /// Everything a launch needs beyond the operands and the problem shape. All defaults give
 /// the common case: a single non-batched GEMM computing D = A * B.
 struct GemmLaunchOptions {
@@ -92,6 +112,9 @@ struct GemmLaunchOptions {
   /// Explicit tile pin. Inactive by default, which lets the solver in gemm_solver.hpp
   /// choose the tile as it always has.
   GemmTileOverride tile = {};
+
+  /// Which solver picks the tile when `tile` names none (see GemmTileSolver).
+  GemmTileSolver tile_solver = GemmTileSolver::kDefault;
 };
 
 } // namespace cutlass::apps::gemm

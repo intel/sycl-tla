@@ -83,7 +83,7 @@ template <int HeadDim> int xe_fmha_fwd_prefill_varlen(FmhaFwdArguments const& ar
 // otherwise. xe_fmha_fwd_decode_base<HeadDim>() is defined in device/decode/mha_fwd_decode_base.hpp.
 //
 // xe_fmha_fwd_decode_varlen<N> requires an in-order args.queue, cu_seqlens_q[b + 1] -
-// cu_seqlens_q[b] == 1 and a positive KV length (cu_seqlens_kv plus the optional
+// cu_seqlens_q[b] == 1 and a positive KV length (cu_seqlens_kv or seqused_kv, plus the optional
 // cu_seqlens_kv_cache) for every request. Q/O are contiguous [batch, num_heads_q, 1, head_dim]
 // (stride_q = stride_o = {head_dim, head_dim, num_heads_q * head_dim}). K/V of request b start
 // at its first logical page; with kv_pool_rows > 0 page ids instead index one head-major page

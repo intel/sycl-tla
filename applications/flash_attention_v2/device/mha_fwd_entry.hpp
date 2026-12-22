@@ -92,7 +92,7 @@ cutlass::Status fmha_fwd_make_operation(Config, FmhaFwdArguments const& args,
       : Schedule::DisableGqaKVPrefetch != 0;
   constexpr bool DisableSplitKVPrefetch = Schedule::DisableGqaKVPrefetch > 0;
 #if INTEL_TARGET_XE35
-  if constexpr (!isVarLen && Config::kKvDequantEnabled && !Schedule::DecodeVarLen) {
+  if constexpr (Config::kKvDequantEnabled && !Schedule::DecodeVarLen) {
     if (fmha_use_kv_dequant<typename Config::Traits::ElementMma, Config::Traits::BlockScale>(args)) {
       int64_t const length = int64_t(args.seq_len_kv_cache) + args.seq_len_kv;
       int const row_alignment = args.page_size > 0 ? args.page_size : Config::kKvTileSize;
@@ -110,6 +110,9 @@ cutlass::Status fmha_fwd_make_operation(Config, FmhaFwdArguments const& args,
           || (args.kv_pool_rows > 0 && args.page_table == nullptr)
           || (args.page_table != nullptr && (args.page_size <= 0 || args.max_pages_per_seq <= 0
               || length > sequence_rows))
+          || (isVarLen && (args.cu_seqlens_kv == nullptr
+              || fmha_is_nhd(args.stride_k, args.num_heads_kv)
+                  != fmha_is_nhd(args.stride_v, args.num_heads_kv)))
           || rows <= 0
           || rows > std::numeric_limits<int>::max() / args.num_heads_kv
               / std::max(args.head_size_qk, args.head_size_vo)
@@ -156,10 +159,12 @@ cutlass::Status fmha_fwd_prepare(FmhaFwdArguments const& args, Select&& select,
                                  std::unique_ptr<FmhaFwdOperation>& operation) {
   return select([&](auto config, auto... schedule) {
     if constexpr (isVarLen && sizeof...(schedule) == 0) {
-      if (fmha_blhd_layout(args)) {
-        using Scheduler = MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>;
-        return fmha_fwd_make_operation<isVarLen, PagedKVOnly, FastExp>(
-            config, args, operation, XeFmhaFwdSchedule<Scheduler, -1, true>{});
+      if constexpr (decltype(config)::Traits::kGqaFusion) {
+        if (fmha_blhd_layout(args)) {
+          using Scheduler = MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>;
+          return fmha_fwd_make_operation<isVarLen, PagedKVOnly, FastExp>(
+              config, args, operation, XeFmhaFwdSchedule<Scheduler, -1, true>{});
+        }
       }
     }
     return fmha_fwd_make_operation<isVarLen, PagedKVOnly, FastExp>(config, args, operation, schedule...);

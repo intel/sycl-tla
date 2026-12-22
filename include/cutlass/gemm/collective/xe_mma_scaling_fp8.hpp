@@ -390,95 +390,67 @@ public:
     return implementable;
   }
 
-  /// Utilities to transform A (FP8 -> MMA type with optional scaling)
-  template <class EngineIn,
-            class EngineOut,
-            class EngineScales,
-            class EngineZeros,
-            class LayoutIn,
-            class LayoutOut,
-            class LayoutScales,
-            class LayoutZeros>
-  CUTLASS_DEVICE typename std::enable_if_t<sizeof_bits_v<typename EngineIn::value_type> >= 8>
-  transform_A(
-    Tensor<EngineIn, LayoutIn> const& in,
-    Tensor<EngineOut, LayoutOut>& out,
-    Tensor<EngineScales, LayoutScales>& tCrS_input,
-    Tensor<EngineZeros, LayoutZeros>& tCrZ_input
-  ) {
-    static_assert(is_rmem<EngineIn>::value, "Input tensor for A conversion must come from registers");
-    static_assert(size_v<LayoutIn> == cosize_v<LayoutIn>);
-    static_assert(size_v<LayoutOut> == cosize_v<LayoutOut>);
-
-    using DstType = typename EngineOut::value_type;
-
-    // Decode A's bits with A's FP8 flavor (independent of B's flavor).
-    convert_FP8_to_FP16<ElementA>(in, out);
-
-    if constexpr (IsATransformed && ModeHasScalesA) {
-      static constexpr auto M = decltype(size<1>(in))::value;
-      static constexpr auto K = decltype(size(in))::value / 8 / M;
-      CUTLASS_PRAGMA_NO_UNROLL
-      for (int i = 0; i < 16; ++i) {
+  /// Apply A scales on the MMA-layout fragment tCrA (V, MMA_M, MMA_K), after reorder.
+  /// Row of value (v, mi) inside the subgroup tile: mi * AtomM + (LayoutA_TV(lane, v) % AtomM).
+  /// The scale of row r is held by lane r % SubgroupSize at fragment index r / SubgroupSize.
+  template <class TensorA, class TensorScale>
+  CUTLASS_DEVICE void
+  scale_A(TensorA& tCrA, TensorScale const& tCrS_input, int lane) {
+    using DstType = typename TensorA::value_type;
+    if constexpr (is_tensorwise_scaleA) {
+      auto scale = static_cast<DstType>(tCrS_input(0));
+      CUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < cute::size(tCrA.layout()); ++i) {
+        tCrA(i) *= scale;
+      }
+    } else {
+      using LayoutA_TV = typename TiledMma::Atom::LayoutA_TV;
+      constexpr int AtomM = cute::get<0>(typename TiledMma::AtomShape_MNK{});
+      static_assert(SubgroupSize % AtomM == 0, "An MMA atom must not span two scale lanes groups");
+      CUTLASS_PRAGMA_UNROLL
+      for (int mi = 0; mi < cute::size<1>(tCrA.layout()); ++mi) {
         CUTLASS_PRAGMA_UNROLL
-        for (int m = 0; m < M / 2; ++m) {
-          auto scale = static_cast<DstType>(shfl_sync(0xFFFFFFFF, tCrS_input(m), i));
-          DstType zero{};
-          if constexpr (ModeHasScalesZeroA) {
-            zero = static_cast<DstType>(shfl_sync(0xFFFFFFFF, tCrZ_input(m), i));
-          }
+        for (int v = 0; v < cute::size<0>(tCrA.layout()); ++v) {
+          const int row = mi * AtomM + LayoutA_TV{}(lane, v) % AtomM;
+          auto scale = static_cast<DstType>(
+              shfl_sync(0xFFFFFFFF, tCrS_input(mi * AtomM / SubgroupSize), row % SubgroupSize));
           CUTLASS_PRAGMA_UNROLL
-          for (int k = 0; k < K; k++) {
-            if constexpr (ModeHasScalesZeroA) {
-              out(_, _, k)[m * 16 + i] -= zero;
-            }
-            out(_, _, k)[m * 16 + i] *= scale;
+          for (int ki = 0; ki < cute::size<2>(tCrA.layout()); ++ki) {
+            tCrA(v, mi, ki) *= scale;
           }
         }
       }
     }
   }
 
-  /// Utilities to transform B (FP8 -> MMA type with optional scaling)
-  template <class EngineIn,
-            class EngineOut,
-            class EngineScales,
-            class EngineZeros,
-            class LayoutIn,
-            class LayoutOut,
-            class LayoutScales,
-            class LayoutZeros>
-  CUTLASS_DEVICE typename std::enable_if_t<sizeof_bits_v<typename EngineIn::value_type> >= 8>
-  transform_B(
-    Tensor<EngineIn, LayoutIn> const& in,
-    Tensor<EngineOut, LayoutOut>& out,
-    Tensor<EngineScales, LayoutScales>& tCrS_input,
-    Tensor<EngineZeros, LayoutZeros>& tCrZ_input
-  ) {
-    static_assert(is_rmem<EngineIn>::value, "Input tensor for B conversion must come from registers");
-    static_assert(size_v<LayoutIn> == cosize_v<LayoutIn>);
-    static_assert(size_v<LayoutOut> == cosize_v<LayoutOut>);
-
-    using DstType = typename EngineOut::value_type;
-
-    // Decode B's bits with B's FP8 flavor (independent of A's flavor).
-    convert_FP8_to_FP16<ElementB>(in, out);
-
-    if constexpr (IsBTransformed && ModeHasScalesB) {
-      static constexpr auto N = decltype(size<1>(in))::value;
+  /// Apply B scales on the MMA-layout fragment tCrB (V, MMA_N, MMA_K), after reorder.
+  /// Column of value (v, ni) inside the subgroup tile: ni * AtomN + (LayoutB_TV(lane, v) % AtomN).
+  /// The scale of column c is held by lane c % SubgroupSize at fragment index c / SubgroupSize.
+  template <class TensorB, class TensorScale>
+  CUTLASS_DEVICE void
+  scale_B(TensorB& tCrB, TensorScale const& tCrS_input, int lane) {
+    using DstType = typename TensorB::value_type;
+    if constexpr (is_tensorwise_scaleB) {
+      auto scale = static_cast<DstType>(tCrS_input(0));
       CUTLASS_PRAGMA_UNROLL
-      for (int n = 0; n < N; ++n) {
-        DstType zero{};
-        if constexpr (ModeHasScalesZeroB) {
-          zero = static_cast<DstType>(tCrZ_input(n));
-        }
-        auto scale = static_cast<DstType>(tCrS_input(n));
+      for (int i = 0; i < cute::size(tCrB.layout()); ++i) {
+        tCrB(i) *= scale;
+      }
+    } else {
+      using LayoutB_TV = typename TiledMma::Atom::LayoutB_TV;
+      constexpr int AtomN = cute::get<1>(typename TiledMma::AtomShape_MNK{});
+      static_assert(SubgroupSize % AtomN == 0, "An MMA atom must not span two scale lanes groups");
+      CUTLASS_PRAGMA_UNROLL
+      for (int ni = 0; ni < cute::size<1>(tCrB.layout()); ++ni) {
         CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < decltype(size(in))::value / N; ++i) {
-          if constexpr (ModeHasScalesZeroB){
-            out(_, n, _)[i] -= zero;
+        for (int v = 0; v < cute::size<0>(tCrB.layout()); ++v) {
+          const int col = ni * AtomN + LayoutB_TV{}(lane, v) % AtomN;
+          auto scale = static_cast<DstType>(
+              shfl_sync(0xFFFFFFFF, tCrS_input(ni * AtomN / SubgroupSize), col % SubgroupSize));
+          CUTLASS_PRAGMA_UNROLL
+          for (int ki = 0; ki < cute::size<2>(tCrB.layout()); ++ki) {
+            tCrB(v, ni, ki) *= scale;
           }
-          out(_, n, _)[i] *= scale;
         }
       }
     }
@@ -569,13 +541,7 @@ public:
     using FragZeroBLayout = Layout<Shape<Int<zeroB_traits_size>, Int<zeroB_traits_num>, _1>>;
     Tensor fragment_zeroB_input = make_tensor<NonVoidElementZeroB>(FragZeroBLayout{});
 
-    // Quant fragments: same layout as copy fragments, element type uint8_t for FP8
-    Tensor quantA_frag = make_tensor<uint8_t>(tArA.layout());
-    Tensor quantB_frag = make_tensor<uint8_t>(tBrB.layout());
-
-    // MMA fragments with MMA element type, using copy-domain layout
-    Tensor mma_A = make_tensor<ElementMMA>(tArA.layout());
-    Tensor mma_B = make_tensor<ElementMMA>(tBrB.layout());
+    const int lane = thread_idx % SubgroupSize;
 
     Tensor copy_tCrSA = thr_copy_scaleA.retile_D(fragment_scaleA_input);
     Tensor copy_tCrSB = thr_copy_scaleB.retile_D(fragment_scaleB_input);
@@ -622,8 +588,8 @@ public:
       barrier_arrive(barrier_scope);
 
       // Copy gmem to rmem
-      copy(copy_a, tAgA(_,_,_,k_tile), quantA_frag);
-      copy(copy_b, tBgB(_,_,_,k_tile), quantB_frag);
+      copy(copy_a, tAgA(_,_,_,k_tile), tArA);
+      copy(copy_b, tBgB(_,_,_,k_tile), tBrB);
 
       if constexpr(ModeHasScalesA){
         if constexpr (is_tensorwise_scaleA) {
@@ -631,8 +597,8 @@ public:
           // Loaded once at start; safe to repeat each iter (compiler hoists if k_reload_factor==1).
           NonVoidElementScaleA sval = mainloop.ptr_SA_tw[0];
           CUTLASS_PRAGMA_UNROLL
-          for (int i = 0; i < cute::size(copy_tCrSA); ++i) {
-            copy_tCrSA(i) = sval;
+          for (int i = 0; i < cute::size(fragment_scaleA_input); ++i) {
+            fragment_scaleA_input(i) = sval;
           }
         } else {
           copy(mainloop.tiled_copy_scaleA, copy_iter_sA(_, _, _, k_tile / k_reload_factor), copy_tCrSA);
@@ -642,8 +608,8 @@ public:
         if constexpr (is_tensorwise_scaleB) {
           NonVoidElementScaleB sval = mainloop.ptr_SB_tw[0];
           CUTLASS_PRAGMA_UNROLL
-          for (int i = 0; i < cute::size(copy_tCrSB); ++i) {
-            copy_tCrSB(i) = sval;
+          for (int i = 0; i < cute::size(fragment_scaleB_input); ++i) {
+            fragment_scaleB_input(i) = sval;
           }
         } else {
           copy(mainloop.tiled_copy_scaleB, copy_iter_sB(_, _, _, k_tile / k_reload_factor), copy_tCrSB);
@@ -662,16 +628,17 @@ public:
         prefetch(prefetch_b, pBgB(_,_,_,prefetch_k));
       }
 
-      // Transform FP8 -> FP16/BF16 with scaling
-      transform_A(quantA_frag, mma_A, fragment_scaleA_input, fragment_zeroA_input);
-      transform_B(quantB_frag, mma_B, fragment_scaleB_input, fragment_zeroB_input);
+      // Reorder from copy layout to MMA layout, converting FP8 -> MMA type
+      reorder(tArA, tCrA);
+      reorder(tBrB, tCrB);
 
-      // Reorder from copy layout to MMA layout
-      auto sg_mma_A = make_subgroup_tensor(mma_A, tArA.tv_layout());
-      reorder(sg_mma_A, tCrA);
-
-      auto sg_mma_B = make_subgroup_tensor(mma_B, tBrB.tv_layout());
-      reorder(sg_mma_B, tCrB);
+      // Apply scales on the MMA layout
+      if constexpr (ModeHasScalesA) {
+        scale_A(tCrA, fragment_scaleA_input, lane);
+      }
+      if constexpr (ModeHasScalesB) {
+        scale_B(tCrB, fragment_scaleB_input, lane);
+      }
 
       cute::gemm(tiled_mma, tCrA, tCrB, accum);
       barrier_wait(barrier_scope);

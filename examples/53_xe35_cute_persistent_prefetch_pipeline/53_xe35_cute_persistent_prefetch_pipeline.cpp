@@ -728,7 +728,12 @@ struct Runner {
     auto Q = compat::get_default_queue();
 
     auto launch = [&]() {
+      // Deprecated parallel_for(range, props, kernel). A functor with get(properties_tag) replaces it but changes
+      // how kernel arguments are passed, so switch only after a strict performance comparison.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
       auto event = Q.parallel_for(
+#pragma GCC diagnostic pop
         sycl::nd_range<3>(global_range, local_range),
         kernel_props,
         [=](auto) {

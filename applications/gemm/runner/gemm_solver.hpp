@@ -33,10 +33,14 @@
     \brief Host-side tile selection ("solver") for the 00_gemm benchmarks.
 
     A config-file line that names a *gemm type* instead of a fully-qualified config gets its tile
-    from the cost-model solver of `gemm_tile_solver.hpp` (bf16, fp16, fp32, tf32, fp8, MX fp8,
-    MX fp4), which chooses among the tiles the binary carries. There is no table of shapes. For a
-    type the solver does not cover, or with the solver disabled, a designated per-type default tile
-    is used.
+    from a built-in tile solver over the tiles the binary carries (built_in_tile_solver() below, for
+    the twelve dense types; the TileSolver interface is gemm_tile_solve.hpp). By default the hybrid:
+    the learned model of `gemm_tile_nn.hpp` scores every compiled tile and the cost-model solver of
+    `gemm_tile_solver.hpp` names its own pick; the learned model's pick runs unless it predicts the
+    cost model's pick within kCostModelMargin of its own or N is narrow and its pick mostly padding
+    (kNarrowNMaxN), and the cost model picks alone for a problem or tile the learned model was not
+    trained on. There is no table of shapes. For a type neither covers, or with the
+    tile selector off, a designated per-type default tile is used.
 
     It lets a config-file line name a *gemm type* instead of a fully-qualified
     config, so one line covers every shape:
@@ -54,9 +58,10 @@
     Deliberately free of device code and of any CUTLASS/SYCL dependency: it only
     reasons about names and integers, so it costs nothing to compile.
 
-    A type's default tile is the row its tile list (`gemm_tile_list.hpp`) marks IS_DEFAULT; the solver
-    uses it when the cost model does not choose (it is disabled, or the type is not one of the twelve
-    it covers). There is no table of shapes or of tiles in this file.
+    A type's default tile is the row its tile list (`gemm_tile_list.hpp`) marks IS_DEFAULT; it is
+    used when the built-in solver does not choose (the selector is off, or the type is not one of the
+    twelve).
+    There is no table of shapes or of tiles in this file.
 */
 
 #pragma once
@@ -64,6 +69,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <mutex>
 #include <set>
@@ -71,6 +77,9 @@
 #include <string>
 #include <vector>
 
+#include "gemm_launch_options.hpp"
+#include "gemm_tile_nn.hpp"
+#include "gemm_tile_solve.hpp"
 #include "gemm_tile_solver.hpp"
 
 namespace cutlass::benchmark {
@@ -170,22 +179,205 @@ inline int find_kernel(std::vector<Entry> const &candidates, Match match) {
   return -1;
 }
 
-// False when CUTLASS_GEMM_DISABLE_TILE_SOLVER is set to anything but "0" (read once), and on a
-// device build that is not CRI: the model coefficients (gemm_tile_rules.hpp) describe the Xe3p
-// kernel only. The test is the one cutlass/cutlass.h uses to normalize SYCL_INTEL_TARGET (35 = CRI,
-// 20 = anything else), made on __SYCL_TARGET_INTEL_GPU_CRI__ itself so it does not depend on whether
-// cutlass.h was included first. A TU without SYCL_INTEL_TARGET keeps the solver on; the CMake build
-// defines it for every target, so the host-only gemm_tile_solver_tool #undefs it itself.
-inline bool tile_solver_enabled() {
+/// True on a build for a device the built-in solvers were fitted for. Both models are fitted on CRI
+/// only, so on a non-CRI build every choice of solver, the process default and a per-call one
+/// alike, resolves to kOff (resolve_tile_solver()), and the tile selector hook is off
+/// (gemm_tile_selector.hpp). The test is the one cutlass/cutlass.h uses to normalize
+/// SYCL_INTEL_TARGET, made on __SYCL_TARGET_INTEL_GPU_CRI__ itself so it does not depend on whether
+/// cutlass.h was included first. A TU without SYCL_INTEL_TARGET (host tests, host tools) keeps the
+/// solvers on.
+inline constexpr bool kTileSolverTarget =
 #if defined(SYCL_INTEL_TARGET) && !__SYCL_TARGET_INTEL_GPU_CRI__
-  return false;
+    false;
 #else
-  static const bool enabled = [] {
-    char const *v = std::getenv("CUTLASS_GEMM_DISABLE_TILE_SOLVER");
-    return v == nullptr || std::string(v) == "0";
-  }();
-  return enabled;
+    true;
 #endif
+
+/// What a value of CUTLASS_GEMM_TILE_SELECTOR or of 00_gemm's --tile_solver= names: the built-in
+/// solver, and whether the value is not a known keyword (the solver is then kHybrid).
+struct TileSolverSetting {
+  apps::gemm::GemmTileSolver solver = apps::gemm::GemmTileSolver::kHybrid;
+  bool invalid = false;
+};
+
+/// The environment variable naming the process default solver, and the
+/// keywords it and --tile_solver= take, for messages.
+inline constexpr char const *kTileSelectorEnv = "CUTLASS_GEMM_TILE_SELECTOR";
+inline constexpr char const *kTileSolverKeywords = "hybrid|model|cost-model|off";
+
+/// The one parser of those values (the variable, TileSelectorSettings::from_env() and 00_gemm's
+/// --tile_solver= all use it):
+///   unset (null) or "hybrid"             kHybrid
+///   "model"                              kLearnedModel
+///   "cost-model"                         kCostModel
+///   "off" / "0" / "none" / ""            kOff: each type's default tile
+///   anything else                        invalid, kHybrid
+inline TileSolverSetting parse_tile_solver(char const *v) {
+  using apps::gemm::GemmTileSolver;
+  if (v == nullptr || std::strcmp(v, "hybrid") == 0) {
+    return {GemmTileSolver::kHybrid, false};
+  }
+  if (v[0] == '\0' || std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0 ||
+      std::strcmp(v, "none") == 0) {
+    return {GemmTileSolver::kOff, false};
+  }
+  if (std::strcmp(v, "model") == 0) {
+    return {GemmTileSolver::kLearnedModel, false};
+  }
+  if (std::strcmp(v, "cost-model") == 0) {
+    return {GemmTileSolver::kCostModel, false};
+  }
+  return {GemmTileSolver::kHybrid, true};
+}
+
+/// CUTLASS_GEMM_DISABLE_TILE_SOLVER is a deprecated alias of CUTLASS_GEMM_TILE_SELECTOR=off: set to
+/// anything but "0", with CUTLASS_GEMM_TILE_SELECTOR unset, it turns the solvers off; with
+/// CUTLASS_GEMM_TILE_SELECTOR set, that wins. Either way one warning names the replacement.
+/// Returns true when it turns the solvers off.
+inline bool legacy_disable_means_off(char const *legacy, char const *selector) {
+  return legacy != nullptr && std::strcmp(legacy, "0") != 0 && selector == nullptr;
+}
+
+inline bool legacy_disable_tile_solver() {
+  static bool const off = [] {
+    char const *legacy = std::getenv("CUTLASS_GEMM_DISABLE_TILE_SOLVER");
+    if (legacy == nullptr || std::strcmp(legacy, "0") == 0) {
+      return false;
+    }
+    char const *selector = std::getenv(kTileSelectorEnv);
+    bool const selector_set = selector != nullptr;
+    std::fprintf(stderr,
+                 "[xe-gemm] WARNING: CUTLASS_GEMM_DISABLE_TILE_SOLVER is replaced by %s (%s); %s %s%s.\n",
+                 kTileSelectorEnv, kTileSolverKeywords,
+                 selector_set ? "ignored," : "taken as", kTileSelectorEnv,
+                 selector_set ? " is set" : "=off (each type's default tile)");
+    return legacy_disable_means_off(legacy, selector);
+  }();
+  return off;
+}
+
+/// The process default (CUTLASS_GEMM_TILE_SELECTOR, read once; see legacy_disable_tile_solver()).
+/// kOff on a non-CRI build (kTileSolverTarget).
+inline apps::gemm::GemmTileSolver environment_tile_solver() {
+  if constexpr (!kTileSolverTarget) {
+    return apps::gemm::GemmTileSolver::kOff;
+  } else {
+    static const apps::gemm::GemmTileSolver solver =
+        legacy_disable_tile_solver()
+            ? apps::gemm::GemmTileSolver::kOff
+            : parse_tile_solver(std::getenv(kTileSelectorEnv)).solver;
+    return solver;
+  }
+}
+
+/// `choice` with kDefault replaced by the process default. kOff for every choice on a
+/// non-CRI build (kTileSolverTarget): a per-call choice does not bring back models fitted for
+/// another device.
+inline apps::gemm::GemmTileSolver resolve_tile_solver(apps::gemm::GemmTileSolver choice) {
+  if constexpr (!kTileSolverTarget) return apps::gemm::GemmTileSolver::kOff;
+  return choice == apps::gemm::GemmTileSolver::kDefault ? environment_tile_solver() : choice;
+}
+
+/// How close (relative) the learned model must predict the cost model's pick to its own pick for
+/// the cost model's pick to run (kHybrid). Chosen on the held-out sets
+/// (tools/gemm_tile_selector/evaluate.py): no other margin, or gate on M, the tile size or the cost
+/// model's own margin, beat the learned model alone on them.
+inline constexpr double kCostModelMargin = 0.01;
+
+/// The solver behind `choice` (kDefault resolved), or null for kOff.
+///   kCostModel     CostModelTileSolver (gemm_tile_solver.hpp)
+///   kLearnedModel  LearnedTileSolver (gemm_tile_nn.hpp)
+///   kHybrid        RouteBySupport(NarrowNGate(DeferWithinMargin(learned, cost, 1 %), cost, N <= 64,
+///                  WG_N >= 4 N), check = learned, fallback = cost): the learned model's pick unless it
+///                  predicts the cost model's within 1 %, or the problem is narrow-N and that pick's
+///                  tile is at least 4x wider than N; the cost model alone for a problem or candidate
+///                  tile the learned model was not trained on (a new feature or tile reaches the cost
+///                  model first).
+/// The default is kHybrid: it is the best of the rules on the held-out sweeps, level with the
+/// learned model on hardware, and it is the policy that lets a new feature or tile run before the
+/// learned model has seen it.
+/// NarrowNGate's thresholds below: a problem with N <= kNarrowNMaxN whose pick is at least
+/// kNarrowNWidthFactor times wider than N (WG_N >= 4 N: three quarters or more of each work-group's
+/// columns are padding) runs the cost model's pick instead. The cost model times that padding
+/// (its partial-N term); the learned model saw few such narrow-N shapes and sometimes picks a wide,
+/// mostly empty tile there. It only acts inside its condition, and patches missing training data:
+/// the gain on hardware, the training-row share and when to re-check it after a retrain are in
+/// gemm_tile_nn.md ("Retraining and updating the weights" -> "NarrowNGate").
+inline constexpr int kNarrowNMaxN = 64;
+inline constexpr int kNarrowNWidthFactor = 4;
+
+inline apps::gemm::TileSolver const *built_in_tile_solver(apps::gemm::GemmTileSolver choice) {
+  using namespace apps::gemm;
+  static CostModelTileSolver const cost;
+  static LearnedTileSolver const learned;
+  // The reasons are static strings (TilePick::reason), built once from the constants.
+  static std::string const defer_why = "the learned model predicts the cost model's pick within " +
+                                       std::to_string(int(kCostModelMargin * 100 + 0.5)) + " %";
+  static std::string const narrow_why = "narrow N: the learned model's tile is at least " +
+                                        std::to_string(kNarrowNWidthFactor) + "x wider than N";
+  static DeferWithinMargin const defer("hybrid", learned, cost, kCostModelMargin, defer_why.c_str());
+  static NarrowNGate const narrow(defer, cost, kNarrowNMaxN, kNarrowNWidthFactor, narrow_why.c_str());
+  static RouteBySupport const hybrid(narrow, learned, cost);
+  switch (resolve_tile_solver(choice)) {
+  case GemmTileSolver::kCostModel: return &cost;
+  case GemmTileSolver::kLearnedModel: return &learned;
+  case GemmTileSolver::kHybrid: return &hybrid;
+  default: return nullptr;
+  }
+}
+
+/// Printable name of `choice` (resolved): "hybrid", "model", "cost-model", "off".
+inline char const *tile_solver_name(apps::gemm::GemmTileSolver choice) {
+  using apps::gemm::GemmTileSolver;
+  switch (resolve_tile_solver(choice)) {
+  case GemmTileSolver::kHybrid: return "hybrid";
+  case GemmTileSolver::kLearnedModel: return "model";
+  case GemmTileSolver::kCostModel: return "cost-model";
+  default: return "off";
+  }
+}
+
+/// built_in_tile_solver(choice) for the tile selector hook (gemm_tile_selector.hpp): returns 0 with
+/// the pick in `*chosen_index`, 2 on a bad call, else kTileSelectDeclined. Declines outside the
+/// solver's fitted device and batch (TileSolver::fitted_for()) and where pick_best_solution()
+/// would not ask the solver either (TileSolver::unsupported()), so the launch falls back to
+/// pick_best_solution().
+/// `*source` (if given) names who picked and why.
+inline int
+built_in_select_tile(apps::gemm::TileQuery const *query, apps::gemm::TileCandidate const *tiles,
+                     int n_tiles, int *chosen_index, double *predicted_us,
+                     char const **source = nullptr,
+                     apps::gemm::GemmTileSolver choice = apps::gemm::GemmTileSolver::kDefault) {
+  if (query == nullptr || tiles == nullptr || chosen_index == nullptr) {
+    return 2;
+  }
+  if (query->gemm_type == nullptr) {
+    return 2;
+  }
+  apps::gemm::TileSolver const *solver = built_in_tile_solver(choice);
+  if (solver == nullptr || n_tiles <= 0) {
+    return apps::gemm::kTileSelectDeclined;
+  }
+  apps::gemm::TileProblem problem;
+  problem.gemm_type = query->gemm_type;
+  problem.m = query->m; problem.n = query->n; problem.k = query->k;
+  problem.batch = query->batch;
+  apps::gemm::TileDevice const device = apps::gemm::tile_device_of(*query);
+  if (!solver->fitted_for(problem, device) || solver->unsupported(problem, tiles, n_tiles) != nullptr) {
+    return apps::gemm::kTileSelectDeclined;
+  }
+  apps::gemm::TilePick const pick = solver->solve(problem, tiles, n_tiles, device);
+  if (pick.index < 0) {
+    return apps::gemm::kTileSelectDeclined;
+  }
+  *chosen_index = pick.index;
+  if (predicted_us != nullptr) {
+    *predicted_us = pick.predicted_us;
+  }
+  if (source != nullptr) {
+    *source = pick.reason[0] != '\0' ? pick.reason : pick.solver;
+  }
+  return 0;
 }
 
 // Prints `message` to stderr the first time `key` is seen in the process; a serving loop that hits
@@ -209,42 +401,6 @@ inline tile_solver::Tile solver_tile_of(TileGeom const &g) {
                            uint16_t(g.sg_m), uint16_t(g.sg_n), uint16_t(g.group_size)};
 }
 
-inline TileFilter filter_of(tile_solver::Tile const &t) {
-  TileFilter f;
-  f.wg_m = t.wg_m; f.wg_n = t.wg_n; f.wg_k = t.wg_k;
-  f.sg_m = t.sg_m; f.sg_n = t.sg_n; f.group_size = t.group_size;
-  return f;
-}
-
-// Bit i is set when position i of `dtype`'s tile list is compiled into this binary.
-template <class Entry, class GeomOf>
-inline uint64_t compiled_tile_mask(tile_solver::Dtype dtype, std::vector<Entry> const &candidates, GeomOf geom_of) {
-  tile_solver::DtypeList const list = tile_solver::dtype_list(dtype);
-  uint64_t mask = 0;
-  for (Entry const &e : candidates) {
-    tile_solver::Tile const t = solver_tile_of(geom_of(e));
-    for (int i = 0; i < list.count; ++i) {
-      if (list.tiles[i] == t) {
-        mask |= uint64_t(1) << i;
-      }
-    }
-  }
-  return mask;
-}
-
-// Warns once per type and missing tile (not per shape: the set of keys stays as small as the type's
-// tile list however many distinct M a serving loop sends; the text names the first shape that hit it).
-inline void warn_uncompiled(std::string const &type, tile_solver::Tile const &t, int m, int n, int k, bool next_best) {
-  std::ostringstream tile;
-  tile << t.wg_m << 'x' << t.wg_n << 'x' << t.wg_k << 'x' << t.sg_m << 'x' << t.sg_n << 'g' << t.group_size;
-  std::ostringstream msg;
-  msg << "[gemm-solver] WARNING: tile " << t.wg_m << 'x' << t.wg_n << 'x' << t.wg_k << " (sub-group " << t.sg_m
-      << 'x' << t.sg_n << ") selected for '" << type << "' at " << m << 'x' << n << 'x' << k
-      << " is not compiled into this binary; falling back to "
-      << (next_best ? "the compiled tile the model ranks next" : "the type default") << ".\n";
-  warn_once(type + "|uncompiled|" + tile.str(), msg.str());
-}
-
 // Picks the config to run for `type` at MxNxK out of the configs compiled into
 // this binary. `name_of`/`geom_of` project an entry to its config name and tile
 // geometry, so the caller owns the entry type.
@@ -254,11 +410,11 @@ inline void warn_uncompiled(std::string const &type, tile_solver::Tile const &t,
 // Preference order:
 //   1. an explicit --tile override (any tile dimension named) that matches a compiled config;
 //      one that matches none is ignored, but its --group_size, if any, still applies below,
-//   2. for the twelve types gemm_tile_solver.hpp covers: the tile of the type's list that the
-//      cost model of gemm_tile_solver.hpp predicts lowest-cost on `device` (a --group_size narrows
-//      the list to that group size),
+//   2. for the twelve dense types: built_in_tile_solver(solver_choice) above (kHybrid by default;
+//      CUTLASS_GEMM_TILE_SELECTOR or `solver_choice` names another), on the device facts
+//      `device_of()` reports (a --group_size narrows the candidates to that group size),
 //   3. a --group_size (alone, or with a --tile that matched nothing), for a type or a build the
-//      model does not cover: the type's default config if it has that group size, else the
+//      built-in solver does not cover: the type's default config if it has that group size, else the
 //      first config with it (a group size no compiled config has is an error, returns -1),
 //   4. the type's default config (the tile its list marks IS_DEFAULT),
 //   5. the first registered config for the type.
@@ -269,7 +425,8 @@ template <class Entry, class NameOf, class GeomOf, class IsDefaultOf, class Devi
 inline int pick_best_solution(std::vector<Entry> const &candidates, NameOf name_of,
                               GeomOf geom_of, IsDefaultOf is_default_of, std::string const &type, int m, int n,
                               int k, DeviceOf device_of, TileFilter const &filter = TileFilter{},
-                              std::string *reason = nullptr) {
+                              std::string *reason = nullptr,
+                              apps::gemm::GemmTileSolver solver_choice = apps::gemm::GemmTileSolver::kDefault) {
   auto note = [&](const char *why) { if (reason) *reason = why; };
 
   if (candidates.empty()) {
@@ -316,16 +473,31 @@ inline int pick_best_solution(std::vector<Entry> const &candidates, NameOf name_
     }
   }
 
-  // 2. The cost-model solver, for the twelve dense types it covers (gemm_tile_solver.hpp): the
-  //    lowest-cost tile of the type's list, among the compiled configs.
-  //    CUTLASS_GEMM_DISABLE_TILE_SOLVER=1 skips it and keeps the steps below.
-  if (tile_solver_enabled()) {
-    tile_solver::Dtype const dtype = tile_solver::dtype_of_type(type.c_str());
-    tile_solver::Selection sel;
-    tile_solver::DeviceFacts const *device = nullptr;
-    if (dtype != tile_solver::Dtype::kCount) {
-      device = &device_of();
-      if (!device->valid()) {
+  // 2. The built-in solver (built_in_tile_solver(): kHybrid by default, the cost model or the
+  //    learned model alone, or per call), among the compiled tiles, on the device facts
+  //    `device_of()` reports. CUTLASS_GEMM_TILE_SELECTOR=off skips it and keeps the steps below,
+  //    and so does a device that reports no usable XeCore or EU count.
+  if (apps::gemm::TileSolver const *solver = built_in_tile_solver(solver_choice)) {
+    std::vector<apps::gemm::TileCandidate> tiles;
+    std::vector<int> index;  // position in `candidates` of each scored tile
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      TileGeom const g = geom_of(candidates[i]);
+      if (solver_group_size >= 0 && g.group_size != solver_group_size) {
+        continue;
+      }
+      tiles.push_back(
+          apps::gemm::TileCandidate{g.wg_m, g.wg_n, g.wg_k, g.sg_m, g.sg_n, g.group_size, nullptr});
+      index.push_back(int(i));
+    }
+    apps::gemm::TileProblem problem;
+    problem.gemm_type = type.c_str();
+    problem.m = m; problem.n = n; problem.k = k;
+    apps::gemm::TilePick pick;
+    if (!tiles.empty() && solver->unsupported(problem, tiles.data(), int(tiles.size())) == nullptr) {
+      apps::gemm::TileDevice const &device = device_of();
+      if (device.valid()) {
+        pick = solver->solve(problem, tiles.data(), int(tiles.size()), device);
+      } else {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true)) {
           std::cerr << "[gemm-solver] WARNING: the device reports no usable XeCore or EU "
@@ -333,43 +505,16 @@ inline int pick_best_solution(std::vector<Entry> const &candidates, NameOf name_
         }
       }
     }
-    if (device != nullptr && device->valid() &&
-        tile_solver::select_tile_cached(dtype, m, n, k, *device, &sel, solver_group_size)) {
-      TileFilter const solved = filter_of(sel.tile);
-      int chosen = find_kernel(candidates,
-                               [&](Entry const &e) { return solved.matches(geom_of(e)); });
-      if (chosen >= 0) {
-        note("tile solver (cost model)");
-        return chosen;
-      }
-      // The model's pick is not compiled into this binary (a sharded or trimmed build): run the
-      // compiled tile the model ranks next instead, so a missing tile costs a little, not the
-      // whole model. The same select_tile, restricted to the compiled tiles of the list (and to the
-      // requested group size, if one was asked for), and cached like the pick itself.
-      uint64_t const compiled = compiled_tile_mask(dtype, candidates, geom_of);
-      tile_solver::Selection next;
-      bool cached = false;
-      int best = -1;
-      if (tile_solver::select_tile_cached(dtype, m, n, k, *device, &next, solver_group_size, compiled, &cached)) {
-        TileFilter const ranked_next = filter_of(next.tile);
-        best = find_kernel(candidates, [&](Entry const &e) { return ranked_next.matches(geom_of(e)); });
-      }
-      // A cache hit means this shape already went through here: no message to build, no lock to take.
-      if (!cached || best < 0) {
-        warn_uncompiled(type, sel.tile, m, n, k, best >= 0);
-      }
-      if (best >= 0) {
-        note("tile solver (next-best compiled tile)");
-        return best;
-      }
+    if (pick.index >= 0) {
+      note(pick.reason[0] != '\0' ? pick.reason : pick.solver);
+      return index[pick.index];
     }
   }
 
   // 3. --group_size (alone or after a missed --tile), with no tile chosen for it by step 2 (the
-  //    solver is disabled, the type isn't one of the twelve it covers, or its pick wasn't
-  //    compiled). Prefer the type's
+  //    selector is off or the type isn't one of the twelve). Prefer the type's
   //    default tile when its group size matches what was asked -- "the default tile" is what
-  //    CUTLASS_GEMM_DISABLE_TILE_SOLVER=1 --group_size=<the default's> should mean -- and only
+  //    CUTLASS_GEMM_TILE_SELECTOR=off --group_size=<the default's> should mean -- and only
   //    fall back to whichever matching tile registered first when the default's group size
   //    differs (or there is no default).
   if (group_size_only >= 0) {
