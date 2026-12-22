@@ -69,7 +69,19 @@ These also affect ahead-of-time compilation, so export them before building.
 | All examples | `ninja -C build -j 1 test_examples` |
 | Python interface | `CUTLASS_USE_SYCL=1 python test/python/cutlass/gemm/gemm_bf16_pvc.py` (needs a GPU and `dpctl`) |
 
+Install the Python package first with `pip install -e .` from the repository root; it brings the
+dependencies in `pyproject.toml`.
+
 Read the log as well as the exit code: an example prints `Disposition: Passed` when its check passed.
+
+## When changing code
+
+- Keep the change small and limited to the task.
+- Epilogues on Intel GPUs have row-major and column-major layout constraints. Start from an existing
+  Xe epilogue and its test.
+- Which kernels the Python library generates is decided in `python/cutlass_library/generator.py`;
+  architecture numbers are in `python/cutlass_library/arch_constants.py`. Changing either needs a test.
+- Do not add CUDA-only code to SYCL paths.
 
 ## Pull requests
 
