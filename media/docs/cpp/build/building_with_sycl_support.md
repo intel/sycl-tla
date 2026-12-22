@@ -41,6 +41,16 @@ $ CC=icx CXX=icpx cmake .. -G Ninja \
   -DCMAKE_CXX_FLAGS="-ftemplate-backtrace-limit=0 -fdiagnostics-color=always"
 ```
 
+Set `DPCPP_SYCL_TARGET` to the GPU you build for:
+
+| `DPCPP_SYCL_TARGET` | GPU |
+|---|---|
+| `intel_gpu_pvc` | Intel Data Center GPU Max Series |
+| `intel_gpu_bmg_g21` | Intel Arc B580 |
+| `intel_gpu_bmg_g31` | Intel Arc Battlemage (G31) |
+| `bmg` | both Battlemage targets |
+| `intel_gpu_cri` | Xe3p (CI checks that it compiles) |
+
 #### Building with open source nightly release of DPC++
 ```
 # Download the nightly of DPCPP compiler
