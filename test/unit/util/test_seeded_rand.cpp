@@ -29,8 +29,7 @@
  *
  **************************************************************************************************/
 
-// Host reference fills draw from a private std::rand() stream (SeededRand) instead of the
-// locked global one. These tests pin that to the values std::srand(seed) + std::rand() give.
+// Check the seeded reference fills against std::srand(seed) + std::rand().
 
 #include <cstdlib>
 #include <vector>
@@ -54,10 +53,12 @@ double reference_unit(int draw) { return double(draw) / double(RAND_MAX); }
 
 TEST(SeededRand, MatchesStdRandForEverySeed) {
   for (unsigned long long seed : kSeeds) {
-    cutlass::reference::host::detail::SeededRand stream(static_cast<unsigned>(seed));
     std::srand(static_cast<unsigned>(seed));
-    for (int draw = 0; draw < 2000000; ++draw) {
-      ASSERT_EQ(stream(), std::rand()) << "seed " << seed << " draw " << draw;
+    std::vector<int> expected(2000000);
+    for (int &value : expected) value = std::rand();
+    cutlass::reference::host::detail::SeededRand stream(static_cast<unsigned>(seed));
+    for (size_t draw = 0; draw < expected.size(); ++draw) {
+      ASSERT_EQ(stream(), expected[draw]) << "seed " << seed << " draw " << draw;
     }
   }
 }
@@ -88,7 +89,7 @@ TEST(SeededRand, BlockFillRandomUniformMatchesStdRandComplex) {
   }
 }
 
-#if defined(__GLIBC__)  // only glibc's stream has a private position to skip ahead
+#if defined(__GLIBC__)  // glibc has independent streams and fast skipping
 TEST(SeededRand, DiscardLandsWhereDrawingWould) {
   for (unsigned long long seed : kSeeds) {
     for (unsigned long long skip : {0ull, 1ull, 31ull, 34ull, 2047ull, 2048ull, 100003ull, 50000017ull}) {
@@ -102,11 +103,23 @@ TEST(SeededRand, DiscardLandsWhereDrawingWould) {
     }
   }
 }
+#else
+TEST(SeededRand, DiscardLandsWhereDrawingWould) {
+  for (unsigned seed : {0u, 1u, 2019u, ~0u}) {
+    for (uint64_t skip : {0ull, 1ull, 31ull, 2048ull, 65536ull}) {
+      std::srand(seed);
+      for (uint64_t i = 0; i < skip; ++i) std::rand();
+      int expected = std::rand();
+      cutlass::reference::host::detail::SeededRand stream(seed);
+      stream.discard(skip);
+      ASSERT_EQ(stream(), expected) << "seed " << seed << " skip " << skip;
+    }
+  }
+}
 #endif
 
 TEST(SeededRand, LargeFillHoldsTheValuesOfOneStream) {
-  // Above one chunk the fill runs in parallel chunks; every element still holds the value
-  // the single std::srand(seed) + std::rand() stream gives it.
+  // Above one chunk, each element still holds the value the sequential stream gives it.
   for (unsigned long long seed : {2019ull, 2020ull, 4294967297ull}) {
     std::vector<float> filled(3 * 65536 + 7);
     cutlass::reference::host::BlockFillRandomUniform(
@@ -129,9 +142,15 @@ TEST(SeededRand, LargeFillHoldsTheValuesOfOneStream) {
   }
 }
 
-TEST(SeededRand, FillLeavesTheGlobalStreamAlone) {
+TEST(SeededRand, FillMatchesRuntimeStreamPolicy) {
+#if defined(__GLIBC__)
   std::srand(5);
   int const first = std::rand();
+#else
+  std::srand(99);
+  for (int i = 0; i < 100; ++i) std::rand();
+  int const first = std::rand();
+#endif
   std::srand(5);
   std::vector<float> filled(100);
   cutlass::reference::host::BlockFillRandomUniform(filled.data(), filled.size(), 99, 1.0, 0.0);
