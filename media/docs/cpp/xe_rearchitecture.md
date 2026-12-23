@@ -256,6 +256,48 @@ copy(copy_a, tAcA, tArA);
 ```
 
 
+## Immediate-Offset, 1D Block and Predicated Atoms
+
+Device-side atoms for kernels that issue the messages themselves. All require an Xe device and a sub-group of 16 work-items.
+
+### Offset Forms of the Block 2D Loads
+
+`XE_LOAD_2D`, `XE_LOAD_2D_VNNI` and `XE_LOAD_2D_TRANSPOSE` have two call forms:
+
+* `copy(payload, dst)`: the block at the payload's block origin, as `Copy_Traits` issues it. Issued under the execution mask.
+* `copy<X, Y>(payload, dst)`: the block at the static element offset `(X, Y)` from that origin. `X` and `Y` are message immediates, so one payload set up outside a loop addresses many blocks. Issued whatever the execution mask, so the payload must be the same in every work-item. Xe20 or later; on PVC a non-zero offset reads no data.
+
+All three loads take a trailing `XeLoadCachePolicy` template parameter (`kDefault` if omitted). `XE_LOAD_2D_VNNI` and `XE_LOAD_2D_TRANSPOSE` follow `XE_LOAD_2D`; their `kDefault` is unchanged.
+
+### 1D Block Copies
+
+| Atom | Direction | `copy<Offset>` form |
+|---|---|---|
+| `XE_1D_LDSM_BLOCK<S, D>` | SLM to registers | `copy<Offset>(base, dst)` |
+| `XE_1D_STSM_BLOCK<S, D>` | registers to SLM | `copy<Offset>(src, base)` |
+| `XE_1D_LOAD_GLOBAL_BLOCK<S, D, CachePolicy>` | global to registers | `copy<Offset>(base, dst)` |
+| `XE_1D_STORE_GLOBAL_BLOCK<S, D, CachePolicy>` | registers to global | `copy<Offset>(src, base)` |
+
+One copy moves a contiguous block of 32, 64, 128, 256 or 512 bytes per sub-group. The element (`S` for loads, `D` for stores) is 16 or 32 bits; the per-work-item register block `D` (`S` for stores) holds 1, 2, 4 or 8 elements, or 16 for 16-bit elements. The layout is striped: element `v` of work-item `t` is `(&src)[v * 16 + t]`.
+
+* `copy(src, dst)` takes references to the SLM or global block and derives the base itself from the first work-item's reference: `&src` / `&dst` must be the same in every work-item, and the call needs converged control flow.
+* `copy<Offset>(base, ...)` addresses `base + Offset` bytes. `base` is `intel::uniform_slm_address(ptr)` (32-bit) or `intel::uniform_global_address(ptr)` (64-bit): `ptr` in a sub-group-uniform scalar register, taken once and reused across copies to save per-work-item address arithmetic. `ptr` must be the same in every work-item, and the address must be taken, offset and used in converged control flow, with every work-item of the sub-group active.
+* Alignment: `base + Offset` is 16 B aligned on SLM and 8 B aligned on global memory, for every block size (a 512-byte block is two 256-byte messages). The compile-time checks cover the block size and `Offset` (a multiple of the same alignment); the alignment of the runtime base address, in `copy(src, dst)` and `prefetch(src)` too, is the caller's responsibility.
+* The messages are issued for every work-item, whatever the execution mask.
+* `CachePolicy` is `XeLoadCachePolicy` for the load and `XeStoreCachePolicy` for the store; `kDefault` of the load is `.ca.ca.uc` on Xe35. `XE_1D_LOAD_GLOBAL_BLOCK::prefetch(src)` prefetches the block into cache with the atom's policy.
+
+### Load Cache Policies
+
+`XeLoadCachePolicy` adds `kCA_CA_CA` and `kST_CA_CA` to the L1.L2.L3 policies of `XE_LOAD_2D`, `XE_LOAD_2D_VNNI`, `XE_LOAD_2D_TRANSPOSE`, `XE_LOAD` and `XE_1D_LOAD_GLOBAL_BLOCK`: `kCA_CA_CA` caches at every level, L3 included (`.ca.ca.ca`); `kST_CA_CA` is the streaming-L1 variant (`.st.ca.ca`).
+
+### Predicated Store
+
+`XE_STORE<S, D, Policy>` is the per-work-item store. `copy(src, dst, active)` stores in the lanes with `active != 0` and does nothing in the others, with no branch around the message; lanes off in the execution mask also store nothing. It is reached from `copy_if` through `Copy_Traits<XE_STORE<S, D, Policy>>::with(bool)`. The branch-free form supports only `d32x4` and `d32x8` per work-item (`S` of 16 or 32 bytes); for other sizes `with(bool)` does not exist and `copy_if` branches around the store.
+
+### DPAS with Packed A
+
+`XE_DPAS_TT::fma(d, a, b[, c])` accepts `a` as any register vector of the size of the atom's A vector, e.g. packed 32-bit words for bfloat16 data, without a reinterpret.
+
 ## Subgroup Scope and Thread-Local Data
 
 DPAS and block 2D copy atoms are _subgroup_ operations, meaning that all 16 threads of the subgroup collectively execute these operations, and collectively own all input/output data. This "subgroupness" reflects the underlying SIMD nature of Intel GPUs: the 16 "threads" are in reality a single thread of execution in HW.
