@@ -3,24 +3,44 @@
 ## [SYCL*TLA 0.9.5](https://github.com/intel/sycl-tla/releases/tag/v0.9.5) (2026-12-xx)
 ### Enhancements
 - **Support CRI Platform**
-- **Use the latest dpctl release ([#853](https://github.com/intel/sycl-tla/pull/853))**
-- **Update dpctl.program namespace to dpctl.compiler ([#861](https://github.com/intel/sycl-tla/pull/861))**
-- **Allocate BMG CI jobs by memory ([#844](https://github.com/intel/sycl-tla/pull/844))**
-- **Remove duplicate CI jobs and assign build jobs ([#845](https://github.com/intel/sycl-tla/pull/845))**
-- **Increase CI timeout ([#843](https://github.com/intel/sycl-tla/pull/843))**
-- **Fix register spills in XeRowBroadcast/XeColBroadcast ([#815](https://github.com/intel/sycl-tla/pull/815))**
-- **Fix identity fast path double-rounding and add EpilogueTile divisibility guard ([#832](https://github.com/intel/sycl-tla/pull/832))**
+- **Flash Attention (for CRI)**:
+  - Add monolithic vISA prefill kernels ([#b7c327f](https://github.com/intel/sycl-tla/commit/b7c327f7), [#877](https://github.com/intel/sycl-tla/pull/877))
+  - Add unified PD-mixed attention kernel ([#877](https://github.com/intel/sycl-tla/pull/877))
+  - Support `seqused_kv` in varlen decode ([#c9e4908](https://github.com/intel/sycl-tla/commit/c9e4908f))
+  - Optimize decode performance ([#72a197d](https://github.com/intel/sycl-tla/commit/72a197d8), [#9331d39](https://github.com/intel/sycl-tla/commit/9331d39e), [#031b32a](https://github.com/intel/sycl-tla/commit/031b32a6), [#222cf10](https://github.com/intel/sycl-tla/commit/222cf10b), [#59f8f27](https://github.com/intel/sycl-tla/commit/59f8f27a), [#9d47c18](https://github.com/intel/sycl-tla/commit/9d47c18e), [#877](https://github.com/intel/sycl-tla/pull/877))
+  - Align packed BLHD/varlen decode and prefill ([#2cea7b9](https://github.com/intel/sycl-tla/commit/2cea7b92))
+- **GEMM**:
+  - Add learned tile selector for CRI ([#d4a5301](https://github.com/intel/sycl-tla/commit/d4a5301b), [#877](https://github.com/intel/sycl-tla/pull/877))
+  - Tune tile solver for CRI ([#81baf19](https://github.com/intel/sycl-tla/commit/81baf19b))
+  - Support unaligned M/N/K for CRI ([#aa8023a](https://github.com/intel/sycl-tla/commit/aa8023a8))
+  - Fix register spills in XeRowBroadcast/XeColBroadcast ([#815](https://github.com/intel/sycl-tla/pull/815))
+- **CuTe**:
+  - Add `make_tiled_dequantize` and `dequantize` APIs ([#7e92aed](https://github.com/intel/sycl-tla/commit/7e92aed4))
+  - Add block 2D payload updates and FP8-to-FP16 reorder ([#61f5122](https://github.com/intel/sycl-tla/commit/61f5122f))
+  - Add `hreduce16_float_add`/`hreduce16_float_max` overloads ([#877](https://github.com/intel/sycl-tla/pull/877))
+- **Build and CI**:
+  - Enable -Werror by default ([#6d4ad82](https://github.com/intel/sycl-tla/commit/6d4ad828))
+  - Support host verification in examples ([#3223156](https://github.com/intel/sycl-tla/commit/32231568), [#3036fbd](https://github.com/intel/sycl-tla/commit/3036fbd1))
+  - Use the latest dpctl release ([#853](https://github.com/intel/sycl-tla/pull/853))
+  - Update dpctl.program namespace to dpctl.compiler ([#861](https://github.com/intel/sycl-tla/pull/861))
 
 ### Bug Fixes
-- **Fail the benchmark job when benchmarks fail ([#842](https://github.com/intel/sycl-tla/pull/842))**
-- **Fix EVT workflow on Ubuntu 26.04 runner ([#860](https://github.com/intel/sycl-tla/pull/860))**
-- **Fix Python Interface CI: pin dpctl and torch to match the 2025.3 SYCL runtime ([#862](https://github.com/intel/sycl-tla/pull/862))**
-- **Pin pytest for Inductor UTs and fix the dpctl.compiler failure in Python tests ([#863](https://github.com/intel/sycl-tla/pull/863))**
-- **Fix NumericConverter for SYCL device code (float→int32/int8/uint8) ([#817](https://github.com/intel/sycl-tla/pull/817))**
-- **Fix inductor UTs workflow ([#823](https://github.com/intel/sycl-tla/pull/823))**
-- **Fix BMG EVT workflow to run on any BMG runner ([#831](https://github.com/intel/sycl-tla/pull/831))**
-- **Fix bare ushort in host-context templates on Windows ([#835](https://github.com/intel/sycl-tla/pull/835))**
-- **Fix -Werror and g++ host build errors ([#865](https://github.com/intel/sycl-tla/pull/865))**
+- **Flash Attention**:
+  - Fix FP4 decode head offset in CRI FMHA ([#b52f9ec](https://github.com/intel/sycl-tla/commit/b52f9ec5))
+  - Fix decode Q block 2D base alignment ([#fe90a24](https://github.com/intel/sycl-tla/commit/fe90a24b))
+  - Fix int32 overflow in CRI FMHA ([#10f8229](https://github.com/intel/sycl-tla/commit/10f82291))
+  - Fix Q initialization in FMHA example ([#877](https://github.com/intel/sycl-tla/pull/877))
+- **GEMM and Epilogue**:
+  - Fix FP8 scale order in CRI GEMM ([#163b153](https://github.com/intel/sycl-tla/commit/163b1534))
+  - Fix identity fast path double-rounding and add EpilogueTile divisibility guard ([#832](https://github.com/intel/sycl-tla/pull/832))
+  - Fix NumericConverter for SYCL device code (float→int32/int8/uint8) ([#817](https://github.com/intel/sycl-tla/pull/817))
+  - Fix device-agnostic FP32 GEMM compilation with oneAPI ([#871](https://github.com/intel/sycl-tla/pull/871))
+- **CuTe**:
+  - Fix block-2D address truncation on Windows ([#874](https://github.com/intel/sycl-tla/pull/874))
+- **Build**:
+  - Fix bare ushort in host-context templates on Windows ([#835](https://github.com/intel/sycl-tla/pull/835))
+  - Fix `tensor_fill.h` build error on Windows ([#873](https://github.com/intel/sycl-tla/pull/873))
+  - Fix -Werror and g++ host build errors ([#865](https://github.com/intel/sycl-tla/pull/865))
 
 ### Documentation
 - **Clean up NV references, make public repo Intel-first ([#821](https://github.com/intel/sycl-tla/pull/821))**
