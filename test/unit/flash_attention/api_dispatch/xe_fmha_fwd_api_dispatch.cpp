@@ -1183,6 +1183,55 @@ TEST(XE_FMHA_Fwd_Api, d128_bf16_packed_gqa_decode_tiles) {
   EXPECT_EQ(tile(128, 8, 513, 1024), std::make_tuple(16, 128, 16, 64));
 }
 
+TEST(XE_FMHA_Fwd_Api, d128_long_kv_decode_tiles) {
+  // (Q rows, KV columns, output width) distinguishes Q-split, V-split and full-width tiles.
+  auto tile = [](auto config, auto) {
+    using Tiles = typename decltype(config)::TileConfiguration;
+    auto output = cute::get<2>(Tiles{});
+    return std::make_tuple(int(cute::get<0>(output)), decltype(config)::kKvTileSize,
+                           int(cute::get<1>(output)));
+  };
+  FmhaFwdArguments args;
+  args.head_size_qk = args.head_size_vo = 128;
+  args.page_size = 512;
+  args.batch = 4;
+  args.num_heads_kv = 4;
+  args.num_heads_q = 32;
+  args.seq_len_kv = 1;
+  args.seq_len_kv_cache = 16384;
+  args.stride_k = args.stride_v = hnd_stride(4, 512, 128);
+  auto fixed = [&](int q_len) {
+    args.seq_len_qo = q_len;
+    args.stride_q = hnd_stride(32, q_len, 128);
+    return detail::XeFmhaFwdDecodeBase<128>::select<detail::dtype::Bf16>(args, tile);
+  };
+  EXPECT_EQ(fixed(1), std::make_tuple(16, 128, 64));
+  EXPECT_EQ(fixed(4), std::make_tuple(16, 128, 128));
+
+  using Select = detail::XeFmhaFwdDecodeVarlen<128>;
+  using Tensor = detail::dtype::Qfp16KvFp8E4M3MmaFp16;
+  using Block = detail::dtype::Qfp16KvMxFp8E4M3MmaFp16;
+  args.seq_len_qo = 1;
+  auto mixed = [&](int batch, int heads, int group, int length) {
+    args.batch = batch;
+    args.num_heads_kv = heads;
+    args.num_heads_q = heads * group;
+    args.seq_len_kv_cache = length - 1;
+    args.stride_q = nhd_stride(args.num_heads_q, 1, 128);
+    args.stride_k = args.stride_v = nhd_stride(heads, 512, 128);
+    return std::make_pair(Select::select<Tensor>(args, tile), Select::select<Block>(args, tile));
+  };
+  auto const vsplit = std::make_tuple(16, 256, 64);
+  auto const full8 = std::make_tuple(8, 256, 128);
+  auto const full16 = std::make_tuple(16, 256, 128);
+  auto const block8 = std::make_tuple(8, 128, 128);
+  EXPECT_EQ(mixed(2, 8, 8, 16385), std::make_pair(vsplit, block8));
+  EXPECT_EQ(mixed(4, 4, 8, 16385), std::make_pair(full8, block8));
+  EXPECT_EQ(mixed(8, 4, 8, 16384), std::make_pair(std::make_tuple(8, 128, 64), block8));
+  EXPECT_EQ(mixed(8, 4, 8, 16385), std::make_pair(vsplit, block8));
+  EXPECT_EQ(mixed(8, 4, 16, 16385), std::make_pair(full16, full16));
+}
+
 TEST(XE_FMHA_Fwd_Api, d128_nhd_decode_selects_expected_kv_tiles) {
   sycl::queue queue{sycl::property::queue::in_order{}};
   auto kv_tile = [](auto config, auto...) { return decltype(config)::kKvTileSize; };

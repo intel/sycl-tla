@@ -545,12 +545,19 @@ struct XeFmhaFwdDecodeBase<128> {
     const bool blhd_packed = blhd && D::kind != dtype::Kind::Fp4
         && MHA_NAMESPACE::kernel::fmha_blhd_gqa_packable(gqa_group, q_len);
     const bool use_packed_gqa = !blhd || blhd_packed;
-    // When base_units in [8, 32) and total_rows > 8, splitting across Q tiles
+    const int short_q_tiles = cute::ceil_div(32, cute::max(1, base_units));
+    // Two output tiles per KV head can fill the grid without a split-KV reduction.
+    const bool direct_long_kv = dtype::is_bf16<D> && total_kv_len > 16384
+                             && args.page_size >= kv_tile
+                             && args.stride_k.seq == HeadDimSize::value
+                             && args.stride_v.seq == HeadDimSize::value
+                             && 2LL * base_units == saturation_cores;
     const bool lockstep_q_split = use_packed_gqa
                                && base_units >= 8 && base_units < 32
                                && total_rows > 8 && total_rows <= 64
                                && ((dtype::is_bf16<D> && total_rows > 16
-                                    && total_kv_len <= (base_units == 16 ? 16384 : 2048))
+                                    && (total_kv_len <= (base_units == 16 ? 16384 : 2048)
+                                        || (direct_long_kv && short_q_tiles == 2 && total_rows <= 32)))
                                    || (dtype::is_fp8<D> && total_kv_len <= 2048));
     const int q_row_groups = args.batch * args.num_heads_q;
 #if INTEL_TARGET_XE35
@@ -719,7 +726,6 @@ struct XeFmhaFwdDecodeBase<128> {
                                  && q_len <= 16 && total_kv_len <= 512;
     const bool q_split_active = lockstep_q_split
                              || (split_short_cache_q_rows && !fp8_split_underoccupied_short);
-    const int short_q_tiles = cute::ceil_div(32, cute::max(1, base_units));
     const int short_target_rows = cute::max(cute::max(8, q_len), cute::ceil_div(total_rows, short_q_tiles));
     const bool short_q8  = q_split_active && short_target_rows <= 8;
     const bool short_q16 = (q_split_active && short_target_rows > 8 && short_target_rows <= 16)
@@ -833,7 +839,7 @@ struct XeFmhaFwdDecodeBase<128> {
       }
       // fmha-split-label: bf16_v64_rows16
       if (use_packed_gqa && total_rows <= 16
-          && ((base_units >= 16 && base_units < 32 && total_kv_len <= 16384)
+          && ((base_units >= 16 && base_units < 32 && (total_kv_len <= 16384 || direct_long_kv))
               || (base_units >= 128 && total_rows > 8 && total_kv_len > 512 && total_kv_len <= 2048)))
         return FMHA_RUN_GQA_PREFETCH(ShapeQK16KV128, ShapePV16_V64, ShapeOut16_V64, SubgroupLayoutQK16);
       // Long-KV single-token GQA 8/16 on NHD data: the persistent packed-GQA kernel (PR #1949).
