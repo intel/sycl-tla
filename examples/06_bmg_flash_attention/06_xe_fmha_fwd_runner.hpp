@@ -1015,12 +1015,13 @@ struct FmhaFwdExampleRunner {
   // device work stays the kernel under test (the host reference reads them back anyway).
   template <class Element>
   void initialize_attention_input(
-      cutlass::DeviceAllocation<Element>& block, uint64_t seed, bool on_host) {
+      cutlass::DeviceAllocation<Element>& block, uint64_t seed, bool on_host, int fractional_bits = -1) {
     if constexpr (cute::sizeof_bits_v<Element> >= 8) {
+      // 4 fractional bits: values are multiples of 1/16, so few mantissa bits toggle in the MMA.
       if (on_host) {
-        initialize_block_on_host(block, seed, Element(-1), Element(1), -1);
+        initialize_block_on_host(block, seed, Element(-1), Element(1), fractional_bits);
       } else {
-        initialize_block(block, seed, Element(-1), Element(1), -1);
+        initialize_block(block, seed, Element(-1), Element(1), fractional_bits);
       }
     } else {
       // Sub-byte inputs are always generated on the host.
@@ -1217,15 +1218,12 @@ struct FmhaFwdExampleRunner {
     }
 
     bool const init_on_host = options.verify == cutlass::VerifyMode::Host;
+
     // WA: CRI smoke tests reproduced intermittent device loss with fractional Q even when
     // K/V were integer-valued. With integer-valued Q and fractional K/V, we saw no failures,
-    // so change only Q to preserve fractional K/V coverage.
+    // so change only Q with fractional bits 4 to preserve fractional K/V coverage.
     // TODO: Restore fractional Q initialization once the device loss is resolved.
-    if (init_on_host) {
-      initialize_block_on_host(block_Q, seed + 2023);
-    } else {
-      initialize_block(block_Q, seed + 2023);
-    }
+    initialize_attention_input(block_Q, seed + 2023, init_on_host, 4);
     initialize_attention_input(block_K, seed + 2022, init_on_host);
     initialize_attention_input(block_V, seed + 2021, init_on_host);
 
