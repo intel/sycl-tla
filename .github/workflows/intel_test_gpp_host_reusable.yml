@@ -129,6 +129,9 @@ jobs:
       - name: Examples
         shell: bash
         run: |
+          # Link the example binaries in parallel first (CPU-only: AOT device code generation),
+          # then run them serially so only one example uses the GPU at a time.
+          cmake --build . --target cutlass_examples -j ${{ env.BUILD_JOBS }}
           cmake --build . --target test_examples -j 1
 
       - name: Benchmarks
