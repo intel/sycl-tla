@@ -94,6 +94,71 @@ set(TEST_FAST_EXP_PREFILL
 set(TEST_PAGED_WINDOW_DECODE
   "--batch=1 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=16 --seq_len_kv=1"
   "--seq_len_kv_cache=4097 --page_size=256 --verify=1 --warmup=1 --iterations=1")
+# Causal sliding window (--window_left): non-tile-aligned, zero-width, wider-than-sequence, KV prefix with a
+# ragged last page, one query token (decode) and variable-length batches (GQA-fused and persistent decode).
+set(FMHA_WINDOW_ARGS "--is_causal --verify=1 --warmup=1 --iterations=1")
+set(TEST_WINDOW_PREFILL
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1072 --seq_len_kv=1072 --window_left=200"
+  "${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_ZERO_PREFILL
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1072 --seq_len_kv=1072 --window_left=0"
+  "${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_COVERING_PREFILL
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1072 --seq_len_kv=1072 --window_left=5000"
+  "${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_PAGED_PREFILL
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=256 --seq_len_kv=256 --seq_len_kv_cache=3000"
+  "--page_size=64 --window_left=63 ${FMHA_WINDOW_ARGS}")
+# hdim128 sequences this long take the monolithic kernels, which have no window: the window falls back.
+set(TEST_WINDOW_MONO_FALLBACK_PREFILL
+  "--batch=1 --num_heads_q=8 --num_heads_kv=2 --seq_len_qo=4096 --seq_len_kv=4096 --window_left=1500"
+  "${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_DECODE
+  "--batch=1 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=1 --seq_len_kv_cache=4096"
+  "--page_size=64 --window_left=63 ${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_ZERO_DECODE
+  "--batch=1 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=1 --seq_len_kv_cache=4096"
+  "--page_size=64 --window_left=0 ${FMHA_WINDOW_ARGS}")
+# No new KV rows: the last query sits on the last cached key (window 0 keeps just that key).
+set(TEST_WINDOW_NO_NEW_KV_DECODE
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=0 --seq_len_kv_cache=4097"
+  "--page_size=64 --window_left=63 ${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_ZERO_NO_NEW_KV_DECODE
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=0 --seq_len_kv_cache=4097"
+  "--page_size=64 --window_left=0 ${FMHA_WINDOW_ARGS}")
+# More queries than KV rows: the leading query has no position and outputs zeros.
+# seq_len_qo=4 aborts the BMG/PVC hdim256 decode kernels with or without a window, so keep it at 3.
+set(TEST_WINDOW_SHORT_KV_DECODE
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=3 --seq_len_kv=0 --seq_len_kv_cache=2"
+  "--page_size=64 --window_left=1 ${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_NO_NEW_KV_PREFILL
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=128 --seq_len_kv=0 --seq_len_kv_cache=4097"
+  "--page_size=64 --window_left=63 ${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_VARLEN_PREFILL
+  "--varlen --batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=700 --seq_len_kv=700 --seq_len_kv_cache=2500"
+  "--page_size=64 --window_left=200 ${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_VARLEN_DECODE
+  "--varlen --batch=4 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=1 --seq_len_kv_cache=4096"
+  "--page_size=64 --window_left=63 ${FMHA_WINDOW_ARGS}")
+# Many requests: the GQA-fused decode configurations.
+set(TEST_WINDOW_VARLEN_BATCH_DECODE
+  "--varlen --batch=20 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=1 --seq_len_kv_cache=4096"
+  "--page_size=64 --window_left=300 ${FMHA_WINDOW_ARGS}")
+# Sliding window has been verified for bf16 and fp8 e4m3 at these head dimensions.
+set(FMHA_WINDOW_HEAD_DIMS 64 128 256)
+set(FMHA_WINDOW_FORMATS bf16 fp8_e4m3)
+# Block-scaled, fp4, fp8 e5m2 and mixed Q/KV precision formats: paged decode with a ragged cache length
+# and a window that is not a multiple of the KV tile (their scale loading and tail masking differ).
+set(TEST_WINDOW_RAGGED_DECODE
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=1 --seq_len_kv_cache=4097"
+  "--page_size=256 --window_left=63 ${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_RAGGED_VARLEN_DECODE
+  "--varlen --batch=4 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=1 --seq_len_kv_cache=4097"
+  "--page_size=256 --window_left=63 ${FMHA_WINDOW_ARGS}")
+set(FMHA_WINDOW_RAGGED_DECODE_FORMATS
+  mxfp8_e4m3 mxfp8_e5m2 mxfp4_e2m1 fp4_e2m1 fp8_e5m2 qfp16_kvfp8_e4m3_mmafp16
+  qfp16_kvmxfp8_e4m3_mmafp16 qbf16_kvfp8_e4m3_mmabf16 qbf16_kvfp8_e4m3_mmafp8)
+
 set(TEST_VARLEN_DECODE
   "--batch=2 --num_heads_q=8 --num_heads_kv=1 --seq_len_qo=1 --seq_len_kv=1 --seq_len_kv_cache=2048 --verify=1 --warmup=1 --iterations=1 --cache_flush=0 --varlen")
 set(TEST_VARLEN_PAGE_DECODE ${TEST_VARLEN_DECODE} "--page_size=256")
@@ -343,6 +408,21 @@ foreach(HEAD_DIM ${FMHA_FWD_HEAD_DIMS})
     set(VARLEN_PREFILL_TESTS ${FMHA_FWD_VARLEN_PREFILL_TESTS})
     set(VARLEN_DECODE_TESTS ${FMHA_FWD_VARLEN_DECODE_TESTS})
     set(LSE_TESTS ${FMHA_FWD_LSE_TESTS})
+    if(HEAD_DIM IN_LIST FMHA_WINDOW_HEAD_DIMS AND FORMAT IN_LIST FMHA_WINDOW_FORMATS)
+      list(APPEND PREFILL_TESTS TEST_WINDOW_PREFILL TEST_WINDOW_ZERO_PREFILL
+           TEST_WINDOW_COVERING_PREFILL TEST_WINDOW_PAGED_PREFILL TEST_WINDOW_NO_NEW_KV_PREFILL)
+      list(APPEND DECODE_TESTS TEST_WINDOW_DECODE TEST_WINDOW_ZERO_DECODE
+           TEST_WINDOW_NO_NEW_KV_DECODE TEST_WINDOW_ZERO_NO_NEW_KV_DECODE TEST_WINDOW_SHORT_KV_DECODE)
+      list(APPEND VARLEN_PREFILL_TESTS TEST_WINDOW_VARLEN_PREFILL)
+      list(APPEND VARLEN_DECODE_TESTS TEST_WINDOW_VARLEN_DECODE TEST_WINDOW_VARLEN_BATCH_DECODE)
+      if(HEAD_DIM EQUAL 128)
+        list(APPEND PREFILL_TESTS TEST_WINDOW_MONO_FALLBACK_PREFILL)
+      endif()
+    endif()
+    if(HEAD_DIM EQUAL 128 AND FORMAT IN_LIST FMHA_WINDOW_RAGGED_DECODE_FORMATS)
+      list(APPEND DECODE_TESTS TEST_WINDOW_RAGGED_DECODE)
+      list(APPEND VARLEN_DECODE_TESTS TEST_WINDOW_RAGGED_VARLEN_DECODE)
+    endif()
     # BLHD cases that CI runs; the rest need CUTLASS_FMHA_BLHD_FULL_TESTS.
     set(BLHD_CI_TESTS)
     if(HEAD_DIM EQUAL 128 AND FORMAT STREQUAL "fp8_e4m3")

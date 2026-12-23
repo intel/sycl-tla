@@ -71,7 +71,8 @@ inline bool xe35_mono_shape_ok(FmhaFwdArguments const& a) {
   // Single-sequence varlen (batch == 1) resolves exact device lengths in the mono prologue.
   bool const varlen_b1 = (a.batch == 1 && a.cu_seqlens_q != nullptr && a.cu_seqlens_kv != nullptr &&
                           (!a.is_causal || a.seq_len_qo <= a.seq_len_kv));
-  return a.head_size_qk == HeadDim && a.head_size_vo == HeadDim && a.batch > 0 &&
+  // The monolithic kernels have no sliding-window variant.
+  return a.window_left < 0 && a.head_size_qk == HeadDim && a.head_size_vo == HeadDim && a.batch > 0 &&
          a.num_heads_q > 0 && a.num_heads_kv > 0 && a.num_heads_q % a.num_heads_kv == 0 &&
          a.seq_len_qo > 0 && a.seq_len_kv > 0 && a.seq_len_kv_cache >= 0 &&
          (fixed_len || varlen_b1) &&

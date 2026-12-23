@@ -330,7 +330,8 @@ template <class DispatchPolicy_,
           class TiledCopyK_ = void,   // Optional TiledCopy for loading K
           class TiledCopyV_ = void,   // Optional TiledCopy for loading V
           bool BlhdGqa_ = false,
-          bool FastExp_ = false>
+          bool FastExp_ = false,
+          bool LocalMask_ = false>
 struct FMHAFwdMainloop {
   static_assert(cutlass::detail::dependent_false<DispatchPolicy_>, "Could not find a mainloop specialization.");
 };
@@ -343,13 +344,13 @@ template <int Stages, bool AlignedHeadWindow_, bool StreamQ_,
           class TensorQ_, class TensorK_, class TensorV_,
           class TensorScaleQ_, class TensorScaleK_, class TensorScaleV_,
           class TiledCopyQ_, class TiledCopyK_, class TiledCopyV_, bool BlhdGqa_,
-          bool FastExp_>
+          bool FastExp_, bool LocalMask_>
 struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
                        CausalMask_, BlockScale_, F8kvF16mma_,
                        PerTensorScale_, PagedKV_, TiledMMAQK_, TiledMMAPV_, VTiles_,
                        TensorQ_, TensorK_, TensorV_,
                        TensorScaleQ_, TensorScaleK_, TensorScaleV_,
-                       TiledCopyQ_, TiledCopyK_, TiledCopyV_, BlhdGqa_, FastExp_> {
+                       TiledCopyQ_, TiledCopyK_, TiledCopyV_, BlhdGqa_, FastExp_, LocalMask_> {
   //
   // Type Aliases
   //
@@ -469,6 +470,9 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
   using ElementA = typename TiledMMAPV::ValTypeD;
 
   static constexpr bool CausalMask = CausalMask_;
+  // Sliding window on top of the causal mask: Params::window_left KV rows behind each query.
+  static constexpr bool LocalMask = LocalMask_;
+  static_assert(!LocalMask || CausalMask, "LocalMask is a window of the causal mask");
   static constexpr bool PagedKV = PagedKV_;
   static constexpr int kStages = Stages;
 
@@ -589,6 +593,8 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     // Rows of a page pool shared by all sequences (vLLM-style global page ids); 0 keeps per-sequence surfaces.
     int page_pool_rows = 0;
     int64_t max_seq_kv_rows = 0;
+    // Causal sliding window (see FmhaFwdArguments::window_left); -1 is unbounded.
+    int window_left = -1;
   };
 
   // Kernel-facing parameters. The page log2 is computed in the kernel from page_size (see
@@ -599,6 +605,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     int max_pages_per_seq;
     int page_size;
     int page_pool_rows;
+    int window_left;
   };
 
   // SLM data
@@ -617,7 +624,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     constexpr double kLog2e = 1.4426950408889634074;            // log_2(e)
     ElementS val = args.scale * static_cast<ElementS>(kLog2e);
     return Params{val, args.ptr_page_table, args.max_pages_per_seq, args.page_size,
-                  args.page_pool_rows};
+                  args.page_pool_rows, args.window_left};
   }
 
   CUTLASS_HOST_DEVICE static
@@ -2120,7 +2127,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
         // When every packed row shares seq_coord == 0 (seq_len_qo == 1),
         // causal masking reduces to col_idx >= seq_len, which k_rem_mask handles below without fast_div.
         bool causal_covered_by_rem = false;
-        if constexpr ((BLK_Q <= 16 || SG_Q >= 16) && !ShiftQRows) {
+        if constexpr ((BLK_Q <= 16 || SG_Q >= 16) && !ShiftQRows && !LocalMask) {
           causal_covered_by_rem = (gqa_row_pos_mod == 1) && (discard_seq_coord == 0)
               && (seq_len_kv_cache + full_tile_offset + 1 == seq_len);
         }
@@ -2144,6 +2151,8 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
             return q - fast_div(q, gqa_row_pos_mod, inv_pos_mod) * gqa_row_pos_mod;
           };
           int const col_shift = seq_len_kv_cache + full_tile_offset;
+          // Keys further than window_left behind a row are masked.
+          [[maybe_unused]] int const window_span = params.window_left;
           CUTLASS_PRAGMA_UNROLL
           for (int i = 0; i < tSrS.size(); ++i) {
             int row_idx = get<0>(cS_thread(i));
@@ -2160,6 +2169,9 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
                 ? -col_shift - 1
                 : seq_coord - discard_seq_coord;
             bool masked = (col_idx - col_shift) > max_unmasked_col;
+            if constexpr (LocalMask) {
+              masked |= (col_idx - col_shift) < max_unmasked_col - window_span;
+            }
             tSrS(i) = sycl::fmin(tSrS(i), masked ? ElementS(-INFINITY) : ElementS(sycl::nan(0u)));
           }
         }
@@ -2549,6 +2561,8 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
 
     int masked_k0 = total_blk - 1;
     int first_masked_key = seq_len;
+    // First block no row needs the window mask for.
+    [[maybe_unused]] int unmasked_k0 = blk_k0;
     if constexpr (CausalMask) {
       int const sg_row0 = get<0>(blk_qv) * BLK_Q + int(get<1>(thr_mma_qk.thr_vmnk_)) * SG_Q;
       int const min_seq_coord = ShiftQRows
@@ -2560,6 +2574,15 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
       first_masked_key = cute::min(seq_len, cute::max(first_masked_col, 0));
       masked_k0 = group_broadcast(get_sub_group(),
                                   cute::min(masked_k0, cute::max(first_masked_col, 0) / BLK_K), 0);
+      if constexpr (LocalMask) {
+        // Packed GQA rows wrap through the positions, so any of them may be the last.
+        int const max_seq_coord = ShiftQRows
+            ? q_pos_base + sg_row0 + SG_Q - 1
+            : (gqa_row_pos_mod > 0 ? gqa_row_pos_mod - 1 : sg_row0 + SG_Q - 1);
+        int const last_pos = seq_len_kv_cache + full_tile_offset + max_seq_coord - discard_seq_coord;
+        unmasked_k0 = group_broadcast(get_sub_group(),
+                                      cute::ceil_div(cute::max(last_pos - params.window_left, 0), BLK_K), 0);
+      }
     }
     if constexpr (kEffectiveSubgroupBarrier && ATOM_Q == 1 && !BlockScale && !MaskInvalidV) {
       int const rem = first_masked_key - kv_slice_row - SG_K;
@@ -2568,7 +2591,28 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
     }
 
     int K = blk_k0;
-    if constexpr (kCanClampPagedTail) {
+    if constexpr (LocalMask) {
+      // One loop: the masked body runs in the window's first blocks and on the causal diagonal.
+      [[maybe_unused]] int unmasked_limit = masked_k0;
+      if constexpr (kCanClampPagedTail) {
+        unmasked_limit = tail_is_partial
+            ? cute::min(masked_k0, cute::max(total_blk - 1 - Stages, 0))
+            : masked_k0;
+      }
+      for (; K < sg_blk_k1; K++) {
+        if (K < unmasked_k0 || K >= masked_k0) {
+          run_mainloop_body(std::true_type{}, cute::bool_constant<kCanClampPagedTail>{}, K);
+        } else {
+          bool peel = false;
+          if constexpr (kCanClampPagedTail) { peel = K >= unmasked_limit; }
+          if (peel) {
+            run_mainloop_body(std::false_type{}, std::true_type{}, K);
+          } else {
+            run_mainloop_body(std::false_type{}, std::false_type{}, K);
+          }
+        }
+      }
+    } else if constexpr (kCanClampPagedTail) {
       int const unmasked_limit = tail_is_partial
           ? cute::min(masked_k0, cute::max(total_blk - 1 - Stages, 0))
           : masked_k0;

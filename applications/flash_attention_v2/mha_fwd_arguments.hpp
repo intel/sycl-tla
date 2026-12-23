@@ -82,6 +82,11 @@ struct FmhaFwdArguments {
   int head_size_vo = 0;
 
   bool is_causal = false;
+  // Sliding window of a causal call: a query sees itself and the window_left KV rows before it.
+  // -1 is unbounded. A window needs is_causal; the kernels apply it only through the causal mask.
+  // The last query sits on the last KV row, whose key it sees. Without new KV rows (seq_len_kv == 0,
+  // e.g. the caller appended the current token to the cache first) that is the last cached row.
+  int window_left = -1;
   float softmax_scale = 1.f;
 
   // Opt-in Schraudolph exponent-field approximation for the fp8 softmax P producer.

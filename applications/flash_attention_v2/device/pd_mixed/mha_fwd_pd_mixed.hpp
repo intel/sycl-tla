@@ -662,6 +662,10 @@ inline cutlass::Status fmha_fwd_pd_mixed_prepare_typed(
     FmhaFwdPdMixedArguments args,
     std::unique_ptr<FmhaFwdPdMixedOperation>& operation) {
   args.prefill.queue = fmha_pd_mixed_queue(args);
+  if (args.prefill.window_left >= 0 || args.decode.window_left >= 0) {
+    return fmha_pd_mixed_reject(args, "PD-mixed FMHA has no sliding-window variant",
+                                cutlass::Status::kErrorNotSupported);
+  }
   std::string reason;
   cutlass::Status status = fmha_fwd_pd_mixed_validate_typed<HeadDim, ElementQKV>(args, reason);
   if (status != cutlass::Status::kSuccess) {

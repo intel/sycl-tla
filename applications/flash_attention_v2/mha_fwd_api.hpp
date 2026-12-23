@@ -91,7 +91,7 @@ template <int HeadDim> int xe_fmha_fwd_prefill_varlen(FmhaFwdArguments const& ar
 // checked against it rather than read as NHD or HND, so the Q sequence stride, unused for one
 // query row, may take any value (e.g. num_heads_q * head_dim for a [batch, 1, heads, dim] view).
 // The single query token of a request attends to its whole KV sequence, so args.is_causal does
-// not change the result.
+// not change the result; args.window_left (a sliding window) still does.
 template <int HeadDim> int xe_fmha_fwd_decode_base(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_decode_mxfp(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_decode_mixed_precision(FmhaFwdArguments const& args);
