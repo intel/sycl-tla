@@ -74,6 +74,35 @@ cutlass_test_unit_add_executable(
   cutlass_test_unit_cute_intel_xe_named_barrier_slm_ordering
   xe_named_barrier_slm_ordering.cpp
 )
+# The atoms below have one executable each, so each device image holds only its own kernels.
+# Their Xe35-only cases (L1.L2.L3 cache policies) are compiled for Xe35 only.
+cutlass_test_unit_add_executable(
+  cutlass_test_unit_cute_intel_xe_slm_block_copy
+  xe_slm_block_copy.cpp
+)
+cutlass_test_unit_add_executable(
+  cutlass_test_unit_cute_intel_xe_1d_global_block_copy
+  xe_1d_global_block_copy.cpp
+)
+cutlass_test_unit_add_executable(
+  cutlass_test_unit_cute_intel_xe_1d_global_copy_layout
+  xe_1d_global_copy_layout.cpp
+)
+# Immediate (X, Y) block offsets read no data on PVC.
+if(NOT SYCL_TARGET_INTEL_GPU_PVC)
+  cutlass_test_unit_add_executable(
+    cutlass_test_unit_cute_intel_xe_load_2d_offset
+    xe_load_2d_offset.cpp
+  )
+endif()
+cutlass_test_unit_add_executable(
+  cutlass_test_unit_cute_intel_xe_predicated_store
+  xe_predicated_store.cpp
+)
+cutlass_test_unit_add_executable(
+  cutlass_test_unit_cute_intel_xe_dpas_packed_a
+  xe_dpas_packed_a.cpp
+)
 if(SYCL_TARGET_INTEL_GPU_CRI)
   # Keep the cache-policy variants in a separate device image and preserve the
   # existing Xe copy kernels. Changing the large shared image's kernel shape
@@ -110,10 +139,6 @@ if(SYCL_TARGET_INTEL_GPU_CRI)
   cutlass_test_unit_add_executable(
     cutlass_test_unit_cute_intel_xe_copy_at_coordinate
     xe_copy_at_coordinate.cpp
-  )
-  cutlass_test_unit_add_executable(
-    cutlass_test_unit_cute_intel_xe_slm_block_copy
-    xe_slm_block_copy.cpp
   )
 endif()
 else()

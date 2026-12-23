@@ -48,12 +48,7 @@
 
 namespace cute {
 
-#define CUTE_XE_LOAD_ASM(SUFFIX)                                            \
-  asm volatile ("lsc_load.ugm" SUFFIX " (M1, 16) %0:d32x%2 flat[%1]:a64"        \
-                : "=rw"(dv) : "rw"(addr), "P"(N))
-#define CUTE_XE_STORE_ASM(SUFFIX)                                           \
-  asm volatile ("lsc_store.ugm" SUFFIX " (M1, 16) flat[%1]:a64 %0:d32x%2"       \
-                :: "rw"(sv), "rw"(addr), "P"(N))
+#include <cute/arch/copy_xe_message_macros.hpp>
 
 template <class S, class D = S, XeLoadCachePolicy CachePolicy = XeLoadCachePolicy::kDefault>
 struct XE_LOAD {
@@ -68,21 +63,7 @@ struct XE_LOAD {
 #if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
     const uint64_t addr = reinterpret_cast<uint64_t>(&src);
     intel::vector_t<uint32_t, N> dv;
-    if constexpr (CachePolicy == XeLoadCachePolicy::kDefault) {
-      CUTE_XE_LOAD_ASM("");
-    } else if constexpr (CachePolicy == XeLoadCachePolicy::kCA_CA_UC) {
-      CUTE_XE_LOAD_ASM(".ca.ca.uc");
-    } else if constexpr (CachePolicy == XeLoadCachePolicy::kCA_UC_UC) {
-      CUTE_XE_LOAD_ASM(".ca.uc.uc");
-    } else if constexpr (CachePolicy == XeLoadCachePolicy::kUC_CA_UC) {
-      CUTE_XE_LOAD_ASM(".uc.ca.uc");
-    } else if constexpr (CachePolicy == XeLoadCachePolicy::kUC_UC_UC) {
-      CUTE_XE_LOAD_ASM(".uc.uc.uc");
-    } else if constexpr (CachePolicy == XeLoadCachePolicy::kST_CA_UC) {
-      CUTE_XE_LOAD_ASM(".st.ca.uc");
-    } else {
-      CUTE_XE_LOAD_ASM(".st.uc.uc");
-    }
+    CUTE_XE_LOAD_CACHE_DISPATCH(CachePolicy, "", CUTE_XE_LANE_LOAD_MESSAGE, dv, addr, N)
     dst = *reinterpret_cast<D const*>(&dv);
 #else
     CUTE_INVALID_CONTROL_PATH("XE_LOAD needs an Xe device");
@@ -103,45 +84,29 @@ struct XE_STORE {
 #if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
     const uint64_t addr = reinterpret_cast<uint64_t>(&dst);
     const auto sv = *reinterpret_cast<intel::vector_t<uint32_t, N> const*>(&src);
-    if constexpr (CachePolicy == XeStoreCachePolicy::kDefault) {
-      CUTE_XE_STORE_ASM("");
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kUC_UC_UC) {
-      CUTE_XE_STORE_ASM(".uc.uc.uc");
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kUC_UC_WB) {
-      CUTE_XE_STORE_ASM(".uc.uc.wb");
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kUC_WB_UC) {
-      CUTE_XE_STORE_ASM(".uc.wb.uc");
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kUC_WB_WB) {
-      CUTE_XE_STORE_ASM(".uc.wb.wb");
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kWT_UC_UC) {
-      CUTE_XE_STORE_ASM(".wt.uc.uc");
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kWT_UC_WB) {
-      CUTE_XE_STORE_ASM(".wt.uc.wb");
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kWT_WB_UC) {
-      CUTE_XE_STORE_ASM(".wt.wb.uc");
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kWT_WB_WB) {
-      CUTE_XE_STORE_ASM(".wt.wb.wb");
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kWB_UC_UC) {
-      CUTE_XE_STORE_ASM(".wb.uc.uc");
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kWB_UC_WB) {
-      CUTE_XE_STORE_ASM(".wb.uc.wb");
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kWB_WB_UC) {
-      CUTE_XE_STORE_ASM(".wb.wb.uc");
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kST_UC_UC) {
-      CUTE_XE_STORE_ASM(".st.uc.uc");
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kST_UC_WB) {
-      CUTE_XE_STORE_ASM(".st.uc.wb");
-    } else {
-      CUTE_XE_STORE_ASM(".st.wb.uc");
-    }
+    CUTE_XE_STORE_CACHE_DISPATCH(CachePolicy, CUTE_XE_LANE_STORE_MESSAGE, sv, addr, N)
+#else
+    CUTE_INVALID_CONTROL_PATH("XE_STORE needs an Xe device");
+#endif
+  }
+
+  // Predicated store: the active lanes of the current control flow with `active` != 0 store, the
+  // others do nothing, with no branch around the message. Per-lane d32x4 or d32x8 only. Reached
+  // from copy_if through Copy_Traits<XE_STORE>::with(bool).
+  CUTE_DEVICE static void
+  copy(S const& src, D& dst, int active) {
+    static_assert(N == 4 || N == 8, "predicated store: d32x4 or d32x8 per lane");
+#if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
+    const uint64_t addr = reinterpret_cast<uint64_t>(&dst);
+    const auto sv = *reinterpret_cast<intel::vector_t<uint32_t, N> const*>(&src);
+    CUTE_XE_STORE_CACHE_DISPATCH(CachePolicy, CUTE_XE_LANE_STORE_IF_MESSAGE, sv, addr, active, N)
 #else
     CUTE_INVALID_CONTROL_PATH("XE_STORE needs an Xe device");
 #endif
   }
 };
 
-#undef CUTE_XE_LOAD_ASM
-#undef CUTE_XE_STORE_ASM
+#include <cute/arch/copy_xe_message_macros_undef.hpp>
 
 /* One-thread atoms, like UniversalCopy: each work-item copies one S. */
 template <class S, class D, XeLoadCachePolicy P>
@@ -153,11 +118,40 @@ struct Copy_Traits<XE_LOAD<S, D, P>> {
 };
 
 template <class S, class D, XeStoreCachePolicy P>
+struct Copy_Traits<XE_STORE<S, D, P>, bool>;
+
+template <class S, class D, XeStoreCachePolicy P>
 struct Copy_Traits<XE_STORE<S, D, P>> {
   using ThrID = Layout<_1>;
   using SrcLayout = Layout<Shape<_1, Int<sizeof_bits<S>::value>>>;
   using DstLayout = Layout<Shape<_1, Int<sizeof_bits<D>::value>>>;
   using RefLayout = SrcLayout;
+
+  // The store predicated by `pred`, with no branch around it (XE_STORE::copy(src, dst, active)).
+  // copy_if takes this form; d32x4 and d32x8 per lane only, other sizes branch around the store.
+  template <int N_ = XE_STORE<S, D, P>::N, class = enable_if_t<N_ == 4 || N_ == 8>>
+  CUTE_HOST_DEVICE constexpr Copy_Traits<XE_STORE<S, D, P>, bool>
+  with(bool pred) const {
+    return {pred};
+  }
+};
+
+// XE_STORE with a predicate: the store of the work-items whose `pred` is false does nothing.
+template <class S, class D, XeStoreCachePolicy P>
+struct Copy_Traits<XE_STORE<S, D, P>, bool> : Copy_Traits<XE_STORE<S, D, P>> {
+  bool pred = true;
+
+  CUTE_HOST_DEVICE constexpr Copy_Traits(bool pred_) : pred(pred_) {}
+
+  template <class TS, class SLayout, class TD, class DLayout>
+  CUTE_HOST_DEVICE friend constexpr void
+  copy_unpack(Copy_Traits const& traits, Tensor<TS, SLayout> const& src, Tensor<TD, DLayout>& dst) {
+    Tensor rS = recast<S>(src);
+    Tensor rD = recast<D>(dst);
+    CUTE_STATIC_ASSERT_V(size(rS) == Int<1>{}, "XE_STORE: src does not vectorize into one S");
+    CUTE_STATIC_ASSERT_V(size(rD) == Int<1>{}, "XE_STORE: dst does not vectorize into one D");
+    XE_STORE<S, D, P>::copy(rS[0], rD[0], traits.pred ? 1 : 0);
+  }
 };
 
 }  // namespace cute
