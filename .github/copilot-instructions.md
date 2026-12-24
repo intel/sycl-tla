@@ -1,167 +1,93 @@
-# Copilot Coding Agent Onboarding — SYCL*TLA
+# SYCL*TLA: build, test and review instructions
 
-Purpose
--------
-This file is a short, focused onboarding guide so a coding agent (Copilot coding agent) can make correct, CI-safe changes to the SYCL*TLA repository without long exploratory searches. Keep edits conservative: prefer small, well-tested changes and follow the PR checklist described below.
+SYCL*TLA is a header-only C++ template library for GEMM and attention kernels on Intel GPUs, forked
+from NVIDIA CUTLASS. Trust these steps first, and search the repository only when they are missing
+something or fail.
 
-Top-level constraints (read first)
----------------------------------
-- **Intel copyright headers**: Many files carry dual NVIDIA/Intel copyright headers. Do not remove or alter copyright headers on modified files.
-- **Intel Xe APIs**: The codebase uses new Intel "Xe" APIs (Xe12 for PVC, Xe20 for BMG) and Intel oneAPI toolchain conventions; prefer SYCL-compatible code and avoid adding CUDA-only code paths without explicit gating.
-- **CI Requirements**: Changes must build and pass CI workflows in `.github/workflows/*` (notably `intel_test.yml`, `intel_test_gpp_host.yml`, `sycl_python_test.yml`).
-- **Test Coverage**: Check for test coverage before making changes. C++ tests are in `test/unit/`, Python tests in `test/python/`.
-- **PR Descriptions**: Must include: what changed, why, local build/test steps performed, and expected CI/benchmark impact (see PR templates in `.github/PULL_REQUEST_TEMPLATE/`).
+## When reviewing a pull request
 
-Quick actions to always run locally before creating a PR
-------------------------------------------------------
-1. **ALWAYS source Intel environment first** (required for builds that target Intel compilers; if not available, CMake configure will still catch syntax errors but linking will fail):
+- Report bugs with the file, the line and the input that breaks. Skip style preferences, restating
+  what the code does, and requests for comments on self-explanatory code.
+- Check that loops over split or cached ranges start and end at the variable they are meant to use,
+  not at 0 or the full length.
+- Layout, tile shape and element type must come from template parameters, not from constants.
+- `#if` on `SYCL_INTEL_TARGET` needs `cutlass/cutlass.h` included before it; without it the value is
+  always 1. After it, the value is 35 for Xe3p and 20 for every other Intel target.
+- `defined(__SYCL_TARGET_INTEL_GPU_CRI__)` is true for every target, because the compiler defines the
+  macro as 0 elsewhere. Test the value instead.
+- `long` is 32 bits on Windows. Addresses and byte offsets need a 64-bit type.
+- A kernel change that needs more registers (wider tile, more accumulators) needs a check for spills.
+- A performance claim needs before and after numbers in the pull request description.
+- New names: types `CamelCase`, functions and variables `snake_case`, macros `CUTLASS_` / `CUTE_`.
+  No "fast" or "optimized" in a name.
+
+## Build
+
+Needs Linux, CMake 3.22 or newer, Ninja, and the oneAPI DPC++ compiler (or an open source DPC++ nightly).
 
 ```bash
 source /opt/intel/oneapi/setvars.sh
-export CXX=icpx
-export CC=icx
-```
-
-2. **ALWAYS create a clean build directory** and configure for SYCL:
-
-```bash
-rm -rf build && mkdir build && cd build
-cmake .. -G Ninja \
+cmake -S . -B build -G Ninja \
+  -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
   -DCUTLASS_ENABLE_SYCL=ON \
   -DDPCPP_SYCL_TARGET=intel_gpu_bmg_g21 \
   -DCUTLASS_SYCL_RUNNING_CI=ON
-ninja
+ninja -C build 00_bmg_gemm
 ```
 
-**Critical Notes:**
-- `-DDPCPP_SYCL_TARGET` must match your hardware: `intel_gpu_bmg_g21` for BMG (Arc B580), `intel_gpu_pvc` for PVC (Data Center Max). This affects intrinsic availability.
-- Build time: ~10-20 minutes for full build on 8-core machine.
-- If Intel oneAPI is not installed, CMake configure will still catch syntax errors but linking and target-specific checks will fail.
-- **NEVER commit without running a full build locally first**.
+| `DPCPP_SYCL_TARGET` | GPU | Pull request CI |
+|---|---|---|
+| `intel_gpu_pvc` | Data Center GPU Max | builds and runs |
+| `intel_gpu_bmg_g21` | Arc B580 | builds and runs |
+| `intel_gpu_bmg_g31` | Arc Battlemage G31 | not covered |
+| `intel_gpu_cri` | Xe3p | compiles `00_bmg_gemm` only, nothing runs |
 
-Build / Test / Lint summary
----------------------------
-- **Bootstrap**: No special bootstrap required. Python dependencies in `pyproject.toml` (`networkx`, `numpy`, `pydot`, `scipy`, `treelib`, `ml_dtypes`) are needed for Python tests. Install with `pip install -e .` in project root.
-- **Build**: Use CMake 3.22+ and Ninja (see commands above). **ALWAYS** run from clean build directory to avoid stale state.
-- **C++ Unit Tests**: After build, run `cmake --build . --target test_unit` (runs all unit tests in `test/unit/`).
-- **C++ Examples**: `cmake --build . --target test_examples` (builds and validates examples in `examples/`).
-- **Python Tests**: 
-  ```bash
-  cd python
-  python3 -m pytest -q
-  ```
-  CI runs specific test like `test/python/cutlass/gemm/gemm_bf16_pvc.py`. **ALWAYS** set `export CUTLASS_USE_SYCL=1` before running Python tests.
-- **Linting**: No automated linter. Follow existing code style and ensure `-Werror` flag passes (set in CI).
+- Build one target, not everything: a full build is slow and needs a lot of memory per job. Lower
+  `-j` if the compiler is killed.
+- Use one build directory per target, and delete it after switching compiler or target.
+- Warnings are errors in Intel SYCL builds (`CUTLASS_SYCL_WERROR=ON`).
 
-**Environment Variables Required for Runtime:**
+## Test
+
+Running needs an Intel GPU that matches the target. Set what CI sets:
+
 ```bash
 export ONEAPI_DEVICE_SELECTOR=level_zero:gpu
 export IGC_ExtraOCLOptions="-cl-intel-256-GRF-per-thread"
 export SYCL_PROGRAM_COMPILE_OPTIONS="-ze-opt-large-register-file -gline-tables-only"
 export IGC_VectorAliasBBThreshold=100000000000
 ```
-These are set in CI workflows and should be set locally for accurate testing.
 
-Common failure modes & mitigations
----------------------------------
-- **Missing Intel environment**: builds fail at linking or with unknown compilers. Mitigation: Source `/opt/intel/oneapi/setvars.sh` or unset `CXX`/`CC` to use system compilers for syntax-only checks.
-- **Wrong SYCL target**: some intrinsics are target-specific (e.g., 2D block prefetch intrinsics). Match the CI target or use conservative code paths.
-- **Layout constraints in Intel Xe epilogues** (ColumnMajor/RowMajor): prefer to reuse existing epilogue code and tests to avoid violating layout constraints. If making changes, run the affected tests locally.
-- **Missing libraries in LD_LIBRARY_PATH** for runtime: set `LD_LIBRARY_PATH` to include `build/tools/library` when running `python` tests that load `.so` wrappers.
-- **CMake cache issues**: If you see unexpected build behavior, **ALWAYS** delete `build/` completely and reconfigure. Stale CMake cache causes many hard-to-debug issues.
-- **Python import errors**: If Python tests fail with import errors, run `pip install -e .` from project root first.
+These also affect ahead-of-time compilation, so export them before building.
 
-CI and validation pipelines (what will run)
--------------------------------------------
-- See `.github/workflows/` for exact pipelines. Most important:
-  - `intel_test.yml` — primary CI build for Intel targets
-  - `intel_test_gpp_host.yml` — GPP host builds
-  - `sycl_python_test.yml` — Python test workflow
-  - `nvidia_test.yml` / `cuda_test.yml` — CUDA-targeted tests (keep changes SYCL-first unless explicitly modifying CUDA paths)
+| What | Command |
+|---|---|
+| One example | `ninja -C build test_examples_00_bmg_gemm` |
+| CuTe tests for Intel Xe | `ninja -C build test_unit_cute_intel_xe` |
+| GEMM tests | `ninja -C build test_unit_gemm` |
+| All unit tests | `ninja -C build -j 8 test_unit` |
+| All examples | `ninja -C build -j 1 test_examples` |
+| Python interface | `CUTLASS_USE_SYCL=1 python test/python/cutlass/gemm/gemm_bf16_pvc.py` (needs a GPU and `dpctl`) |
 
-How the agent should validate its changes
------------------------------------------
-1. Run a local CMake configure and build (fast smoke test):
+Install the Python package first with `pip install -e .` from the repository root; it brings the
+dependencies in `pyproject.toml`.
 
-```bash
-rm -rf build && mkdir build && cd build
-cmake .. -G Ninja -DCUTLASS_ENABLE_SYCL=ON -DDPCPP_SYCL_TARGET=intel_gpu_bmg_g21 -DCUTLASS_SYCL_RUNNING_CI=ON
-ninja -k 0
-```
+Read the log as well as the exit code: an example prints `Disposition: Passed` when its check passed.
 
-2. Run the Python test subset that touches modified components (or all Python tests if the change is cross-cutting):
+If a build or test fails, look at the table "If something fails" in `CONTRIBUTING.md` first.
 
-```bash
-cd python
-python3 -m pytest -q
-```
+## When changing code
 
-3. For C++ kernel changes, run unit tests: `cmake --build . --target test_unit -j 8`
+- Keep the change small and limited to the task.
+- Epilogues on Intel GPUs have row-major and column-major layout constraints. Start from an existing
+  Xe epilogue and its test.
+- Which kernels the Python library generates is decided in `python/cutlass_library/generator.py`;
+  architecture numbers are in `python/cutlass_library/arch_constants.py`. Changing either needs a test.
+- Do not add CUDA-only code to SYCL paths.
 
-4. For examples changes, run: `cmake --build . --target test_examples -j 1`
---------------------------------------------------
-- Short summary of change and the files modified.
-- Build steps executed locally (CMake + Ninja commands, environment variables set).
-- Tests run and their results (include pytest subset names and pass/fail counts).
-- If the change affects performance or kernel selection, include expected performance impact and a short benchmark (size and results).
-- State whether the Intel oneAPI environment was required to fully validate the change.
+## Pull requests
 
-Project layout (quick map)
---------------------------
-- Root files: `CMakeLists.txt`, `README.md`, `CHANGELOG-SYCL.md`, `SYCL.cmake`, `pyproject.toml`
-- Major directories:
-  - `include/` — core headers and kernel templates
-  - `python/` — Python wrapper, generator, tests
-  - `examples/` — usage examples, e.g., `11_xe20_cutlass_library`
-  - `test/` — C++ tests and validation kernels
-  - `tools/` — build/test utilities
-  - `media/` — documentation and architecture notes (search `media/docs/cpp/xe_rearchitecture.md`, `media/docs/python/xe_cutlass_library.md`)
-
-Files the agent should inspect when making changes
---------------------------------------------------
-- `python/cutlass_library/generator.py` — kernel generation and filtering logic
-- `python/cutlass_library/arch_constants.py` — architecture detection and constants
-- `include/cutlass/gemm/kernel/*` — GEMM kernel implementations
-- `.github/workflows/*` — CI steps; ensure changes don't break these workflows
-
-Search tips
------------
-- Use `grep -R "HACK\|TODO\|WORKAROUND\|FIXME"` to find fragile areas.
-- Search for `intel` and `Xe` keywords to find Intel-specific code paths.
-
-Testing coverage
-----------------
-- The repo contains Python tests in `python/` and C++ tests under `test/`.
-- Before assuming full coverage, run the test suite locally and include failing tests in your PR notes.
-
-Special rules for changes
--------------------------
-- Keep changes minimal and well-scoped. If modifying kernel selection or architecture constants, include tests or fallbacks.
-- Preserve Intel copyright headers.
-- Avoid introducing CUDA-only code paths in SYCL code.
-
-When to run a wider search
---------------------------
-Trust these instructions first. Only perform a broad code search if:
-- The instructions are clearly missing information for the requested change, or
-- A test or build step fails unexpectedly after following these steps.
-
-Where to look for help
-----------------------
-- `README.md` and `media/docs/*` for architecture details
-- `.github/workflows/` for CI expectations
-- Open issues and PR templates in `.github/ISSUE_TEMPLATE` and `.github/PULL_REQUEST_TEMPLATE`
-
-Short checklist before opening a PR
------------------------------------
-- [ ] Build configured and compiled locally (or syntax-checked if environment unavailable)
-- [ ] Relevant tests run locally and passed
-- [ ] PR description includes steps and validation results
-- [ ] No removal of Intel copyright headers
-
-If anything here proves inaccurate
-----------------------------------
-Run the minimal searches you need, then update this file with the corrected steps so future agents benefit.
-
----
-This file is intentionally short (<= 2 pages). For deeper onboarding, consult `README.md`, `media/docs/*`, and the workflows in `.github/workflows/`.
+- Target `main`. CI: `intel_test.yml` (PVC and BMG), `intel_build_cri.yml`, `intel_test_gpp_host.yml`
+  (g++-13 host compiler) and `sycl_python_test.yml`. `nvidia_test.yml` and `cuda_test.yml` do not run on `main`.
+- Titles start with tags, for example `[Xe] [CuTe] Fix truncated block-2D addresses on Windows`.
+- Fill in `.github/PULL_REQUEST_TEMPLATE.md`: what changed, why, which targets were built, which were run.
