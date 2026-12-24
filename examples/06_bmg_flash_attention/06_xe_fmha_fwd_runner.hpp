@@ -466,7 +466,7 @@ struct FmhaFwdExampleRunner {
   // selects, at runtime, whether the QK^T/PV reference
   // GEMMs run on the host (CPU, via cutlass::reference::host::GemmComplex) or on the device
   // (via cutlass::reference::device::GemmComplex).
-  bool compute_reference(ProblemShapeType shape, bool is_causal, float softmax_scale,
+  bool compute_reference(ProblemShapeType shape, bool is_causal, int window_left, float softmax_scale,
                          bool blhd_layout, bool verify_on_device,
                          cutlass::DeviceAllocation<float>& block_ref_O) {
     if constexpr (isVarLen) {
@@ -845,15 +845,24 @@ struct FmhaFwdExampleRunner {
               block_S.reset();
             }
 
-            auto offset = seq_len_kv == 0 ? 0 : cute::min(seq_len_qo, seq_len_kv);
-            auto discard_seq_coord = seq_len_kv == 0 ? 0 : seq_len_qo - offset;
-            auto full_tile_offset = seq_len_kv - offset;
+            // The last query sits on the last KV row: with a window and no new KV rows, the last
+            // min(seq_len_qo, cache) cached rows play the new ones.
+            int ref_kv = seq_len_kv, ref_cache = seq_len_kv_cache;
+            if (window_left >= 0 && ref_kv == 0) {
+              ref_kv = cute::min(seq_len_qo, ref_cache);
+              ref_cache -= ref_kv;
+            }
+            auto offset = ref_kv == 0 ? 0 : cute::min(seq_len_qo, ref_kv);
+            auto discard_seq_coord = ref_kv == 0 ? 0 : seq_len_qo - offset;
+            auto full_tile_offset = ref_kv - offset;
             if (is_causal) {
-              // apply mask to S
+              // apply mask to S: keys after the query, and with a window the keys more than window_left before it
               for (int row = 0; row < current_q_len; row++) {
                 int global_row = row + q_start; // Use global row index for masking check
-                for (int col = seq_len_kv_cache; col < seq_len_kv_total; col++) {
-                    if ((col - seq_len_kv_cache - full_tile_offset) > (global_row - discard_seq_coord))
+                for (int col = window_left >= 0 ? 0 : seq_len_kv_cache; col < seq_len_kv_total; col++) {
+                    int const key_pos = col - ref_cache - full_tile_offset;
+                    int const query_pos = global_row - discard_seq_coord;
+                    if (key_pos > query_pos || (window_left >= 0 && key_pos < query_pos - window_left))
                       host_S[col + row * seq_len_kv_total] = -INFINITY;
                 }
               }
@@ -962,10 +971,10 @@ struct FmhaFwdExampleRunner {
 
   // Verifies the kernel output against the FP32 reference. The kernel's ElementO output is
   // converted to FP32 (exactly) for the comparison.
-  bool verify(ProblemShapeType shape, bool is_causal, float softmax_scale,
+  bool verify(ProblemShapeType shape, bool is_causal, int window_left, float softmax_scale,
               bool blhd_layout, bool verify_on_device = true) {
     cutlass::DeviceAllocation<float> block_ref_O;
-    if (!compute_reference(shape, is_causal, softmax_scale, blhd_layout, verify_on_device, block_ref_O)) {
+    if (!compute_reference(shape, is_causal, window_left, softmax_scale, blhd_layout, verify_on_device, block_ref_O)) {
       return false;
     }
     // With cache-busting replicas enabled, compare against the replica the last launch wrote to.
@@ -1006,12 +1015,13 @@ struct FmhaFwdExampleRunner {
   // device work stays the kernel under test (the host reference reads them back anyway).
   template <class Element>
   void initialize_attention_input(
-      cutlass::DeviceAllocation<Element>& block, uint64_t seed, bool on_host) {
+      cutlass::DeviceAllocation<Element>& block, uint64_t seed, bool on_host, int fractional_bits = -1) {
     if constexpr (cute::sizeof_bits_v<Element> >= 8) {
+      // 4 fractional bits: values are multiples of 1/16, so few mantissa bits toggle in the MMA.
       if (on_host) {
-        initialize_block_on_host(block, seed, Element(-1), Element(1), -1);
+        initialize_block_on_host(block, seed, Element(-1), Element(1), fractional_bits);
       } else {
-        initialize_block(block, seed, Element(-1), Element(1), -1);
+        initialize_block(block, seed, Element(-1), Element(1), fractional_bits);
       }
     } else {
       // Sub-byte inputs are always generated on the host.
@@ -1208,7 +1218,12 @@ struct FmhaFwdExampleRunner {
     }
 
     bool const init_on_host = options.verify == cutlass::VerifyMode::Host;
-    initialize_attention_input(block_Q, seed + 2023, init_on_host);
+
+    // WA: CRI smoke tests reproduced intermittent device loss with fractional Q even when
+    // K/V were integer-valued. With integer-valued Q and fractional K/V, we saw no failures,
+    // so change only Q with fractional bits 4 to preserve fractional K/V coverage.
+    // TODO: Restore fractional Q initialization once the device loss is resolved.
+    initialize_attention_input(block_Q, seed + 2023, init_on_host, 4);
     initialize_attention_input(block_K, seed + 2022, init_on_host);
     initialize_attention_input(block_V, seed + 2021, init_on_host);
 
@@ -1343,6 +1358,7 @@ struct FmhaFwdExampleRunner {
     args.head_size_vo = options.head_size_vo;
     args.page_size = options.page_size;
     args.is_causal = options.is_causal;
+    args.window_left = options.window_left;
     args.softmax_scale = options.softmax_scale;
     using KvDequant = cutlass::mha::device::FmhaKvDequant;
     args.kv_dequant = options.kv_dequant == "prepass" ? KvDequant::kPrePass
@@ -1526,7 +1542,7 @@ struct FmhaFwdExampleRunner {
         std::cerr << "[ERROR] Verify depends on warmup's calculation results, before set --verify = 1 please make sure --warmup > 0." << std::endl;
         return cutlass::Status::kErrorInternal;
       }
-      bool passed = verify(shape, options.is_causal, options.softmax_scale,
+      bool passed = verify(shape, options.is_causal, options.window_left, options.softmax_scale,
                options.layout == "blhd");
       std::cout << "Disposition: " << (passed ? "Passed" : "Failed") << std::endl;
       if (!passed) {
@@ -1554,7 +1570,7 @@ struct FmhaFwdExampleRunner {
         std::cerr << "[ERROR] --verify=host needs --warmup > 0 or --iterations > 0." << std::endl;
         return cutlass::Status::kErrorInternal;
       }
-      bool passed = verify(shape, options.is_causal, options.softmax_scale,
+      bool passed = verify(shape, options.is_causal, options.window_left, options.softmax_scale,
                options.layout == "blhd", /*verify_on_device=*/false);
       std::cout << "Disposition: " << (passed ? "Passed" : "Failed") << std::endl;
       if (!passed) {
@@ -1962,7 +1978,7 @@ struct SequenceParallelRunner
       compat::memcpy<ElementO>(this->block_O.get(), O_full_host.data(), O_full_host.size());
       compat::wait();
       bool const blhd_layout = options.layout == "blhd";
-      full_passed = this->verify(shape, /*is_causal=*/false, options.softmax_scale, blhd_layout,
+      full_passed = this->verify(shape, /*is_causal=*/false, /*window_left=*/-1, options.softmax_scale, blhd_layout,
                                  verify_on_device);
       std::cout << "Full kernel (LSE) output vs reference        : " << (full_passed ? "Passed" : "Failed") << std::endl;
 
@@ -1984,7 +2000,7 @@ struct SequenceParallelRunner
                partial_lse_host, partial_O_host, combined);
       compat::memcpy<ElementO>(this->block_O.get(), combined.data(), combined.size());
       compat::wait();
-      sp_passed = this->verify(shape, /*is_causal=*/false, options.softmax_scale, blhd_layout,
+      sp_passed = this->verify(shape, /*is_causal=*/false, /*window_left=*/-1, options.softmax_scale, blhd_layout,
                                verify_on_device);
       std::cout << "Sequence-parallel (" << sp_chunks << " chunks) combined vs reference: "
                 << (sp_passed ? "Passed" : "Failed") << std::endl;

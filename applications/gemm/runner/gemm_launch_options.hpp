@@ -37,9 +37,15 @@
 
 #pragma once
 
+#include <climits>
 #include <cstddef>
 
 namespace cutlass::apps::gemm {
+
+/// `GemmLaunchOptions::log2_swizzle`'s default: "the launcher resolves it" (from the tile solver's
+/// own pick), distinct from an explicit 0 ("force the plain row-by-row launch order"). Out of the
+/// `[-kMaxLog2Swizzle, kMaxLog2Swizzle]` range any real order uses, so it can never collide with one.
+inline constexpr int kLog2SwizzleAuto = INT_MIN;
 
 /// Pins the solver to one workgroup/subgroup tile instead of letting it pick. A negative
 /// field means "don't care". Left at all-`-1` (inactive), `gemm_launch()` picks the tile
@@ -115,6 +121,14 @@ struct GemmLaunchOptions {
 
   /// Which solver picks the tile when `tile` names none (see GemmTileSolver).
   GemmTileSolver tile_solver = GemmTileSolver::kDefault;
+
+  /// Strip order of the work-groups: `kLog2SwizzleAuto` (default) lets the by-name launcher resolve it
+  /// from the solver's choice (a launch through a compiled configuration type runs the plain order
+  /// then); 0 forces the plain order the grid launches in; s > 0 forces strips of 1 << s M tiles
+  /// walked across N; s < 0 forces strips of 1 << -s N tiles walked down M. A caller forcing a
+  /// nonzero value outside `[-kMaxLog2Swizzle, kMaxLog2Swizzle]` fails the call. A batched
+  /// problem takes the order of a single GEMM of its M x N x K, applied to every batch slice.
+  int log2_swizzle = kLog2SwizzleAuto;
 };
 
 } // namespace cutlass::apps::gemm

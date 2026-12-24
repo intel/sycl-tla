@@ -39,6 +39,8 @@
 #define CUTE_ARCH_COPY_XE_ENABLED
 #endif
 
+#include "cute/arch/copy_xe_message_macros.hpp"
+
 namespace cute {
 
 // Xe 2D copy atoms.
@@ -83,39 +85,18 @@ enum class XeLoadCachePolicy {
   kUC_CA_UC,
   kUC_UC_UC,
   kST_CA_UC,
-  kST_UC_UC
+  kST_UC_UC,
+  kCA_CA_CA,   // cached at every level, L3 included
+  kST_CA_CA
 };
 
-#if (SYCL_INTEL_TARGET == 35)
-#define CUTE_XE_LOAD_2D_DEFAULT_SUFFIX ".ca.ca.uc"
-#else
-#define CUTE_XE_LOAD_2D_DEFAULT_SUFFIX ""
-#endif
-
-#define CUTE_XE_LOAD_2D_ASM_ONE(DV, SUFFIX)                                     \
-  asm volatile (                                                                \
-    "lsc_load_block2d.ugm" SUFFIX " (M1, 1)  %0:d%2.%3x%4x%5nn flat[%1+(0,0)]"  \
-      : "=rw"(DV)                                                               \
-      : "rw.u"(payload), "P"(Bits), "P"(Width/BlockWidth), "P"(BlockWidth), "P"(Height) \
-  )
-
-#define CUTE_XE_LOAD_2D_ASM(DV)                                                 \
-  if constexpr (CachePolicy == XeLoadCachePolicy::kDefault) {                   \
-    CUTE_XE_LOAD_2D_ASM_ONE(DV, CUTE_XE_LOAD_2D_DEFAULT_SUFFIX);                \
-  } else if constexpr (CachePolicy == XeLoadCachePolicy::kCA_CA_UC) {           \
-    CUTE_XE_LOAD_2D_ASM_ONE(DV, ".ca.ca.uc");                                   \
-  } else if constexpr (CachePolicy == XeLoadCachePolicy::kCA_UC_UC) {           \
-    CUTE_XE_LOAD_2D_ASM_ONE(DV, ".ca.uc.uc");                                   \
-  } else if constexpr (CachePolicy == XeLoadCachePolicy::kUC_CA_UC) {           \
-    CUTE_XE_LOAD_2D_ASM_ONE(DV, ".uc.ca.uc");                                   \
-  } else if constexpr (CachePolicy == XeLoadCachePolicy::kUC_UC_UC) {           \
-    CUTE_XE_LOAD_2D_ASM_ONE(DV, ".uc.uc.uc");                                   \
-  } else if constexpr (CachePolicy == XeLoadCachePolicy::kST_CA_UC) {           \
-    CUTE_XE_LOAD_2D_ASM_ONE(DV, ".st.ca.uc");                                   \
-  } else {                                                                      \
-    CUTE_XE_LOAD_2D_ASM_ONE(DV, ".st.uc.uc");                                   \
-  }
-
+// The load ops take one of two call forms, both ending in the same message:
+//   copy(payload, dst)          the block at the payload's block origin, as Copy_Traits issues it;
+//   copy<X, Y>(payload, dst)    the block at the static element offset (X, Y) from that origin.
+// X and Y are message immediates, so a payload set up once (e.g. outside a loop) addresses many
+// blocks with no payload update. The offset form is issued whatever the execution mask: the
+// payload is the same in every work-item and the load must not depend on lane 0 being active.
+// The offset form needs Xe20 or later: on PVC a non-zero immediate offset reads no data.
 template <int Bits, int Height, int Width, int BlockWidth = Width,
           XeLoadCachePolicy CachePolicy = XeLoadCachePolicy::kDefault>
 struct XE_LOAD_2D : XE_Copy_Op_2D_Base<Bits, Height, Width, Width/BlockWidth>
@@ -124,6 +105,34 @@ struct XE_LOAD_2D : XE_Copy_Op_2D_Base<Bits, Height, Width, Width/BlockWidth>
 
   template <typename T>
   CUTE_HOST_DEVICE static void copy(const int *payload, T *dst) {
+    copy_block_<0, 0, false>(payload, dst);
+  }
+
+  template <int X, int Y, typename T>
+  CUTE_HOST_DEVICE static void copy(const int *payload, T *dst) {
+    copy_block_<X, Y, true>(payload, dst);
+  }
+
+  using PREFETCH = XE_PREFETCH_2D<Bits, Height, Width>;
+
+private:
+  template <int X, int Y, bool Unmasked, typename V>
+  CUTE_HOST_DEVICE static void message_(const int *payload, V &dv) {
+#ifdef CUTE_ARCH_COPY_XE_ENABLED
+    if constexpr (Unmasked) {
+      CUTE_XE_LOAD_CACHE_DISPATCH(CachePolicy, CUTE_XE_BLOCK_LOAD_DEFAULT_CACHE, CUTE_XE_LOAD_2D_MESSAGE,
+                                  "M1_NM", "%4.%5x%6x%7nn", dv, payload, X, Y,
+                                  "P"(Bits), "P"(Width/BlockWidth), "P"(BlockWidth), "P"(Height))
+    } else {
+      CUTE_XE_LOAD_CACHE_DISPATCH(CachePolicy, CUTE_XE_BLOCK_LOAD_DEFAULT_CACHE, CUTE_XE_LOAD_2D_MESSAGE,
+                                  "M1", "%4.%5x%6x%7nn", dv, payload, X, Y,
+                                  "P"(Bits), "P"(Width/BlockWidth), "P"(BlockWidth), "P"(Height))
+    }
+#endif
+  }
+
+  template <int X, int Y, bool Unmasked, typename T>
+  CUTE_HOST_DEVICE static void copy_block_(const int *payload, T *dst) {
 #ifdef CUTE_ARCH_COPY_XE_ENABLED
     using namespace intel;
     constexpr auto bits_per_grf = 64 * 8;
@@ -135,10 +144,10 @@ struct XE_LOAD_2D : XE_Copy_Op_2D_Base<Bits, Height, Width, Width/BlockWidth>
                   "Each block must contain a whole number of elements per lane");
     if constexpr (block_bits == aligned_block_bits) {
       auto &dv = *reinterpret_cast<storage_vector_t<T, grf_aligned_bits / sg_size>*>(dst);
-      CUTE_XE_LOAD_2D_ASM(dv)
+      message_<X, Y, Unmasked>(payload, dv);
     } else {
       storage_vector_t<T, grf_aligned_bits / sg_size> dv;
-      CUTE_XE_LOAD_2D_ASM(dv)
+      message_<X, Y, Unmasked>(payload, dv);
       constexpr auto block_elements = block_bits / (sg_size * sizeof_bits_v<StorageType>);
       constexpr auto aligned_block_elements = aligned_block_bits / (sg_size * sizeof_bits_v<StorageType>);
       auto *packed_dst = reinterpret_cast<StorageType *>(dst);
@@ -154,45 +163,56 @@ struct XE_LOAD_2D : XE_Copy_Op_2D_Base<Bits, Height, Width, Width/BlockWidth>
     CUTE_INVALID_CONTROL_PATH("Cannot use Xe block 2D copy atom on non-Xe hardware");
 #endif
   }
-
-  using PREFETCH = XE_PREFETCH_2D<Bits, Height, Width>;
 };
 
-template <int Bits, int Height, int Width, int BlockWidth = Width>
+// Call forms as XE_LOAD_2D.
+template <int Bits, int Height, int Width, int BlockWidth = Width,
+          XeLoadCachePolicy CachePolicy = XeLoadCachePolicy::kDefault>
 struct XE_LOAD_2D_VNNI : XE_Copy_Op_2D_Base<Bits, Height, Width, Width/BlockWidth>
 {
   static_assert(Bits == 8 || Bits == 16, "Unsupported data size");
+  static constexpr XeLoadCachePolicy LoadCachePolicy = CachePolicy;
 
   template <typename T>
   CUTE_HOST_DEVICE static void copy(const int *payload, T *dst) {
+    copy_block_<0, 0, false>(payload, dst);
+  }
+
+  template <int X, int Y, typename T>
+  CUTE_HOST_DEVICE static void copy(const int *payload, T *dst) {
+    copy_block_<X, Y, true>(payload, dst);
+  }
+
+  using PREFETCH = XE_PREFETCH_2D<Bits, Height, Width>;
+
+private:
+  template <int X, int Y, bool Unmasked, typename T>
+  CUTE_HOST_DEVICE static void copy_block_(const int *payload, T *dst) {
 #ifdef CUTE_ARCH_COPY_XE_ENABLED
     using namespace intel;
     auto &dv = *reinterpret_cast<storage_vector_t<T, Width * Height * Bits / sg_size>*>(dst);
-#if (SYCL_INTEL_TARGET == 35)
-    asm volatile (
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1)  %0:d%2.%3x%4x%5nt flat[%1+(0,0)]"
-        : "=rw"(dv)
-        : "rw.u"(payload), "P"(Bits), "P"(Width/BlockWidth), "P"(BlockWidth), "P"(Height)
-    );
-#else
-    asm volatile (
-      "lsc_load_block2d.ugm (M1, 1)  %0:d%2.%3x%4x%5nt flat[%1+(0,0)]"
-        : "=rw"(dv)
-        : "rw.u"(payload), "P"(Bits), "P"(Width/BlockWidth), "P"(BlockWidth), "P"(Height)
-    );
-#endif
+    if constexpr (Unmasked) {
+      CUTE_XE_LOAD_CACHE_DISPATCH(CachePolicy, CUTE_XE_BLOCK_LOAD_DEFAULT_CACHE, CUTE_XE_LOAD_2D_MESSAGE,
+                                  "M1_NM", "%4.%5x%6x%7nt", dv, payload, X, Y,
+                                  "P"(Bits), "P"(Width/BlockWidth), "P"(BlockWidth), "P"(Height))
+    } else {
+      CUTE_XE_LOAD_CACHE_DISPATCH(CachePolicy, CUTE_XE_BLOCK_LOAD_DEFAULT_CACHE, CUTE_XE_LOAD_2D_MESSAGE,
+                                  "M1", "%4.%5x%6x%7nt", dv, payload, X, Y,
+                                  "P"(Bits), "P"(Width/BlockWidth), "P"(BlockWidth), "P"(Height))
+    }
 #else
     CUTE_INVALID_CONTROL_PATH("Cannot use Xe block 2D copy atom on non-Xe hardware");
 #endif
   }
-
-  using PREFETCH = XE_PREFETCH_2D<Bits, Height, Width>;
 };
 
-template <int Bits, int Height, int Width>
+// Call forms as XE_LOAD_2D.
+template <int Bits, int Height, int Width,
+          XeLoadCachePolicy CachePolicy = XeLoadCachePolicy::kDefault>
 struct XE_LOAD_2D_TRANSPOSE : XE_Copy_Op_2D_Base<Bits, Height, Width, 1, true>
 {
   static_assert(Bits == 32 || Bits == 64, "Unsupported data size");
+  static constexpr XeLoadCachePolicy LoadCachePolicy = CachePolicy;
 #if (SYCL_INTEL_TARGET == 35)
   static_assert((Bits == 32 && Width <= 16) || (Bits == 64 && Width <= 8),
                 "Width exceeds hardware limits");
@@ -204,28 +224,35 @@ struct XE_LOAD_2D_TRANSPOSE : XE_Copy_Op_2D_Base<Bits, Height, Width, 1, true>
 
   template <typename T>
   CUTE_HOST_DEVICE static void copy(const int *payload, T *dst) {
+    copy_block_<0, 0, false>(payload, dst);
+  }
+
+  template <int X, int Y, typename T>
+  CUTE_HOST_DEVICE static void copy(const int *payload, T *dst) {
+    copy_block_<X, Y, true>(payload, dst);
+  }
+
+  using PREFETCH = XE_PREFETCH_2D<Bits, Height, Width>;
+
+private:
+  template <int X, int Y, bool Unmasked, typename T>
+  CUTE_HOST_DEVICE static void copy_block_(const int *payload, T *dst) {
 #ifdef CUTE_ARCH_COPY_XE_ENABLED
     using namespace intel;
     auto &dv = *reinterpret_cast<storage_vector_t<T, Width * Height * Bits / sg_size>*>(dst);
-#if (SYCL_INTEL_TARGET == 35)
-    asm volatile (
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1)  %0:d%2.%3x%4tn flat[%1+(0,0)]"
-        : "=rw"(dv)
-        : "rw.u"(payload), "P"(Bits), "P"(Width), "P"(Height)
-    );
-#else
-    asm volatile (
-      "lsc_load_block2d.ugm (M1, 1)  %0:d%2.%3x%4tn flat[%1+(0,0)]"
-        : "=rw"(dv)
-        : "rw.u"(payload), "P"(Bits), "P"(Width), "P"(Height)
-    );
-#endif
+    if constexpr (Unmasked) {
+      CUTE_XE_LOAD_CACHE_DISPATCH(CachePolicy, CUTE_XE_BLOCK_LOAD_DEFAULT_CACHE, CUTE_XE_LOAD_2D_MESSAGE,
+                                  "M1_NM", "%4.%5x%6tn", dv, payload, X, Y,
+                                  "P"(Bits), "P"(Width), "P"(Height))
+    } else {
+      CUTE_XE_LOAD_CACHE_DISPATCH(CachePolicy, CUTE_XE_BLOCK_LOAD_DEFAULT_CACHE, CUTE_XE_LOAD_2D_MESSAGE,
+                                  "M1", "%4.%5x%6tn", dv, payload, X, Y,
+                                  "P"(Bits), "P"(Width), "P"(Height))
+    }
 #else
     CUTE_INVALID_CONTROL_PATH("Cannot use Xe block 2D copy atom on non-Xe hardware");
 #endif
   }
-
-  using PREFETCH = XE_PREFETCH_2D<Bits, Height, Width>;
 };
 
 template <int Bits, int Height, int Width, int>
@@ -305,64 +332,6 @@ constexpr bool is_xe_store_cache_v = is_xe_store_cache<T>::value;
 template <auto>
 constexpr bool dependent_false_v = false;
 
-// One lsc_store_block2d per cache policy. DATA is the stored register operand (asm operand %0).
-#define CUTE_XE_STORE_2D_ASM(CACHE_SUFFIX)                                      \
-  asm (                                                                         \
-    "lsc_store_block2d.ugm" CACHE_SUFFIX                                        \
-    " (M1, 1) flat[%1+(0,0)] %0:d%2.%3x%4nn"                                    \
-      :: "rw"(sv), "rw.u"(payload), "P"(Bits), "P"(Width), "P"(Height)         \
-  )
-
-// SrcBits > Bits: the stored data is the first Width * Height * Bits / 32 dwords of the source
-// register vector `av`, declared as an alias of it.
-#define CUTE_XE_STORE_2D_SRC_ASM(CACHE_SUFFIX)                                  \
-  asm (                                                                         \
-    "{\n"                                                                       \
-    ".decl D_LO v_type=G type=ud num_elts=%5 alias=<%0,0>\n"                    \
-    "lsc_store_block2d.ugm" CACHE_SUFFIX                                        \
-    " (M1, 1) flat[%1+(0,0)] D_LO:d%2.%3x%4nn\n"                                \
-    "}\n"                                                                       \
-      :: "rw"(av), "rw.u"(payload), "P"(Bits), "P"(Width), "P"(Height),        \
-         "P"(Width * Height * Bits / 32)                                        \
-  )
-
-// The cache-policy dispatch, shared by both store sources.
-#define CUTE_XE_STORE_2D_DISPATCH(ASM)                                          \
-    if constexpr (CachePolicy == XeStoreCachePolicy::kDefault) {                \
-      ASM("");                                                                  \
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kUC_UC_UC) {        \
-      ASM(".uc.uc.uc");                                                         \
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kUC_UC_WB) {        \
-      ASM(".uc.uc.wb");                                                         \
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kUC_WB_UC) {        \
-      ASM(".uc.wb.uc");                                                         \
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kUC_WB_WB) {        \
-      ASM(".uc.wb.wb");                                                         \
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kWT_UC_UC) {        \
-      ASM(".wt.uc.uc");                                                         \
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kWT_UC_WB) {        \
-      ASM(".wt.uc.wb");                                                         \
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kWT_WB_UC) {        \
-      ASM(".wt.wb.uc");                                                         \
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kWT_WB_WB) {        \
-      ASM(".wt.wb.wb");                                                         \
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kWB_UC_UC) {        \
-      ASM(".wb.uc.uc");                                                         \
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kWB_UC_WB) {        \
-      ASM(".wb.uc.wb");                                                         \
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kWB_WB_UC) {        \
-      ASM(".wb.wb.uc");                                                         \
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kST_UC_UC) {        \
-      ASM(".st.uc.uc");                                                         \
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kST_UC_WB) {        \
-      ASM(".st.uc.wb");                                                         \
-    } else if constexpr (CachePolicy == XeStoreCachePolicy::kST_WB_UC) {        \
-      ASM(".st.wb.uc");                                                         \
-    } else {                                                                    \
-      static_assert(dependent_false_v<CachePolicy>,                             \
-                    "Unsupported Xe store cache policy");                       \
-    }
-
 // SrcBits: the bits per value of the source register block. SrcBits == Bits stores a register
 // fragment of the stored values; SrcBits > Bits stores the Bits-wide block held in the leading
 // registers of a SrcBits-wide block of the same shape (e.g. a 16-bit block written over the
@@ -384,11 +353,12 @@ struct XE_STORE_2D : XE_Copy_Op_2D_Base<Bits, Height, Width>
     using namespace intel;
     if constexpr (SrcBits == Bits) {
       auto &sv = *reinterpret_cast<const storage_vector_t<T, Width * Height * Bits / sg_size>*>(src);
-      CUTE_XE_STORE_2D_DISPATCH(CUTE_XE_STORE_2D_ASM)
+      CUTE_XE_STORE_CACHE_DISPATCH(CachePolicy, CUTE_XE_STORE_2D_MESSAGE, sv, payload, Bits, Width, Height)
     } else {
       static_assert(sizeof_bits_v<T> == SrcBits, "source registers hold SrcBits-wide values");
       auto &av = *reinterpret_cast<const vector_t<T, Width * Height / sg_size>*>(src);
-      CUTE_XE_STORE_2D_DISPATCH(CUTE_XE_STORE_2D_SRC_ASM)
+      CUTE_XE_STORE_CACHE_DISPATCH(CachePolicy, CUTE_XE_STORE_2D_LEADING_MESSAGE, av, payload, Bits, Width,
+                                   Height, Width * Height * Bits / 32)
     }
 #else
     CUTE_INVALID_CONTROL_PATH("Cannot use Xe block 2D copy atom on non-Xe hardware");
@@ -408,8 +378,6 @@ struct xe_store_with_src_bits<XE_STORE_2D<Bits, Height, Width, P, S0>, SrcBits> 
 template <class StoreOp, int SrcBits>
 using xe_store_with_src_bits_t = typename xe_store_with_src_bits<StoreOp, SrcBits>::type;
 
-#undef CUTE_XE_STORE_2D_ASM
-#undef CUTE_XE_STORE_2D_SRC_ASM
-#undef CUTE_XE_STORE_2D_DISPATCH
+#include "cute/arch/copy_xe_message_macros_undef.hpp"
 
 } // end namespace cute

@@ -63,6 +63,7 @@ cutlass_test_unit_add_executable(
   ${FMHA_DECODE_VARLEN_SOURCES}
   EXTRA_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
 )
+target_compile_definitions(cutlass_test_unit_flash_attention_decode_varlen_xe PRIVATE MHA_FWD_DISABLE_SLIDING_WINDOW=1)
 
 set(FMHA_HEAD_DIM 256)
 set(FMHA_FORMAT bf16)
@@ -75,6 +76,7 @@ cutlass_test_unit_add_executable(
   ${SOURCE}
   EXTRA_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
 )
+target_compile_definitions(cutlass_test_unit_flash_attention_decode_varlen_d256_xe PRIVATE MHA_FWD_DISABLE_SLIDING_WINDOW=1)
 
 set(FMHA_MIXED_SOURCES)
 foreach(ENTRY IN ITEMS
@@ -98,3 +100,4 @@ cutlass_test_unit_add_executable(
   ${FMHA_MIXED_SOURCES}
   EXTRA_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
 )
+target_compile_definitions(cutlass_test_unit_flash_attention_decode_varlen_mixed_xe PRIVATE MHA_FWD_DISABLE_SLIDING_WINDOW=1)

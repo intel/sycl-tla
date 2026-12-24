@@ -91,7 +91,7 @@ template <int HeadDim> int xe_fmha_fwd_prefill_varlen(FmhaFwdArguments const& ar
 // checked against it rather than read as NHD or HND, so the Q sequence stride, unused for one
 // query row, may take any value (e.g. num_heads_q * head_dim for a [batch, 1, heads, dim] view).
 // The single query token of a request attends to its whole KV sequence, so args.is_causal does
-// not change the result.
+// not change the result; args.window_left (a sliding window) still does.
 template <int HeadDim> int xe_fmha_fwd_decode_base(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_decode_mxfp(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_decode_mixed_precision(FmhaFwdArguments const& args);
@@ -99,5 +99,12 @@ template <int HeadDim> int xe_fmha_fwd_decode_qfp16_kvfp8_mmafp16(FmhaFwdArgumen
 template <int HeadDim> int xe_fmha_fwd_decode_qbf16_kvfp8_mmabf16(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_decode_qbf16_kvfp8_mmafp8(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_decode_varlen(FmhaFwdArguments const& args);
+
+// FMHA forward Prefill + Decode single-kernel co-execution entry point (CRI / Xe3p:
+// HeadDim = 128 for FP8 E4M3 and BF16; HeadDim = 256 for BF16). Launches one unified 8-SG or
+// 16-SG/WG kernel covering both args.prefill and args.decode on the shared in-order queue and
+// waits for completion. Returns 0 on success and -1 otherwise.
+// Defined in device/pd_mixed/mha_fwd_pd_mixed.hpp.
+template <int HeadDim> int xe_fmha_fwd_pd_mixed_base(FmhaFwdPdMixedArguments const& args);
 
 } // namespace MHA_NAMESPACE::device

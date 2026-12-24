@@ -313,9 +313,10 @@ TEST(PVC_CuTe_Xe, MMA_DPAS_E4M3) {
     Shape<_128, _128, _16>{}, Shape<_2, _2, _1>{});
 }
 
-namespace {
-
+// Kernel names need external linkage: g++ as host compiler rejects them in an anonymous namespace.
 template <class...> class BDpasNullSrc0KernelName;
+
+namespace {
 
 template <class MMAOp>
 void bdpas_null_src0_kernel(typename MMAOp::DVector* d_null_out,

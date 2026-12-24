@@ -559,6 +559,10 @@ struct XeFmhaFwdDecodeVarlen<128> {
     }
 
     if constexpr (dtype::is_qfp16_kvfp8_mmafp16<D>) {
+      // On long strided NHD caches, limit V-split to grids that tolerate
+      // uneven request lengths. Larger batches can leave most V tiles idle.
+      bool const long_nhd = strided_nhd && total_kv_len > 16384;
+      bool const small_batch_or_rows = args.batch <= 4 || total_rows <= 8;
       if constexpr (BlockScale) {
         // fmha-split-label: mixed_rows8_4sg
         if (base_units >= 64 && total_kv_len > 512 && total_kv_len <= 2064 && total_rows <= 8)
@@ -566,6 +570,8 @@ struct XeFmhaFwdDecodeVarlen<128> {
       } else {
         bool const mixed_k_fits_l2 = (base_units * total_kv_len) <= (256ll * 1024);
         bool const mixed_bu16 = base_units >= 16 && base_units < 32;
+        bool const long_vsplit = long_nhd && ((base_units == 16 && args.batch <= 2)
+                                           || (base_units == 32 && small_batch_or_rows));
         if (total_kv_len > 256 && total_kv_len <= 512) {
           // fmha-split-label: mixed_kv512_v32_rows8
           if (mixed_bu16 && total_rows <= 8)
@@ -576,7 +582,8 @@ struct XeFmhaFwdDecodeVarlen<128> {
         }
         // Single-kernel V-split doubles WG occupancy without a split-K reduction pass while keeping K in L2.
         // fmha-split-label: mixed_v64_rows16
-        if (mixed_bu16 && mixed_k_fits_l2 && total_rows <= 16 && total_kv_len > 512)
+        if (total_rows <= 16 && total_kv_len > 512
+            && ((mixed_bu16 && mixed_k_fits_l2) || long_vsplit))
           return FMHA_RUN_GQA_VARLEN(ShapeQK16KV256, ShapePV16KV256_V64, ShapeOut16_V64, SubgroupLayoutQK16, 0, PipelineStages);
         // fmha-split-label: mixed_kv256_v64_rows8_nopf
         if (total_rows <= 8 && (base_units == 32 || base_units == 64) && total_kv_len <= 512)
@@ -621,7 +628,9 @@ struct XeFmhaFwdDecodeVarlen<128> {
       }
       // Long caches (split-KV / BlockScale): KV=256 engages the 1-WG/XeCore SLM cap while
       // preserving KV prefetch for strided NHD and dynamic split-KV for smaller grids.
-      if ((total_kv_len > 16384
+      bool const prefer_kv128 = BlockScale && long_nhd && small_batch_or_rows
+                             && (base_units == 16 || base_units == 32);
+      if (((total_kv_len > 16384 && !prefer_kv128)
            || (total_kv_len >= 4096 && base_units >= 64 && BlockScale && total_rows <= 8)
            || (total_kv_len > 8192 && base_units >= 64 && args.num_heads_kv >= 2
                && (BlockScale || fmha_blhd_layout(args))))
@@ -982,8 +991,9 @@ struct XeFmhaFwdDecodeVarlen<256> {
         if (total_rows == 8
             && ((total_kv <= 256 && base_units >= 1024
                  && (args.page_size == 0 || total_kv <= args.page_size))
-                || (total_kv >= 4096 && base_units >= 256))) {
-          // Q16 retains the one-page offset shortcut and improves large-grid KV streaming.
+                || (total_kv >= 4096 && base_units >= 128))) {
+          // Q16 retains the one-page offset shortcut and caps residency at 2 WGs/XeCore (64 streams)
+          // to prevent DRAM row-locality collapse on long-KV large grids (base_units >= 128).
           dispatch_rows = 16;
         }
       }
@@ -1001,19 +1011,18 @@ struct XeFmhaFwdDecodeVarlen<256> {
         }
       }
       if (args.seq_len_qo == 1 && total_kv > 512 && total_rows <= 8) {
+        if (dispatch_rows == 16)
+          // fmha-split-label: bf16_rows16_noprefetch
+          return FMHA_RUN_PERSISTENT_NOPF(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16);
         if (base_units >= 16 && base_units < 64)
           // fmha-split-label: bf16_rows8_kv64
           return FMHA_RUN_Q(ShapeQK8Short64, ShapePV8Short64, ShapeOut8, SubgroupLayoutQK8Short64);
         if (base_units >= 64 && base_units < 256)
           // fmha-split-label: bf16_rows8_kv64_noprefetch
           return FMHA_RUN_PERSISTENT_NOPF(ShapeQK8Short64, ShapePV8Short64, ShapeOut8, SubgroupLayoutQK8Short64);
-        if (base_units >= 256) {
-          if (dispatch_rows == 16)
-            // fmha-split-label: bf16_rows16_noprefetch
-            return FMHA_RUN_PERSISTENT_NOPF(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16);
+        if (base_units >= 256)
           // fmha-split-label: bf16_rows8_noprefetch
           return FMHA_RUN_PERSISTENT_NOPF(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8);
-        }
       }
     }
 #else
