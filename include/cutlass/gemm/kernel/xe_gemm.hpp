@@ -41,6 +41,18 @@ namespace cutlass::gemm::kernel {
 
 ///////////////////////////////////////////////////////////////////////////////
 
+/// The work-group raster order a strip-swizzled launch remaps the grid index into (`Arguments`/
+/// `Params::tile_swizzle_mode`, with the strip width in `tile_swizzle_size`): `kNone` is the grid's own
+/// launch order, `kStripM` walks strips of `tile_swizzle_size` M tiles across N, `kStripN` walks strips
+/// of `tile_swizzle_size` N tiles down M. A batched problem remaps each batch
+/// slice the same way (the batch index is the grid's own Z coordinate, untouched), so it runs the order a
+/// single GEMM of its M x N x K would.
+enum class TileSwizzleMode : int32_t {
+  kNone = 0,
+  kStripM = 1,
+  kStripN = 2,
+};
+
 template <
   class ProblemShape_,
   class CollectiveMainloop_,
@@ -119,6 +131,8 @@ public:
     EpilogueArguments epilogue{};
     KernelHardwareInfo hw_info{};
     TileSchedulerArguments scheduler{};
+    int tile_swizzle_size{0};
+    TileSwizzleMode tile_swizzle_mode{TileSwizzleMode::kNone};
   };
 
   // Kernel entry point API
@@ -129,6 +143,9 @@ public:
     EpilogueParams epilogue{};
     KernelHardwareInfo hw_info{};
     TileSchedulerParams scheduler{};
+    int tile_swizzle_size{0};
+    TileSwizzleMode tile_swizzle_mode{TileSwizzleMode::kNone};
+    int tile_swizzle_log2{0};
   };
 
   //
@@ -151,7 +168,10 @@ public:
       mainloop_args,
       CollectiveEpilogue::to_underlying_arguments(args.problem_shape, args.epilogue, workspace),
       args.hw_info,
-      scheduler
+      scheduler,
+      args.tile_swizzle_size,
+      args.tile_swizzle_mode,
+      args.tile_swizzle_size > 0 ? 31 - __builtin_clz(unsigned(args.tile_swizzle_size)) : 0
     };
   }
 
@@ -166,6 +186,30 @@ public:
 
     implementable &= CollectiveMainloop::can_implement(args.problem_shape, args.mainloop);
     implementable &= CollectiveEpilogue::can_implement(args.problem_shape, args.epilogue);
+
+    // A swizzled strip order needs one of the two strip modes, a positive power-of-two strip width,
+    // and a grid whose remap arithmetic fits int: the remap divides by `tiles << tile_swizzle_log2`
+    // (the other mode's tile extent times the strip width) and indexes the flattened tile grid with
+    // an int. Anything else is a caller bug (GemmArgumentBuilder::build(), gemm_launch.hpp, already
+    // rejects an out-of-range order before it reaches here, but this header has no such caller to
+    // rely on).
+    if (args.tile_swizzle_mode != TileSwizzleMode::kNone) {
+      bool const mode_ok = args.tile_swizzle_mode == TileSwizzleMode::kStripM ||
+                           args.tile_swizzle_mode == TileSwizzleMode::kStripN;
+      bool const size_ok = args.tile_swizzle_size > 0 && args.tile_swizzle_size <= (1 << 20) &&
+                            (args.tile_swizzle_size & (args.tile_swizzle_size - 1)) == 0;
+      implementable &= mode_ok && size_ok;
+      if (mode_ok && size_ok) {
+        auto const problem_shape_MNKL = append<4>(args.problem_shape, 1);
+        int64_t const tile_m = size<0>(TileShape{});
+        int64_t const tile_n = size<1>(TileShape{});
+        int64_t const tiles_m = (int64_t(get<0>(problem_shape_MNKL)) + tile_m - 1) / tile_m;
+        int64_t const tiles_n = (int64_t(get<1>(problem_shape_MNKL)) + tile_n - 1) / tile_n;
+        int64_t const strip_extent = args.tile_swizzle_mode == TileSwizzleMode::kStripM ? tiles_n : tiles_m;
+        constexpr int64_t kIntMax = 0x7fffffff;
+        implementable &= strip_extent * args.tile_swizzle_size <= kIntMax && tiles_m * tiles_n <= kIntMax;
+      }
+    }
 
     return implementable;
   }
@@ -230,6 +274,45 @@ public:
       m_coord = BlockIdxX();
       n_coord = BlockIdxY();
       l_coord = BlockIdxZ();
+    }
+
+    if (params.tile_swizzle_mode == TileSwizzleMode::kStripM && params.tile_swizzle_size > 0) {
+      // shift/mask remap; only linear / width is a divide, the tail block uses rows < swizzle
+      int const tiles_m = int(cute::ceil_div(M, size<0>(blk_shape)));
+      int const tiles_n = int(cute::ceil_div(N, size<1>(blk_shape)));
+      int const s = params.tile_swizzle_log2;
+      int const linear = int(BlockIdxY()) * int(GridDimX()) + int(BlockIdxX());
+      int const width = tiles_n << s;
+      int const q = linear / width;
+      int const first_m = q << s;
+      int const rest = linear - q * width;
+      if (tiles_m - first_m >= (1 << s)) {
+        m_coord = first_m + (rest & ((1 << s) - 1));
+        n_coord = rest >> s;
+      } else {
+        int const rows = tiles_m - first_m;
+        m_coord = first_m + rest % rows;
+        n_coord = rest / rows;
+      }
+    } else
+    if (params.tile_swizzle_mode == TileSwizzleMode::kStripN && params.tile_swizzle_size > 0) {
+      // Same remap with the roles swapped: a strip of 1 << s N tiles walked down M.
+      int const tiles_m = int(cute::ceil_div(M, size<0>(blk_shape)));
+      int const tiles_n = int(cute::ceil_div(N, size<1>(blk_shape)));
+      int const s = params.tile_swizzle_log2;
+      int const linear = int(BlockIdxY()) * int(GridDimX()) + int(BlockIdxX());
+      int const width = tiles_m << s;
+      int const q = linear / width;
+      int const first_n = q << s;
+      int const rest = linear - q * width;
+      if (tiles_n - first_n >= (1 << s)) {
+        n_coord = first_n + (rest & ((1 << s) - 1));
+        m_coord = rest >> s;
+      } else {
+        int const cols = tiles_n - first_n;
+        n_coord = first_n + rest % cols;
+        m_coord = rest / cols;
+      }
     }
 
     auto blk_coord_mnkl = make_coord(m_coord, n_coord, _, l_coord);

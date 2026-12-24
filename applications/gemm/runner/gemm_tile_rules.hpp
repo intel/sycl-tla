@@ -99,6 +99,10 @@ struct Balance {
   double l1_rate;
   double l2_rate;
   double dram_rate;
+  // Whether the class's work-groups may run in a swizzled order (log2_swizzle > 0 of a Selection is
+  // allowed): a class whose DRAM rate is far below its compute rate re-reads operands in the row-by-row
+  // order.
+  bool swizzle_raster;
 };
 
 /// Per class, the scale applied to kL1TouchesPerDpas, kL2LinesPerDpas and kDramLinesPerDpasPerXeCore.
@@ -108,8 +112,8 @@ struct Balance {
 /// The load-to-DPAS chain latency and the epilogue store rate are not scaled: only these three
 /// rates were fitted per class, so the other terms keep the default coefficients.
 inline constexpr Balance kBalances[] = {
-    {1.0, 1.0, 1.0},          // kDefault
-    {3.0 / 8.0, 3.0 / 8.0, 1.0 / 2.0},  // kA
+    {1.0, 1.0, 1.0, false},          // kDefault
+    {3.0 / 8.0, 3.0 / 8.0, 1.0 / 2.0, true},  // kA
 };
 static_assert(sizeof(kBalances) / sizeof(kBalances[0]) == 2, "kBalances needs one row per DeviceClass");
 
@@ -212,6 +216,22 @@ inline constexpr double kDramWriteToReadRate = 1.0;
 inline constexpr double kDramSegmentOverheadBytes = 16.0;
 // Segment length at which the rate coefficient holds.
 inline constexpr double kDramReferenceSegmentBytes = 1024.0;
+// Fixed cost of one contiguous run of D rows a wave stores, in bytes at the write rate: the wave's
+// stores to one row of D are one run, so a wave that is narrow in N stores shorter runs (the same
+// law as above, with a longer overhead for the write path).
+inline constexpr double kDramWriteRunOverheadBytes = 512.0;
+// A strip order is only tried for a tile whose launched order moves at least this many times
+// the DRAM time per compute time (the order saves traffic, it cannot beat the compute floor).
+inline constexpr double kSwizzleMinDramShare = 1.0;
+// ... and for a grid whose A and B, read once, are at least this share of the bytes D writes.
+inline constexpr double kSwizzleMinReadShareOfD = 0.05;
+// Largest log2 of the M tiles a wave block spans (the swizzled order of a class with swizzle_raster).
+inline constexpr int kMaxLog2Swizzle = 5;
+// Relative cost reduction a swizzled order must predict before it is chosen over the row-by-row order:
+// the swizzled order moves work-groups between XeCores and shortens the runs of D a wave stores, which
+// the model does not follow, so the margin has to cover that blind spot, not just a tie-break between
+// two orders the model scores accurately.
+inline constexpr double kSwizzleMinGain = 0.10;
 // Shortest segment the law is applied to (shorter ones are charged as this long).
 inline constexpr double kMinDramSegmentBytes = 16.0;
 
@@ -228,6 +248,10 @@ struct DtypeRules {
   // Scalar-scale-A types only (coefficient, 0 elsewhere): the A scales are scalar loads, one per A row
   // and K group, so a K step slows by this fraction per K group beyond kScalarScaleAFreeKGroups.
   double scalar_scale_a_slowdown_per_k_group;
+  // Whether a swizzle_raster class may pick a strip order for this type: only a type whose swizzled
+  // order has measured A/B evidence (--verify=device plus a perf sweep) on real hardware. A type
+  // without that evidence always gets the row-by-row order, regardless of swizzle_raster.
+  bool swizzle_validated;
 
   constexpr double k_per_dpas() const { return kDpasKBytes / element_bytes; }
   constexpr int fragments_per_line() const { return int(kLineBytes / (kDpasColumns * element_bytes)); }
@@ -245,21 +269,24 @@ inline constexpr double kScalarScaleASlowdownPerKGroup = 1.0 / 16.0;
 inline constexpr double kScalarScaleAFreeKGroups = 2.0;
 inline constexpr double kScalarScaleABusyStart = 0.5;
 
-// Indexed by tile_solver::Dtype (gemm_tile_solver.hpp).
+// Indexed by tile_solver::Dtype (gemm_tile_solver.hpp). swizzle_validated: true only for the types the
+// PR that introduced the swizzled order measured with --verify=device plus a perf sweep (bf16, fp8
+// e4m3, fp32, tf32, mx fp4, mx fp8 e4m3); the other six types default to the row-by-row order until
+// they get the same evidence.
 inline constexpr DtypeRules kDtypeRules[] = {
-    // element output block  scale touch                     B K-contig  scalar-scale-A slowdown
-    {2.0,    2.0,   false, 1.0,                            false,      0.0},                             // bf16
-    {2.0,    2.0,   false, 1.0,                            false,      0.0},                             // fp16
-    {4.0,    4.0,   false, 1.0,                            false,      0.0},                             // fp32
-    {4.0,    4.0,   false, 1.0,                            false,      0.0},                             // tf32
-    {1.0,    2.0,   false, 1.0,                            false,      0.0},                             // fp8 e4m3
-    {1.0,    2.0,   true,  kMxFp8ScaleTouchFactor,         false,      0.0},                             // mx fp8 e4m3
-    {0.5,    2.0,   true,  kMxFp4ScaleTouchFactor,         true,       0.0},                             // mx fp4
-    {1.0,    2.0,   false, 1.0,                            false,      0.0},                             // fp8 e5m2
-    {1.0,    2.0,   true,  kMxFp8ScaleTouchFactor,         false,      0.0},                             // mx fp8 e5m2
-    {1.0,    2.0,   true,  kMxFp8ScaleTouchFactor,         false,      kScalarScaleASlowdownPerKGroup},  // mx fp8 e4m3, scalar scale A
-    {0.5,    2.0,   true,  kMxFp4ScalarScaleATouchFactor,  true,       0.0},                             // mx fp4, scalar scale A
-    {1.0,    2.0,   true,  kMxFp8ScaleTouchFactor,         false,      kScalarScaleASlowdownPerKGroup},  // mx fp8 e5m2, scalar scale A
+    // element output block  scale touch                     B K-contig  scalar-scale-A slowdown           swizzle validated
+    {2.0,    2.0,   false, 1.0,                            false,      0.0,                              true},   // bf16
+    {2.0,    2.0,   false, 1.0,                            false,      0.0,                              false},  // fp16
+    {4.0,    4.0,   false, 1.0,                            false,      0.0,                              true},   // fp32
+    {4.0,    4.0,   false, 1.0,                            false,      0.0,                              true},   // tf32
+    {1.0,    2.0,   false, 1.0,                            false,      0.0,                              true},   // fp8 e4m3
+    {1.0,    2.0,   true,  kMxFp8ScaleTouchFactor,         false,      0.0,                              true},   // mx fp8 e4m3
+    {0.5,    2.0,   true,  kMxFp4ScaleTouchFactor,         true,       0.0,                              true},   // mx fp4
+    {1.0,    2.0,   false, 1.0,                            false,      0.0,                              false},  // fp8 e5m2
+    {1.0,    2.0,   true,  kMxFp8ScaleTouchFactor,         false,      0.0,                              false},  // mx fp8 e5m2
+    {1.0,    2.0,   true,  kMxFp8ScaleTouchFactor,         false,      kScalarScaleASlowdownPerKGroup,  false},  // mx fp8 e4m3, scalar scale A
+    {0.5,    2.0,   true,  kMxFp4ScalarScaleATouchFactor,  true,       0.0,                              false},  // mx fp4, scalar scale A
+    {1.0,    2.0,   true,  kMxFp8ScaleTouchFactor,         false,      kScalarScaleASlowdownPerKGroup,  false},  // mx fp8 e5m2, scalar scale A
 };
 
 }  // namespace rules

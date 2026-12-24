@@ -133,35 +133,64 @@ std::vector<FakeEntry> fake_candidates(ts::Dtype d) {
   return out;
 }
 
-// Brute force: the position in the type's list of the lowest cost among the tiles of `group_size`
-// (any if < 0) whose bit is set in `allowed`, costs within select_tile's 1e-12 relative tolerance
-// going to the earlier tile. -1 when no tile qualifies.
+// Brute force: the position in the type's list select_tile() picks among the tiles of `group_size`
+// (any if < 0) whose bit is set in `allowed`, and its signed strip order, independently re-deriving
+// the row-by-row winner and, on a swizzle_raster device, the swizzled-order winner and the
+// revert-to-row-by-row rule select_tile() applies -- same policy, a separate pass over the list, to
+// catch a wiring bug in select_tile()'s loop rather than retest predict_tile_cost_at()'s formula.
+// -1 when no tile qualifies.
 int brute_force_pick(ts::Dtype d, long long m, long long n, long long k, ts::DeviceFacts const& device,
-                     int group_size, uint64_t allowed, double* best_cost_out) {
+                     int group_size, uint64_t allowed, double* best_cost_out, int* best_swizzle_out = nullptr) {
   ts::DtypeList const list = ts::dtype_list(d);
-  int best = -1;
-  double best_cost = 0;
+  int base = -1, best = -1;
+  double base_cost = 0, base_best_cost = 0, best_cost = 0;
+  int base_swizzle = 0, best_swizzle = 0;
+  bool best_eligible = false;
   for (int i = 0; i < list.count; ++i) {
     if (((allowed >> i) & 1) == 0 || (group_size >= 0 && list.tiles[i].group_size != group_size)) {
       continue;
     }
-    double const cost = ts::predict_tile_cost(d, m, n, k, list.tiles[i], device);
-    if (best < 0 || cost < best_cost * (1.0 - 1e-12)) {
+    double const legacy = ts::predict_tile_cost(d, m, n, k, list.tiles[i], device);
+    int order = 0;
+    bool along_n = false, eligible = false;
+    double const swizzled = ts::predict_tile_cost_swizzled(d, m, n, k, list.tiles[i], device, &order, &along_n, &eligible);
+    int const signed_order = along_n ? -order : order;
+    if (base < 0 || legacy < base_cost * (1.0 - 1e-12)) {
+      base = i;
+      base_cost = legacy;
+      base_best_cost = swizzled;
+      base_swizzle = signed_order;
+    }
+    if (best < 0 || swizzled < best_cost * (1.0 - 1e-12)) {
       best = i;
-      best_cost = cost;
+      best_cost = swizzled;
+      best_swizzle = signed_order;
+      best_eligible = eligible;
     }
   }
+  bool const has_orders = best >= 0 && ts::detail::ceil_div(m, list.tiles[best].wg_m) >= 2 &&
+                          ts::detail::ceil_div(n, list.tiles[best].wg_n) >= 2;
+  if (best >= 0 && best != base &&
+      (!has_orders || !best_eligible || best_swizzle == 0 || best_cost >= base_best_cost * (1.0 - ts::rules::kSwizzleMinGain))) {
+    best = base;
+    best_cost = base_best_cost;
+    best_swizzle = base_swizzle;
+  }
   *best_cost_out = best_cost;
+  if (best_swizzle_out != nullptr) *best_swizzle_out = best_swizzle;
   return best;
 }
 
-// select_tile() against the brute-force pick above, over the whole list or the tiles of `allowed`.
+// select_tile() against the brute-force pick above, over the whole list or the tiles of `allowed` --
+// both the chosen tile and its signed strip order (sel.log2_swizzle), so a sign flip or a stale-zero
+// order bug in select_tile() fails here even when the tile index and cost still happen to match.
 // Returns the number of failures.
 int check_select_equals_brute_force(ts::Dtype d, long long m, long long n, long long k, ts::DeviceFacts const& device,
                                     int group_size, uint64_t allowed = ts::kAllTiles) {
   ts::DtypeList const list = ts::dtype_list(d);
   double best_cost = 0;
-  int const best = brute_force_pick(d, m, n, k, device, group_size, allowed, &best_cost);
+  int best_swizzle = 0;
+  int const best = brute_force_pick(d, m, n, k, device, group_size, allowed, &best_cost, &best_swizzle);
   ts::Selection sel{};
   bool const ok = ts::select_tile(d, m, n, k, device, &sel, group_size, allowed);
   if (best < 0) {
@@ -170,14 +199,28 @@ int check_select_equals_brute_force(ts::Dtype d, long long m, long long n, long 
   if (!ok) {
     return 1;
   }
+  // The rule the pick must obey whatever the cost model says: a strip order is shorter than the side
+  // of the chosen tile's grid it is cut from (stated here from the grid, not read back from the model).
+  if (sel.log2_swizzle != 0) {
+    long long const tile_extent = sel.log2_swizzle > 0 ? sel.tile.wg_m : sel.tile.wg_n;
+    long long const extent = sel.log2_swizzle > 0 ? m : n;
+    long long const side_tiles = (extent + tile_extent - 1) / tile_extent;
+    long long const strip_tiles = 1LL << (sel.log2_swizzle > 0 ? sel.log2_swizzle : -sel.log2_swizzle);
+    if (strip_tiles >= side_tiles) {
+      std::fprintf(stderr, "FAIL %s %lldx%lldx%lld: strip of %lld tiles on a side of %lld tiles (order=%d)\n",
+                   ts::dtype_name(d), m, n, k, strip_tiles, side_tiles, sel.log2_swizzle);
+      return 1;
+    }
+  }
   double const rel = std::fabs(sel.predicted_cost - best_cost) / best_cost;
-  // The same tile, or a tile the brute force also calls a tie.
-  if (sel.index == best || rel <= 1e-12) {
+  // The same tile, or a tile the brute force also calls a tie -- and in either case, the same order.
+  if ((sel.index == best || rel <= 1e-12) && sel.log2_swizzle == best_swizzle) {
     return 0;
   }
-  std::fprintf(stderr, "FAIL %s %lldx%lldx%lld gs=%d allowed=%llx: select_tile %s (%.9g) vs brute force %s (%.9g)\n",
+  std::fprintf(stderr,
+               "FAIL %s %lldx%lldx%lld gs=%d allowed=%llx: select_tile %s order=%d (%.9g) vs brute force %s order=%d (%.9g)\n",
                ts::dtype_name(d), m, n, k, group_size, (unsigned long long)allowed, tile_text(sel.tile).c_str(),
-               sel.predicted_cost, tile_text(list.tiles[best]).c_str(), best_cost);
+               sel.log2_swizzle, sel.predicted_cost, tile_text(list.tiles[best]).c_str(), best_swizzle, best_cost);
   return 1;
 }
 
@@ -249,6 +292,81 @@ int check_fallbacks(ts::DeviceFacts const& device) {
                                  cost_model) != fb) {
         std::fprintf(stderr, "FAIL %s: the cached answer changed the pick\n", label.c_str());
         ++failures;
+      }
+    }
+  }
+  return failures;
+}
+
+// The grid-index remap of a strip-swizzled launch (include/cutlass/gemm/kernel/xe_gemm.hpp,
+// TileSwizzleMode::kStripM / kStripN), reproduced as plain host arithmetic so its bijection property
+// can be checked without a device: every linear block index in [0, tiles_m * tiles_n) must map to a
+// distinct, in-range (m, n) tile coordinate, and every tile coordinate must be covered exactly once.
+void strip_m_remap(int tiles_m, int tiles_n, int s, int linear, int* m_coord, int* n_coord) {
+  int const width = tiles_n << s;
+  int const q = linear / width;
+  int const first_m = q << s;
+  int const rest = linear - q * width;
+  if (tiles_m - first_m >= (1 << s)) {
+    *m_coord = first_m + (rest & ((1 << s) - 1));
+    *n_coord = rest >> s;
+  } else {
+    int const rows = tiles_m - first_m;
+    *m_coord = first_m + rest % rows;
+    *n_coord = rest / rows;
+  }
+}
+
+void strip_n_remap(int tiles_m, int tiles_n, int s, int linear, int* m_coord, int* n_coord) {
+  int const width = tiles_m << s;
+  int const q = linear / width;
+  int const first_n = q << s;
+  int const rest = linear - q * width;
+  if (tiles_n - first_n >= (1 << s)) {
+    *n_coord = first_n + (rest & ((1 << s) - 1));
+    *m_coord = rest >> s;
+  } else {
+    int const cols = tiles_n - first_n;
+    *n_coord = first_n + rest % cols;
+    *m_coord = rest / cols;
+  }
+}
+
+// One (tiles_m, tiles_n, s) case of either remap: every linear index visits a distinct, in-range
+// tile, and every tile is visited. Returns the number of failures (0 or 1, logged once).
+int check_remap_bijection(char const* which, void (*remap)(int, int, int, int, int*, int*), int tiles_m, int tiles_n,
+                          int s) {
+  std::vector<char> seen(size_t(tiles_m) * size_t(tiles_n), 0);
+  for (int linear = 0; linear < tiles_m * tiles_n; ++linear) {
+    int m_coord = -1, n_coord = -1;
+    remap(tiles_m, tiles_n, s, linear, &m_coord, &n_coord);
+    if (m_coord < 0 || m_coord >= tiles_m || n_coord < 0 || n_coord >= tiles_n) {
+      std::fprintf(stderr, "FAIL %s tiles_m=%d tiles_n=%d s=%d linear=%d: out-of-range (%d, %d)\n", which, tiles_m,
+                   tiles_n, s, linear, m_coord, n_coord);
+      return 1;
+    }
+    char& slot = seen[size_t(m_coord) * size_t(tiles_n) + size_t(n_coord)];
+    if (slot != 0) {
+      std::fprintf(stderr, "FAIL %s tiles_m=%d tiles_n=%d s=%d linear=%d: (%d, %d) visited twice\n", which, tiles_m,
+                   tiles_n, s, linear, m_coord, n_coord);
+      return 1;
+    }
+    slot = 1;
+  }
+  return 0;
+}
+
+// Rectangular and square grids, incomplete final strips (tiles_m / tiles_n not a multiple of the
+// strip width), and one-tile dimensions, over every strip width the solver can choose
+// (rules::kMaxLog2Swizzle).
+int check_swizzle_remap_bijection() {
+  int failures = 0;
+  int const dims[] = {1, 2, 3, 5, 7, 8, 16, 17, 31, 33, 64, 100};
+  for (int tiles_m : dims) {
+    for (int tiles_n : dims) {
+      for (int s = 1; s <= ts::rules::kMaxLog2Swizzle; ++s) {
+        failures += check_remap_bijection("kStripM", strip_m_remap, tiles_m, tiles_n, s);
+        failures += check_remap_bijection("kStripN", strip_n_remap, tiles_m, tiles_n, s);
       }
     }
   }
@@ -404,6 +522,7 @@ int main(int argc, char** argv) {
       ++checked;
     }
     failures += check_fallbacks(device);
+    failures += check_swizzle_remap_bijection();
     std::printf("check: %lld select-vs-brute-force comparisons, %d failure(s)\n", checked, failures);
     return failures == 0 ? 0 : 1;
   }

@@ -84,6 +84,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <string>
@@ -109,6 +110,13 @@ namespace cutlass::apps::gemm {
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 namespace detail {
+
+/// Whether `T` (a kernel's Arguments) has a `tile_swizzle_size` field, i.e. supports a swizzled
+/// (strip) work-group raster order.
+template <class T, class = void>
+struct HasTileSwizzleSize : std::false_type {};
+template <class T>
+struct HasTileSwizzleSize<T, cute::void_t<decltype(std::declval<T &>().tile_swizzle_size)>> : std::true_type {};
 
 /// Builds the kernel arguments for one problem shape. Shared by gemm_workspace_size() and
 /// gemm_launch() so the two can never disagree about how much workspace a launch needs.
@@ -190,6 +198,31 @@ struct GemmArgumentBuilder {
     arguments = Config::defaultArguments();
     arguments.mode = ::cutlass::gemm::GemmUniversalMode::kGemm;
     arguments.problem_shape = ProblemShapeType{m, n, k, l};
+    if constexpr (HasTileSwizzleSize<decltype(arguments)>::value) {
+      // The order this launch runs. The by-name launch paths resolve kLog2SwizzleAuto before they
+      // get here; a launch through a compiled configuration type that still carries it (the caller
+      // picked the tile itself and asked for no order) runs the plain order. 0 is the plain launch
+      // order, so only a nonzero value sets the kernel's remap. Any nonzero
+      // value is validated, so a caller never gets UB from a garbage override. A batched problem
+      // takes the same order as a single GEMM of its M x N x K (the kernel remaps every batch slice).
+      if (options.log2_swizzle != 0 && options.log2_swizzle != kLog2SwizzleAuto) {
+        if (options.log2_swizzle < -cutlass::benchmark::tile_solver::rules::kMaxLog2Swizzle ||
+            options.log2_swizzle > cutlass::benchmark::tile_solver::rules::kMaxLog2Swizzle) {
+          return Status::kErrorInvalidProblem;
+        }
+        int const abs_log2 = options.log2_swizzle > 0 ? options.log2_swizzle : -options.log2_swizzle;
+        arguments.tile_swizzle_size = 1 << abs_log2;
+        // This header is parsed before the kernel header, so the enum is named through the field's
+        // type; the values are TileSwizzleMode::kStripM (1) and kStripN (2) of xe_gemm.hpp.
+        using SwizzleMode = decltype(arguments.tile_swizzle_mode);
+        arguments.tile_swizzle_mode = static_cast<SwizzleMode>(options.log2_swizzle > 0 ? 1 : 2);
+      }
+    } else if (options.log2_swizzle != 0 && options.log2_swizzle != kLog2SwizzleAuto) {
+      // This configuration's kernel has no strip order (StreamK / SplitK); an explicit order is
+      // refused rather than ignored. The by-name launchers resolve 0 for such a type, so only a
+      // caller's own nonzero value gets here.
+      return Status::kErrorNotSupported;
+    }
 
     if constexpr (!IsBlockScaled) {
       arguments.mainloop = {static_cast<ElementA const *>(a), stride_A,
@@ -418,6 +451,45 @@ inline LaunchEntry const *solve(char const *gemm_type, int m, int n, int k, int 
   return chosen < 0 ? nullptr : &(*candidates)[chosen];
 }
 
+/// The swizzled order (log2 of the M tiles per wave block) the cost model gives the configuration `entry`
+/// of `gemm_type` at m x n x k on the device: what the solver chooses with a tile it picks itself, so
+/// a tile that is pinned (a benchmark replaying the solver's pick, a --tile line) runs the same order.
+/// 0 for a type the solver does not cover, invalid device facts, a class that runs row by row, or
+/// `entry`'s own `Selection` (when the caller already has one) saying so.
+inline int swizzle_order_for(char const *gemm_type, LaunchEntry const &entry, int m, int n, int k, int device_id,
+                             int xe_cores = 0) {
+  namespace ts = benchmark::tile_solver;
+  ts::Dtype const dtype = ts::dtype_of_type(resolve_gemm_type_alias(gemm_type));
+  if (dtype == ts::Dtype::kCount) return 0;
+  ts::DeviceFacts device = device_facts(device_id);
+  if (!device.valid()) return 0;
+  if (xe_cores > 0) {
+    device.xe_cores = xe_cores;
+  }
+  ts::Tile const tile{uint16_t(entry.geom.wg_m), uint16_t(entry.geom.wg_n), uint16_t(entry.geom.wg_k),
+                      uint16_t(entry.geom.sg_m), uint16_t(entry.geom.sg_n), uint16_t(entry.geom.group_size)};
+
+  int log2_swizzle = 0;
+  bool along_n = false;
+  ts::predict_tile_cost_swizzled(dtype, m, n, k, tile, device, &log2_swizzle, &along_n);
+  return along_n ? -log2_swizzle : log2_swizzle;
+}
+
+/// The raster order gemm_launch()/gemm_workspace_size() use for `entry`: `options.log2_swizzle`
+/// when the caller already set one (any value other than `kLog2SwizzleAuto`, including an explicit
+/// 0 for the plain order), else swizzle_order_for()'s pick, unless `options.tile_solver` resolves to
+/// kOff -- a disabled solver never queries the device for anything, including the raster order,
+/// same contract as solve() above. A batched call resolves the same order as a single GEMM of
+/// its M x N x K (the kernel remaps every batch slice the same way).
+inline int resolved_log2_swizzle(char const *gemm_type, LaunchEntry const *entry, int m, int n, int k,
+                               GemmLaunchOptions const &options) {
+  if (entry == nullptr || options.log2_swizzle != kLog2SwizzleAuto ||
+      benchmark::resolve_tile_solver(options.tile_solver) == GemmTileSolver::kOff) {
+    return options.log2_swizzle == kLog2SwizzleAuto ? 0 : options.log2_swizzle;
+  }
+  return swizzle_order_for(gemm_type, *entry, m, n, k, options.device_id, options.sm_count);
+}
+
 /// Resolves `gemm_type` to the compiled configuration matching `options.tile` exactly, or the
 /// fixed 256x256 workgroup / 4x8 subgroup fallback tile if nothing compiled matches it
 /// exactly, or null if even that fallback isn't compiled either. Never falls through to
@@ -562,11 +634,13 @@ inline Status gemm_launch(char const *gemm_type, void const *a, void const *b, v
   }
 
   detail::LaunchEntry const *entry;
+  GemmLaunchOptions launch_options = options;
   if (options.tile.names_geometry()) {
     entry = detail::solve_for_tile(gemm_type, options);
   } else {
     entry = detail::select_tile(gemm_type, m, n, k, options);
   }
+  launch_options.log2_swizzle = detail::resolved_log2_swizzle(gemm_type, entry, m, n, k, options);
   if (entry == nullptr) {
     return Status::kErrorNotSupported;
   }
@@ -575,7 +649,7 @@ inline Status gemm_launch(char const *gemm_type, void const *a, void const *b, v
     *chosen_config = entry->name;
   }
 
-  return entry->launch(a, b, d, m, n, k, scale_a, scale_b, bias, workspace, options);
+  return entry->launch(a, b, d, m, n, k, scale_a, scale_b, bias, workspace, launch_options);
 }
 
 /// See gemm_api.hpp for the documented declaration; defined here, inline.
@@ -586,12 +660,14 @@ inline size_t gemm_workspace_size(char const *gemm_type, int m, int n, int k,
   }
 
   detail::LaunchEntry const *entry;
+  GemmLaunchOptions launch_options = options;
   if (options.tile.names_geometry()) {
     entry = detail::solve_for_tile(gemm_type, options);
   } else {
     entry = detail::select_tile(gemm_type, m, n, k, options);
   }
-  return entry == nullptr ? 0 : entry->workspace(m, n, k, options);
+  launch_options.log2_swizzle = detail::resolved_log2_swizzle(gemm_type, entry, m, n, k, options);
+  return entry == nullptr ? 0 : entry->workspace(m, n, k, launch_options);
 }
 
 /// See gemm_api.hpp for the documented declaration; defined here, inline.
