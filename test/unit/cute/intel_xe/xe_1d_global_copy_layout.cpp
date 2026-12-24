@@ -44,6 +44,9 @@
 #include "cutlass_unit_test.h"
 #include "utils.hpp"
 
+// Kernel names need external linkage: g++ as host compiler rejects them in an anonymous namespace.
+template <class...> class GlobalCopyLayoutName;
+
 namespace {
 
 constexpr int kSgSize = intel::sg_size;
@@ -57,8 +60,6 @@ constexpr S kSentinel = S(0xBEEF);
 
 // The block element of value v of work-item t of a sub-group copy of N elements per work-item.
 int block_element(int t, int v, int N) { return t * N + v; }
-
-template <class...> class GlobalCopyLayoutName;
 
 // Loads the block at `in` into N elements per work-item (dumped to `regs_out`), then stores
 // register_value to `out`, both through cute::copy with a 1-element tensor at the block base.

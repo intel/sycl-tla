@@ -44,6 +44,9 @@
 #include "cutlass_unit_test.h"
 #include "utils.hpp"
 
+// Kernel names need external linkage: g++ as host compiler rejects them in an anonymous namespace.
+template <class...> class DpasPackedAName;
+
 namespace {
 
 constexpr int kSgSize = intel::sg_size;
@@ -56,8 +59,6 @@ using Words4 = intel::vector_t<uint32_t, 4>;
 using Words8 = intel::vector_t<uint32_t, 8>;
 using Floats8 = intel::vector_t<float, 8>;
 static_assert(sizeof(Words4) == sizeof(Dpas::AVector) && sizeof(Words8) == sizeof(Dpas::BVector));
-
-template <class...> class DpasPackedAName;
 
 // a_words: A (8 x 16 bfloat16, row-major) as 64 words; the register image of A is A in row-major
 // order, so word j of work-item n is a_words[j * 16 + n]. b_words: B in VNNI order, word k of

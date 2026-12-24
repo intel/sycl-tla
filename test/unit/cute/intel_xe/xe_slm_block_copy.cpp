@@ -45,6 +45,10 @@
 #include "cutlass_unit_test.h"
 #include "utils.hpp"
 
+// Kernel names need external linkage: g++ as host compiler rejects them in an anonymous namespace.
+template <class...> class SlmBlockName;
+template <class...> class SlmBlockOffsetName;
+
 namespace {
 
 constexpr int kSgSize = intel::sg_size;
@@ -89,9 +93,6 @@ constexpr int kBlockBytes = kSgSize * N * int(sizeof(S));
 // The default block base of N elements of S per work-item, in elements.
 template <class S, int N>
 constexpr int kBase = kBaseBytes / int(sizeof(S));
-
-template <class...> class SlmBlockName;
-template <class...> class SlmBlockOffsetName;
 
 // kStore: store register_value to the block, else load the block to out. kAtom: through
 // cute::copy with a 1-element SLM tensor at the base, else Op::copy.

@@ -44,6 +44,9 @@
 #include "cutlass_unit_test.h"
 #include "utils.hpp"
 
+// Kernel names need external linkage: g++ as host compiler rejects them in an anonymous namespace.
+template <class...> class GlobalBlockName;
+
 namespace {
 
 constexpr int kSgSize = intel::sg_size;
@@ -58,8 +61,6 @@ template <class S>
 S register_value(int t, int v) { return S(0x8000 + t * 16 + v); }
 template <class S>
 constexpr S kSentinel = S(0xBEEF);
-
-template <class...> class GlobalBlockName;
 
 // The block address alignment rule: 8 B, whatever the block size.
 constexpr int kAlign = cute::detail::xe_global_block_alignment;

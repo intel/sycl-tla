@@ -46,6 +46,9 @@
 #include "cutlass_unit_test.h"
 #include "utils.hpp"
 
+// Kernel names need external linkage: g++ as host compiler rejects them in an anonymous namespace.
+template <class...> class PredicatedStoreName;
+
 namespace {
 
 constexpr int kSgSize = intel::sg_size;
@@ -68,8 +71,6 @@ static_assert(has_with_bool<Copy_Traits<XE_STORE<Words<4>>>>::value);
 static_assert(has_with_bool<Copy_Traits<XE_STORE<Words<8>>>>::value);
 static_assert(std::is_same_v<decltype(Copy_Traits<XE_STORE<Words<4>>>{}.with(true)),
                              Copy_Traits<XE_STORE<Words<4>>, bool>>);
-
-template <class...> class PredicatedStoreName;
 
 uint32_t stored_value(int lane, int column, int w) { return uint32_t(lane + 100 * w + 10000 * column); }
 
