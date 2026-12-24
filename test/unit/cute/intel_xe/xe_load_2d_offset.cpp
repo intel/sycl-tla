@@ -49,14 +49,15 @@
 using namespace cute;
 using namespace compat::experimental;
 
+// Kernel names need external linkage: g++ as host compiler rejects them in an anonymous namespace.
+template <class...>
+class Load2DOffsetKernelName;
+
 namespace {
 
 constexpr int kSg = 16;
 constexpr int kRows = 64;
 constexpr int kPitchDwords = 64;  // 256 B rows
-
-template <class...>
-class Load2DOffsetKernelName;
 
 // Dwords per lane of one message of Op.
 template <class Op>

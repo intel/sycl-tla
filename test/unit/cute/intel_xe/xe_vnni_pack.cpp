@@ -239,6 +239,10 @@ TEST(CuTe_Xe, VNNI_PACK_any_source_layout) {
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Device: GEMM with B loaded from the packed image by plain block 2D messages.
 
+// Kernel names need external linkage: g++ as host compiler rejects them in an anonymous namespace.
+template <class...> class PackedBGemmName;
+class LargeFillName;
+
 namespace {
 
 template <typename T>
@@ -334,8 +338,6 @@ packed_b_gemm_device(ATensor const& A,               // (M,K)
 
   copy(copy_c, tCrC, tCgC);
 }
-
-template <class...> class PackedBGemmName;
 
 template <typename TA, typename TB, int AtomGroup>
 bool
@@ -610,8 +612,6 @@ CUTE_HOST_DEVICE uint32_t large_value(int64_t l, int64_t n, int64_t k) {
   h ^= h >> 12;
   return h & 0xFu;
 }
-
-class LargeFillName;
 
 } // namespace
 
