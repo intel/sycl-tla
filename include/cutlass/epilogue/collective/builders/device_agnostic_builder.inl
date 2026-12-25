@@ -35,9 +35,23 @@
 #include <cute/arch/copy.hpp>
 
 #include "cutlass/epilogue/collective/default_epilogue.hpp"
+#include "cutlass/epilogue/thread/linear_combination.h"
 
 
 namespace cutlass::epilogue::collective {
+
+namespace detail {
+
+// Keep ScaleType::Kind out of the kernel name so an external host compiler can
+// forward declare it at namespace scope.
+template <class ElementOutput, int Count, class ElementAccumulator, class ElementCompute>
+struct DeviceAgnosticLinearCombination
+    : thread::LinearCombination<ElementOutput, Count, ElementAccumulator, ElementCompute> {
+  using Base = thread::LinearCombination<ElementOutput, Count, ElementAccumulator, ElementCompute>;
+  using Base::Base;
+};
+
+} // namespace detail
 
 template<
   class TileShape_MNK,
@@ -79,7 +93,7 @@ struct CollectiveBuilder<
   using ElementAccumulator = ElementAccumulator_;
 
   static constexpr int FragmentSize = 1;
-  using ThreadOp = thread::LinearCombination<
+  using ThreadOp = detail::DeviceAgnosticLinearCombination<
     ElementD, FragmentSize, ElementAccumulator, ElementCompute>;
 
   using CollectiveOp = cutlass::epilogue::collective::DefaultEpilogue<

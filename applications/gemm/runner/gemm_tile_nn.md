@@ -47,13 +47,13 @@ The training code is in this tree, in four steps ([its README](../../../tools/ge
    row with the facts its device reported. A log with `ERROR OCCURRED` is dropped whole (the binary exits 0 after a
    fault).
 2. **train**: target log(kernel time / roofline time); a per-row log-time error plus a listwise ranking loss over the
-   tiles of each shape, so the model is trained to put the fastest tile first; hold-out by (dtype, N, K) layer, so no
-   layer of a test set has a training row; a multi-seed ensemble distilled into the one shipped net, fitted to the
+   tiles of each shape, so the model is trained to put the fastest tile first; hold-out by (device, dtype, N, K) layer, so no
+   layer of a test set has a training row on its device; a multi-seed ensemble distilled into the one shipped net, fitted to the
    ensemble's predictions on the training rows plus unmeasured shapes near them.
 3. **export**: `gemm_tile_nn_weights.hpp`, `gemm_tile_nn_tiles.hpp` (the (type, tile) pairs with at least 20 training
    rows) and the golden picks of `test/unit/gemm_tile_selector/test_gemm_tile_nn.cpp`.
 4. **evaluate**: on held-out every-tile sweeps, regret = the picked tile's time over the fastest tile's time of the
-   shape (geomean), and top-1 = the pick is the fastest tile; the model alone and against the cost model.
+   shape (geomean), and top-1 = the pick is the fastest tile; the model alone, the cost model and the default hybrid (`evaluate.py --hybrid`).
 
 The features are computed by the C++ only: the tools call `features()` through the host tool
 `applications/gemm/tools/gemm_tile_nn_features.cpp`, so training and inference cannot drift. The tree carries no

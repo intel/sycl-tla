@@ -481,6 +481,8 @@ struct XeFmhaFwdDecodeBase<128> {
     using ShapePV16KV512_V64   = Shape<_16, _64,  _512>;
 
     // Larger-KV (BLK_K=256) and full-V (V=128) shapes for BF16 short/medium-cache decode.
+    using ShapeQK8KV64         = Shape<_8,  _64, _128>;
+    using ShapePV8KV64         = Shape<_8,  _64, _64>;
     using ShapeQK8KV256        = Shape<_8,  _256, QKTileK>;
     using ShapePV8KV256_V64    = Shape<_8,  _64,  _256>;
     using ShapePV8KV256_V128   = Shape<_8,  _128, _256>;
@@ -543,12 +545,19 @@ struct XeFmhaFwdDecodeBase<128> {
     const bool blhd_packed = blhd && D::kind != dtype::Kind::Fp4
         && MHA_NAMESPACE::kernel::fmha_blhd_gqa_packable(gqa_group, q_len);
     const bool use_packed_gqa = !blhd || blhd_packed;
-    // When base_units in [8, 32) and total_rows > 8, splitting across Q tiles
+    const int short_q_tiles = cute::ceil_div(32, cute::max(1, base_units));
+    // Two output tiles per KV head can fill the grid without a split-KV reduction.
+    const bool direct_long_kv = dtype::is_bf16<D> && total_kv_len > 16384
+                             && args.page_size >= kv_tile
+                             && args.stride_k.seq == HeadDimSize::value
+                             && args.stride_v.seq == HeadDimSize::value
+                             && 2LL * base_units == saturation_cores;
     const bool lockstep_q_split = use_packed_gqa
                                && base_units >= 8 && base_units < 32
                                && total_rows > 8 && total_rows <= 64
                                && ((dtype::is_bf16<D> && total_rows > 16
-                                    && total_kv_len <= (base_units == 16 ? 16384 : 2048))
+                                    && (total_kv_len <= (base_units == 16 ? 16384 : 2048)
+                                        || (direct_long_kv && short_q_tiles == 2 && total_rows <= 32)))
                                    || (dtype::is_fp8<D> && total_kv_len <= 2048));
     const int q_row_groups = args.batch * args.num_heads_q;
 #if INTEL_TARGET_XE35
@@ -717,7 +726,6 @@ struct XeFmhaFwdDecodeBase<128> {
                                  && q_len <= 16 && total_kv_len <= 512;
     const bool q_split_active = lockstep_q_split
                              || (split_short_cache_q_rows && !fp8_split_underoccupied_short);
-    const int short_q_tiles = cute::ceil_div(32, cute::max(1, base_units));
     const int short_target_rows = cute::max(cute::max(8, q_len), cute::ceil_div(total_rows, short_q_tiles));
     const bool short_q8  = q_split_active && short_target_rows <= 8;
     const bool short_q16 = (q_split_active && short_target_rows > 8 && short_target_rows <= 16)
@@ -778,6 +786,25 @@ struct XeFmhaFwdDecodeBase<128> {
         return FMHA_RUN_GQA_PREFETCH(ShapeQK32, ShapePV32, ShapeOut32, SubgroupLayoutQK32_2x8);
     }
     if constexpr (dtype::is_bf16<D>) {
+      // Keep the previous tiles for head-major pitches that can concentrate
+      // concurrent head accesses on the same memory partitions.
+      constexpr int pitch_period = 256 * 1024 / sizeof(ElementK);
+      const bool aligned_k = !fmha_is_nhd(args.stride_k, args.num_heads_kv)
+                          && args.stride_k.head % pitch_period == 0;
+      const bool aligned_v = !fmha_is_nhd(args.stride_v, args.num_heads_kv)
+                          && args.stride_v.head % pitch_period == 0;
+      if (use_packed_gqa && q_len == 1 && total_kv_len <= 1024 && !aligned_k && !aligned_v) {
+        // fmha-split-label: bf16_rows8_kv64_full_v
+        if (base_units >= 64 && total_rows <= 8)
+          return FMHA_RUN_GQA_ONE_NOPREFETCH(ShapeQK8KV64, ShapePV8KV64, ShapeOut8, SubgroupLayoutQK8KV128);
+        if (base_units >= 128 && total_rows > 8 && total_rows <= 16) {
+          // fmha-split-label: bf16_rows16_kv128_full_v_8sg
+          if (total_kv_len <= 512)
+            return FMHA_RUN_GQA_ONE_NOPREFETCH(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16KV128);
+          // fmha-split-label: bf16_rows16_kv128_full_v_16sg
+          return FMHA_RUN_GQA_ONE_NOPREFETCH(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16);
+        }
+      }
       // fmha-split-label: bf16_kv256_v64_rows8_8sg
       if (use_packed_gqa && total_rows <= 8 && base_units >= 16
           && ((base_units < 64 && total_kv_len <= 512)
@@ -812,7 +839,7 @@ struct XeFmhaFwdDecodeBase<128> {
       }
       // fmha-split-label: bf16_v64_rows16
       if (use_packed_gqa && total_rows <= 16
-          && ((base_units >= 16 && base_units < 32 && total_kv_len <= 16384)
+          && ((base_units >= 16 && base_units < 32 && (total_kv_len <= 16384 || direct_long_kv))
               || (base_units >= 128 && total_rows > 8 && total_kv_len > 512 && total_kv_len <= 2048)))
         return FMHA_RUN_GQA_PREFETCH(ShapeQK16KV128, ShapePV16_V64, ShapeOut16_V64, SubgroupLayoutQK16);
       // Long-KV single-token GQA 8/16 on NHD data: the persistent packed-GQA kernel (PR #1949).
@@ -1238,18 +1265,18 @@ struct XeFmhaFwdDecodeBase<256> {
           if (base_units >= 16 && base_units < 64)
             // fmha-split-label: rows8_bf16_nhd_kv64
             return FMHA_RUN_NHD(ShapeQK8Small, ShapePV8Small, ShapeOut8, SubgroupLayoutQK8Small);
+          if (base_units >= 128 && total_kv >= 4096)
+            // fmha-split-label: rows16_bf16_nhd_noprefetch
+            return FMHA_RUN_NHD_PF(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16, 1);
           if (base_units >= 64 && base_units < 256)
             // fmha-split-label: rows8_bf16_nhd_kv64_noprefetch
             return FMHA_RUN_NHD_PF(ShapeQK8Small, ShapePV8Small, ShapeOut8, SubgroupLayoutQK8Small, 1);
           if (base_units >= 256) {
-            if (total_kv >= 4096)
-              // fmha-split-label: rows16_bf16_nhd_noprefetch
-              return FMHA_RUN_NHD_PF(ShapeQK16, ShapePV16, ShapeOut16, SubgroupLayoutQK16, 1);
             // fmha-split-label: rows8_bf16_nhd_noprefetch
             return FMHA_RUN_NHD_PF(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8, 1);
           }
         }
-        if (gqa_group == 8 && !(total_kv >= 4096 && base_units >= 256))
+        if (gqa_group == 8)
           // fmha-split-label: rows8_bf16_nhd
           return FMHA_RUN_NHD(ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8);
         // fmha-split-label: rows16_bf16_nhd

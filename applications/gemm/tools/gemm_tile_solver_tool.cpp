@@ -34,6 +34,9 @@
 //   gemm_tile_solver_tool <device> select <rows.csv>          picks and relative costs for "dtype,M,N,K" rows
 //   gemm_tile_solver_tool <device> cost   <rows.csv>          relative cost for "dtype,M,N,K,WGMxWGNxWGKxSGMxSGN" rows
 //   gemm_tile_solver_tool list                                the tile list of every type, "dtype,tile"
+//   gemm_tile_solver_tool hybrid-gate                         the hybrid's constants (gemm_solver.hpp): the margin
+//                                                               within which the cost model's pick runs, and the
+//                                                               narrow-N gate, as a CSV header and one row
 //   gemm_tile_solver_tool <device> check  [rows.csv]          self-test, exit 1 on a failure: select_tile()
 //                                                               equals a brute-force pick over the type's list
 //                                                               (whole, per group size, random compiled subsets)
@@ -46,7 +49,9 @@
 // <device> is the device facts the model reads (gemm_tile_rules.hpp), as the SYCL device of the
 // measurements being scored reports them: --xe-cores N --eus-per-xe-core N, both required,
 // and --llc-bytes N (global_mem_cache_size; left out = unknown, as the launcher treats a 0).
-// The device's class, where it is not the default: --device-class a (DeviceFacts::device_class).
+// The device's class, where it is not the default: --device-class a (DeviceFacts::device_class), or
+// --dpas-rate N, the fact a run reports (the class that reports that rate). A class alone sets the rate
+// the launcher reports for it (dpas_rate_of); both together must agree, or the tool prints the usage (exit 2).
 // dtype is a name of tile_solver::kDtypeNames. A header line is skipped.
 
 #include <algorithm>
@@ -56,9 +61,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 // The CMake build defines SYCL_INTEL_TARGET (as 1) for every target of the tree, this host-only tool
@@ -126,35 +133,64 @@ std::vector<FakeEntry> fake_candidates(ts::Dtype d) {
   return out;
 }
 
-// Brute force: the position in the type's list of the lowest cost among the tiles of `group_size`
-// (any if < 0) whose bit is set in `allowed`, costs within select_tile's 1e-12 relative tolerance
-// going to the earlier tile. -1 when no tile qualifies.
+// Brute force: the position in the type's list select_tile() picks among the tiles of `group_size`
+// (any if < 0) whose bit is set in `allowed`, and its signed strip order, independently re-deriving
+// the row-by-row winner and, on a swizzle_raster device, the swizzled-order winner and the
+// revert-to-row-by-row rule select_tile() applies -- same policy, a separate pass over the list, to
+// catch a wiring bug in select_tile()'s loop rather than retest predict_tile_cost_at()'s formula.
+// -1 when no tile qualifies.
 int brute_force_pick(ts::Dtype d, long long m, long long n, long long k, ts::DeviceFacts const& device,
-                     int group_size, uint64_t allowed, double* best_cost_out) {
+                     int group_size, uint64_t allowed, double* best_cost_out, int* best_swizzle_out = nullptr) {
   ts::DtypeList const list = ts::dtype_list(d);
-  int best = -1;
-  double best_cost = 0;
+  int base = -1, best = -1;
+  double base_cost = 0, base_best_cost = 0, best_cost = 0;
+  int base_swizzle = 0, best_swizzle = 0;
+  bool best_eligible = false;
   for (int i = 0; i < list.count; ++i) {
     if (((allowed >> i) & 1) == 0 || (group_size >= 0 && list.tiles[i].group_size != group_size)) {
       continue;
     }
-    double const cost = ts::predict_tile_cost(d, m, n, k, list.tiles[i], device);
-    if (best < 0 || cost < best_cost * (1.0 - 1e-12)) {
+    double const legacy = ts::predict_tile_cost(d, m, n, k, list.tiles[i], device);
+    int order = 0;
+    bool along_n = false, eligible = false;
+    double const swizzled = ts::predict_tile_cost_swizzled(d, m, n, k, list.tiles[i], device, &order, &along_n, &eligible);
+    int const signed_order = along_n ? -order : order;
+    if (base < 0 || legacy < base_cost * (1.0 - 1e-12)) {
+      base = i;
+      base_cost = legacy;
+      base_best_cost = swizzled;
+      base_swizzle = signed_order;
+    }
+    if (best < 0 || swizzled < best_cost * (1.0 - 1e-12)) {
       best = i;
-      best_cost = cost;
+      best_cost = swizzled;
+      best_swizzle = signed_order;
+      best_eligible = eligible;
     }
   }
+  bool const has_orders = best >= 0 && ts::detail::ceil_div(m, list.tiles[best].wg_m) >= 2 &&
+                          ts::detail::ceil_div(n, list.tiles[best].wg_n) >= 2;
+  if (best >= 0 && best != base &&
+      (!has_orders || !best_eligible || best_swizzle == 0 || best_cost >= base_best_cost * (1.0 - ts::rules::kSwizzleMinGain))) {
+    best = base;
+    best_cost = base_best_cost;
+    best_swizzle = base_swizzle;
+  }
   *best_cost_out = best_cost;
+  if (best_swizzle_out != nullptr) *best_swizzle_out = best_swizzle;
   return best;
 }
 
-// select_tile() against the brute-force pick above, over the whole list or the tiles of `allowed`.
+// select_tile() against the brute-force pick above, over the whole list or the tiles of `allowed` --
+// both the chosen tile and its signed strip order (sel.log2_swizzle), so a sign flip or a stale-zero
+// order bug in select_tile() fails here even when the tile index and cost still happen to match.
 // Returns the number of failures.
 int check_select_equals_brute_force(ts::Dtype d, long long m, long long n, long long k, ts::DeviceFacts const& device,
                                     int group_size, uint64_t allowed = ts::kAllTiles) {
   ts::DtypeList const list = ts::dtype_list(d);
   double best_cost = 0;
-  int const best = brute_force_pick(d, m, n, k, device, group_size, allowed, &best_cost);
+  int best_swizzle = 0;
+  int const best = brute_force_pick(d, m, n, k, device, group_size, allowed, &best_cost, &best_swizzle);
   ts::Selection sel{};
   bool const ok = ts::select_tile(d, m, n, k, device, &sel, group_size, allowed);
   if (best < 0) {
@@ -163,14 +199,28 @@ int check_select_equals_brute_force(ts::Dtype d, long long m, long long n, long 
   if (!ok) {
     return 1;
   }
+  // The rule the pick must obey whatever the cost model says: a strip order is shorter than the side
+  // of the chosen tile's grid it is cut from (stated here from the grid, not read back from the model).
+  if (sel.log2_swizzle != 0) {
+    long long const tile_extent = sel.log2_swizzle > 0 ? sel.tile.wg_m : sel.tile.wg_n;
+    long long const extent = sel.log2_swizzle > 0 ? m : n;
+    long long const side_tiles = (extent + tile_extent - 1) / tile_extent;
+    long long const strip_tiles = 1LL << (sel.log2_swizzle > 0 ? sel.log2_swizzle : -sel.log2_swizzle);
+    if (strip_tiles >= side_tiles) {
+      std::fprintf(stderr, "FAIL %s %lldx%lldx%lld: strip of %lld tiles on a side of %lld tiles (order=%d)\n",
+                   ts::dtype_name(d), m, n, k, strip_tiles, side_tiles, sel.log2_swizzle);
+      return 1;
+    }
+  }
   double const rel = std::fabs(sel.predicted_cost - best_cost) / best_cost;
-  // The same tile, or a tile the brute force also calls a tie.
-  if (sel.index == best || rel <= 1e-12) {
+  // The same tile, or a tile the brute force also calls a tie -- and in either case, the same order.
+  if ((sel.index == best || rel <= 1e-12) && sel.log2_swizzle == best_swizzle) {
     return 0;
   }
-  std::fprintf(stderr, "FAIL %s %lldx%lldx%lld gs=%d allowed=%llx: select_tile %s (%.9g) vs brute force %s (%.9g)\n",
+  std::fprintf(stderr,
+               "FAIL %s %lldx%lldx%lld gs=%d allowed=%llx: select_tile %s order=%d (%.9g) vs brute force %s order=%d (%.9g)\n",
                ts::dtype_name(d), m, n, k, group_size, (unsigned long long)allowed, tile_text(sel.tile).c_str(),
-               sel.predicted_cost, tile_text(list.tiles[best]).c_str(), best_cost);
+               sel.log2_swizzle, sel.predicted_cost, tile_text(list.tiles[best]).c_str(), best_swizzle, best_cost);
   return 1;
 }
 
@@ -248,35 +298,133 @@ int check_fallbacks(ts::DeviceFacts const& device) {
   return failures;
 }
 
+// The grid-index remap of a strip-swizzled launch (include/cutlass/gemm/kernel/xe_gemm.hpp,
+// TileSwizzleMode::kStripM / kStripN), reproduced as plain host arithmetic so its bijection property
+// can be checked without a device: every linear block index in [0, tiles_m * tiles_n) must map to a
+// distinct, in-range (m, n) tile coordinate, and every tile coordinate must be covered exactly once.
+void strip_m_remap(int tiles_m, int tiles_n, int s, int linear, int* m_coord, int* n_coord) {
+  int const width = tiles_n << s;
+  int const q = linear / width;
+  int const first_m = q << s;
+  int const rest = linear - q * width;
+  if (tiles_m - first_m >= (1 << s)) {
+    *m_coord = first_m + (rest & ((1 << s) - 1));
+    *n_coord = rest >> s;
+  } else {
+    int const rows = tiles_m - first_m;
+    *m_coord = first_m + rest % rows;
+    *n_coord = rest / rows;
+  }
+}
+
+void strip_n_remap(int tiles_m, int tiles_n, int s, int linear, int* m_coord, int* n_coord) {
+  int const width = tiles_m << s;
+  int const q = linear / width;
+  int const first_n = q << s;
+  int const rest = linear - q * width;
+  if (tiles_n - first_n >= (1 << s)) {
+    *n_coord = first_n + (rest & ((1 << s) - 1));
+    *m_coord = rest >> s;
+  } else {
+    int const cols = tiles_n - first_n;
+    *n_coord = first_n + rest % cols;
+    *m_coord = rest / cols;
+  }
+}
+
+// One (tiles_m, tiles_n, s) case of either remap: every linear index visits a distinct, in-range
+// tile, and every tile is visited. Returns the number of failures (0 or 1, logged once).
+int check_remap_bijection(char const* which, void (*remap)(int, int, int, int, int*, int*), int tiles_m, int tiles_n,
+                          int s) {
+  std::vector<char> seen(size_t(tiles_m) * size_t(tiles_n), 0);
+  for (int linear = 0; linear < tiles_m * tiles_n; ++linear) {
+    int m_coord = -1, n_coord = -1;
+    remap(tiles_m, tiles_n, s, linear, &m_coord, &n_coord);
+    if (m_coord < 0 || m_coord >= tiles_m || n_coord < 0 || n_coord >= tiles_n) {
+      std::fprintf(stderr, "FAIL %s tiles_m=%d tiles_n=%d s=%d linear=%d: out-of-range (%d, %d)\n", which, tiles_m,
+                   tiles_n, s, linear, m_coord, n_coord);
+      return 1;
+    }
+    char& slot = seen[size_t(m_coord) * size_t(tiles_n) + size_t(n_coord)];
+    if (slot != 0) {
+      std::fprintf(stderr, "FAIL %s tiles_m=%d tiles_n=%d s=%d linear=%d: (%d, %d) visited twice\n", which, tiles_m,
+                   tiles_n, s, linear, m_coord, n_coord);
+      return 1;
+    }
+    slot = 1;
+  }
+  return 0;
+}
+
+// Rectangular and square grids, incomplete final strips (tiles_m / tiles_n not a multiple of the
+// strip width), and one-tile dimensions, over every strip width the solver can choose
+// (rules::kMaxLog2Swizzle).
+int check_swizzle_remap_bijection() {
+  int failures = 0;
+  int const dims[] = {1, 2, 3, 5, 7, 8, 16, 17, 31, 33, 64, 100};
+  for (int tiles_m : dims) {
+    for (int tiles_n : dims) {
+      for (int s = 1; s <= ts::rules::kMaxLog2Swizzle; ++s) {
+        failures += check_remap_bijection("kStripM", strip_m_remap, tiles_m, tiles_n, s);
+        failures += check_remap_bijection("kStripN", strip_n_remap, tiles_m, tiles_n, s);
+      }
+    }
+  }
+  return failures;
+}
+
 double percentile(std::vector<double>& v, double p) {
   std::sort(v.begin(), v.end());
   return v[std::min<size_t>(v.size() - 1, size_t(p * v.size()))];
 }
 
-// Parses a whole positive number; anything else leaves `out` untouched (and the facts invalid).
+// Parses a whole positive finite number into `out`; anything else (inf, 1e999, nan, a value too large
+// for an integer fact included) leaves `out` untouched and returns false. icpx compiles host code
+// with fast math by default, which may fold std::isfinite and comparisons with NaN, so finiteness is
+// checked on the bits, first (tile_nn::finite).
 template <class T>
-void parse_positive(char const* text, T* out) {
+bool parse_positive(char const* text, T* out) {
   char* end = nullptr;
   double const v = std::strtod(text, &end);
-  if (end != text && *end == '\0' && v > 0.0) *out = T(v);
+  if (end == text || *end != '\0' || !cutlass::benchmark::tile_nn::finite(v) || !(v > 0.0)) return false;
+  if constexpr (std::is_integral_v<T>) {
+    if (v > double(std::numeric_limits<T>::max())) return false;
+  }
+  *out = T(v);
+  return true;
 }
 
 // Takes the device flags and their values out of argv, leaving the program name and the
-// positional arguments. A device flag with a missing or non-positive value leaves its fact 0, so
-// the facts are invalid and main() prints the usage.
-bool g_bad_device_flag = false;  // a --device-class value that is not a class name: main() exits 2
+// positional arguments. A required fact (--xe-cores, --eus-per-xe-core) with a missing or
+// non-positive value stays 0, so the facts are invalid and main() prints the usage. A given
+// --llc-bytes or --dpas-rate that is not a positive finite number, or a --device-class that is not a
+// class name, or a --dpas-rate that is not the rate of the --device-class given with it, sets
+// g_bad_device_flag: main() prints the usage too. Left out, they mean "not reported"; a class given
+// without a rate takes the rate the launcher reports for it.
+bool g_bad_device_flag = false;
 
 ts::DeviceFacts take_device_flags(int& argc, char** argv) {
   ts::DeviceFacts device;
+  double dpas_rate = 0.0;
+  bool class_given = false;
+  bool class_valid = false;
   int out = 1;
+  auto optional_positive = [](char const* flag, char const* value, auto* fact) {
+    if (parse_positive(value, fact)) return;
+    std::fprintf(stderr, "%s %s: expected a positive finite number\n", flag, value);
+    g_bad_device_flag = true;
+  };
   for (int i = 1; i < argc; ++i) {
     char const* flag = argv[i];
     char const* value = i + 1 < argc ? argv[i + 1] : "";
     if (std::strcmp(flag, "--xe-cores") == 0) parse_positive(value, &device.xe_cores);
     else if (std::strcmp(flag, "--eus-per-xe-core") == 0) parse_positive(value, &device.eus_per_xe_core);
-    else if (std::strcmp(flag, "--llc-bytes") == 0) parse_positive(value, &device.llc_bytes);
+    else if (std::strcmp(flag, "--llc-bytes") == 0) optional_positive(flag, value, &device.llc_bytes);
+    else if (std::strcmp(flag, "--dpas-rate") == 0) optional_positive(flag, value, &dpas_rate);
     else if (std::strcmp(flag, "--device-class") == 0) {
-      if (!ts::parse_device_class(value, &device.device_class)) {
+      class_given = true;
+      class_valid = ts::parse_device_class(value, &device.device_class);
+      if (!class_valid) {
         std::fprintf(stderr, "--device-class %s: expected a or default\n", value);
         g_bad_device_flag = true;
       }
@@ -285,6 +433,17 @@ ts::DeviceFacts take_device_flags(int& argc, char** argv) {
     ++i;
   }
   argc = out;
+  device.dpas_rate = dpas_rate;
+  if (!class_given) {
+    device.device_class = ts::device_class_of_dpas_rate(dpas_rate);
+  } else if (class_valid) {
+    if (dpas_rate == 0.0) {
+      device.dpas_rate = ts::dpas_rate_of(device.device_class);
+    } else if (ts::device_class_of_dpas_rate(dpas_rate) != device.device_class) {
+      std::fprintf(stderr, "--dpas-rate %g is not the rate of the --device-class given\n", dpas_rate);
+      g_bad_device_flag = true;
+    }
+  }
   return device;
 }
 
@@ -294,13 +453,15 @@ int main(int argc, char** argv) {
   ts::DeviceFacts const device = take_device_flags(argc, argv);
   bool const list_mode = argc >= 2 && std::strcmp(argv[1], "list") == 0;
   bool const check_mode = argc >= 2 && std::strcmp(argv[1], "check") == 0;
-  if (g_bad_device_flag || argc < 2 || (!list_mode && ((argc < 3 && !check_mode) || !device.valid()))) {
+  bool const gate_mode = argc >= 2 && std::strcmp(argv[1], "hybrid-gate") == 0;
+  bool const no_device_mode = list_mode || gate_mode;
+  if (g_bad_device_flag || argc < 2 || (!no_device_mode && ((argc < 3 && !check_mode) || !device.valid()))) {
     std::fprintf(stderr,
-                 "usage: %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] [--device-class a]"
+                 "usage: %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] [--device-class a | --dpas-rate N]"
                  " select|cost|time <rows.csv> [reps]\n"
-                 "       %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] [--device-class a]"
+                 "       %s --xe-cores N --eus-per-xe-core N [--llc-bytes N] [--device-class a | --dpas-rate N]"
                  " check [rows.csv]\n"
-                 "       %s list\n", argv[0], argv[0], argv[0]);
+                 "       %s list | hybrid-gate\n", argv[0], argv[0], argv[0]);
     return 2;
   }
   std::string const mode = argv[1];
@@ -310,6 +471,12 @@ int main(int argc, char** argv) {
       for (int i = 0; i < list.count; ++i)
         std::printf("%s,%s\n", ts::dtype_name(ts::Dtype(d)), tile_text(list.tiles[i]).c_str());
     }
+    return 0;
+  }
+  if (gate_mode) {
+    namespace cb = cutlass::benchmark;
+    std::printf("margin,narrow_max_n,narrow_width_factor\n%.12g,%lld,%d\n", cb::kCostModelMargin,
+                (long long)cb::kNarrowNMaxN, cb::kNarrowNWidthFactor);
     return 0;
   }
   if (check_mode) {
@@ -355,6 +522,7 @@ int main(int argc, char** argv) {
       ++checked;
     }
     failures += check_fallbacks(device);
+    failures += check_swizzle_remap_bijection();
     std::printf("check: %lld select-vs-brute-force comparisons, %d failure(s)\n", checked, failures);
     return failures == 0 ? 0 : 1;
   }

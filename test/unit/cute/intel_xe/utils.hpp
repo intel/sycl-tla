@@ -38,6 +38,8 @@
 #include <sycl/sycl.hpp>
 #include <cute/util/compat.hpp>
 
+#include <vector>
+
 #include "cutlass_unit_test.h"
 
 using namespace cute;
@@ -55,6 +57,36 @@ using namespace compat::experimental;
 #define LOG_GROUP (0)
 #undef LOG_THREAD
 #define LOG_THREAD (0)
+
+// A device copy of `v`.
+template <class T>
+cutlass::device_vector<T> to_device(std::vector<T> const& v) {
+  cutlass::device_vector<T> dev(v.size());
+  compat::memcpy(dev.data(), v.data(), v.size() * sizeof(T));
+  compat::wait();
+  return dev;
+}
+
+// A host copy of `dev`, after the queued kernels finish.
+template <class T>
+std::vector<T> to_host(cutlass::device_vector<T>& dev) {
+  compat::wait_and_throw();
+  std::vector<T> host(dev.size());
+  compat::memcpy(host.data(), dev.data(), dev.size() * sizeof(T));
+  compat::wait();
+  return host;
+}
+
+// Launch policy of one work-group of one sub-group of SUBGROUP_SIZE work-items.
+inline auto single_subgroup_launch() {
+  return launch_policy{compat::dim3(1), compat::dim3(SUBGROUP_SIZE),
+                       kernel_properties{sycl_exp::sub_group_size<SUBGROUP_SIZE>}};
+}
+
+// The calling work-item's index in its sub-group.
+CUTE_DEVICE int subgroup_lane() {
+  return int(sycl::ext::oneapi::this_work_item::get_sub_group().get_local_linear_id());
+}
 
 template <class atype, class btype, class ctype>
 void verify(uint32_t m, uint32_t n, uint32_t k, atype *Aptr, btype *Bptr, ctype *C,

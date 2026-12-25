@@ -34,3 +34,4 @@ cutlass_test_unit_add_executable(
   cutlass_test_unit_flash_attention_fast_exp_xe
   xe_fmha_fwd_prefill_fast_exp.cpp
 )
+target_compile_definitions(cutlass_test_unit_flash_attention_fast_exp_xe PRIVATE MHA_FWD_DISABLE_SLIDING_WINDOW=1)

@@ -149,8 +149,10 @@ template <bool Causal,
           bool KvPreconverted = false,
           bool KvDequantEnabled = false,
           bool KvDequantOnly = false,
-          bool KvScaleFolded = false>
+          bool KvScaleFolded = false,
+          bool LocalMask = false>           /* sliding window on the causal mask (FmhaFwdArguments::window_left) */
 struct XeFmhaFwdConfig {
+  static_assert(!LocalMask || Causal, "A sliding window needs the causal mask");
 
   using Traits = XeFmhaFwdTraits<BlockScale, ElementQ, ElementK, ElementV, ElementScale, kGqaFusion, ElementO, ElementMma_, KvPreconverted, KvScaleFolded>;
   static constexpr bool F8kvF16mma = Traits::F8kvF16mma;
@@ -165,7 +167,29 @@ struct XeFmhaFwdConfig {
                                        StrideScaleQ, StrideScaleK, StrideScaleV,
                                        GmemTiledCopyQ, GmemTiledCopyK, GmemTiledCopyV, GmemTiledCopyO,
                                        StoreCachePolicyO, AlignedHeadWindow, StreamQ_,
-                                       ElementMmaOverride_, KvPreconverted, KvDequantEnabled, KvDequantOnly_, KvScaleFolded>;
+                                       ElementMmaOverride_, KvPreconverted, KvDequantEnabled, KvDequantOnly_, KvScaleFolded, LocalMask>;
+
+  using WithLocal = XeFmhaFwdConfig<Causal, BlockScale, TileShapeQK, TileShapePV, TileShapeOutput,
+                                    SubgroupLayoutQK, SubgroupLayoutPV_, PipelineStages,
+                                    ElementQ, ElementK, ElementV, ElementScale, kGqaFusion, ElementO,
+                                    MMAOperation_, StrideQ, StrideK, StrideV, StrideO,
+                                    StrideScaleQ, StrideScaleK, StrideScaleV,
+                                    GmemTiledCopyQ, GmemTiledCopyK, GmemTiledCopyV, GmemTiledCopyO,
+                                    StoreCachePolicyO, AlignedHeadWindow, StreamQ,
+                                    ElementMma_, KvPreconverted, KvDequantEnabled, KvDequantOnly,
+                                    KvScaleFolded, true>;
+
+  // The causal windowed kernel of a non-causal configuration: one query token sees all its keys, so the
+  // window of a decode call is all the causal mask adds.
+  using WithCausalLocal = XeFmhaFwdConfig<true, BlockScale, TileShapeQK, TileShapePV, TileShapeOutput,
+                                    SubgroupLayoutQK, SubgroupLayoutPV_, PipelineStages,
+                                    ElementQ, ElementK, ElementV, ElementScale, kGqaFusion, ElementO,
+                                    MMAOperation_, StrideQ, StrideK, StrideV, StrideO,
+                                    StrideScaleQ, StrideScaleK, StrideScaleV,
+                                    GmemTiledCopyQ, GmemTiledCopyK, GmemTiledCopyV, GmemTiledCopyO,
+                                    StoreCachePolicyO, AlignedHeadWindow, StreamQ,
+                                    ElementMma_, KvPreconverted, KvDequantEnabled, KvDequantOnly,
+                                    KvScaleFolded, true>;
 
   template <typename ElementMmaOverride_>
   using WithElementMma = WithMainloop<StreamQ, ElementMmaOverride_>;
@@ -188,7 +212,7 @@ struct XeFmhaFwdConfig {
       MMAOperation_, StrideQ, StrideK, StrideV, StrideO, StrideScaleQ, StrideScaleK, StrideScaleV,
       GmemTiledCopyQ, GmemTiledCopyK, GmemTiledCopyV, GmemTiledCopyO,
       StoreCachePolicyO, AlignedHeadWindow, StreamQ, ElementMma_, D::KvPreconverted,
-      dtype::supports_kv_dequant<D>, KvDequantOnly, D::KvScaleFolded>;
+      dtype::supports_kv_dequant<D>, KvDequantOnly, D::KvScaleFolded, LocalMask>;
 
 
   using PreconvertedFormat = cute::conditional_t<
@@ -197,6 +221,7 @@ struct XeFmhaFwdConfig {
       cute::conditional_t<BlockScale,
           dtype::Qfp16KvMxFp8E4M3Preconverted, dtype::Qfp16KvFp8E4M3Preconverted>>;
 
+  static constexpr bool kCausal = Causal;
   static constexpr int SGTileQ = get<0>(shape_div(TileShapeQK{}, shape(SubgroupLayoutQK{})))();
 
   // KV rows consumed per mainloop iteration; a default page size is a multiple of it.
@@ -309,7 +334,7 @@ struct XeFmhaFwdConfig {
         TiledMMAQK, TiledMMAPV, VTiles,
         TensorQ, TensorK, TensorV,
         TensorScaleQ, TensorScaleK, TensorScaleV,
-        GmemTiledCopyQ, GmemTiledCopyK, GmemTiledCopyV, BlhdGqa, FastExp
+        GmemTiledCopyQ, GmemTiledCopyK, GmemTiledCopyV, BlhdGqa, FastExp, LocalMask
     >;
     static_assert(is_same_v<typename CollectiveMainloop::ElementS, typename Traits::ElementS>,
         "Traits::ElementS must match the QK^T accumulator type");

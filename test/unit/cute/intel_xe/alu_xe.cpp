@@ -79,6 +79,10 @@ using cutlass::Array;
 using cutlass::bfloat16_t;
 namespace ref = cutlass::reference::host;
 
+// Kernel names need external linkage: g++ as host compiler rejects them in an anonymous
+// namespace, so they carry Op::kId rather than the (internal) Op type.
+template <class...> class AluKernelName;
+
 namespace {
 
 // Work-groups per launch: 64 x 16 lanes x N elements per case.
@@ -121,6 +125,7 @@ constexpr std::array<HandCase, 8> kAddCases = {{
 template <int N> using Frag = Array<bfloat16_t, N>;
 
 struct Mad {
+  static constexpr int kId = 0;
   static constexpr auto const& kCases = kMadCases;
   template <XeAluControlFlow Flow, int N> CUTE_HOST_DEVICE static void
   run(Frag<N>& d, Frag<N> const& a, Frag<N> const& b, Frag<N> const& c) {
@@ -131,6 +136,7 @@ struct Mad {
   }
 };
 struct Mul {
+  static constexpr int kId = 1;
   static constexpr auto const& kCases = kMulCases;
   template <XeAluControlFlow Flow, int N> CUTE_HOST_DEVICE static void
   run(Frag<N>& d, Frag<N> const& a, Frag<N> const& b, Frag<N> const&) {
@@ -141,6 +147,7 @@ struct Mul {
   }
 };
 struct Add {
+  static constexpr int kId = 2;
   static constexpr auto const& kCases = kAddCases;
   template <XeAluControlFlow Flow, int N> CUTE_HOST_DEVICE static void
   run(Frag<N>& d, Frag<N> const& a, Frag<N> const& b, Frag<N> const&) {
@@ -150,8 +157,6 @@ struct Add {
     return ref::add_rounded_once(a, b);
   }
 };
-
-template <class...> class AluKernelName;
 
 // Work-item g owns elements [g * N, g * N + N) of every operand. Every lane
 // is active, so the kConverged form is used.
@@ -253,7 +258,7 @@ void run_case() {
   cutlass::device_vector<bfloat16_t> dc = in.c;
   cutlass::device_vector<bfloat16_t> dd(kElems);
 
-  launch<alu_kernel<Op, N>, AluKernelName<Op, Int<N>, Int<SgSize>>>(
+  launch<alu_kernel<Op, N>, AluKernelName<Int<Op::kId>, Int<N>, Int<SgSize>>>(
       launch_policy{compat::dim3(kWorkGroups), compat::dim3(SgSize),
                     kernel_properties{sycl_exp::sub_group_size<SgSize>}},
       da.data(), db.data(), dc.data(), dd.data());
@@ -290,7 +295,7 @@ void run_divergent_case() {
   cutlass::device_vector<bfloat16_t> dc = in.c;
   cutlass::device_vector<bfloat16_t> dd = hd0;
 
-  launch<alu_divergent_kernel<Op, N>, AluKernelName<Op, Int<N>, Int<-1>>>(
+  launch<alu_divergent_kernel<Op, N>, AluKernelName<Int<Op::kId>, Int<N>, Int<-1>>>(
       launch_policy{compat::dim3(kWorkGroups), compat::dim3(intel::sg_size),
                     kernel_properties{sycl_exp::sub_group_size<intel::sg_size>}},
       da.data(), db.data(), dc.data(), dd.data());
@@ -334,7 +339,7 @@ void run_hand_cases() {
   cutlass::device_vector<bfloat16_t> db = hb;
   cutlass::device_vector<bfloat16_t> dc = hc;
   cutlass::device_vector<bfloat16_t> dd(kElems);
-  launch<alu_kernel<Op, N>, AluKernelName<Op, Int<N>, Int<0>>>(
+  launch<alu_kernel<Op, N>, AluKernelName<Int<Op::kId>, Int<N>, Int<0>>>(
       launch_policy{compat::dim3(1), compat::dim3(intel::sg_size),
                     kernel_properties{sycl_exp::sub_group_size<intel::sg_size>}},
       da.data(), db.data(), dc.data(), dd.data());

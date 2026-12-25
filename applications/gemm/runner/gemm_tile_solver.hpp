@@ -206,8 +206,12 @@ inline double pitch_alignment(int64_t pitch_bytes) {
 
 }  // namespace detail
 
-/// Relative cost (DPAS issues) of tile `t` of type `dt` at m x n x k (single batch).
-inline double predict_tile_cost(Dtype dt, int64_t m, int64_t n, int64_t k, Tile const& t, DeviceFacts const& device) {
+/// Relative cost (DPAS issues) of tile `t` of type `dt` at m x n x k (single batch). log2_swizzle < 0: the
+/// row-by-row order, as the tile ranking has always costed it. log2_swizzle >= 0 (only for a class with
+/// swizzle_raster): the work-groups start in strips of 1 << log2_swizzle M tiles, and the DRAM bytes are
+/// those of that order.
+inline double predict_tile_cost_at(Dtype dt, int64_t m, int64_t n, int64_t k, Tile const& t, DeviceFacts const& device,
+                                   int log2_swizzle, bool swizzle_along_n = false, double* dram_share = nullptr) {
   using namespace rules;
   DtypeRules const& d = kDtypeRules[int(dt)];
   double const eb = d.element_bytes;
@@ -276,11 +280,51 @@ inline double predict_tile_cost(Dtype dt, int64_t m, int64_t n, int64_t k, Tile 
     return (1.0 + kDramSegmentOverheadBytes / segment) /
            (1.0 + kDramSegmentOverheadBytes / kDramReferenceSegmentBytes) / dram_rate;
   };
+  double const a_bytes = double(m) * double(k) * eb;
+  double const b_bytes = double(n) * double(k) * eb;
+  if (log2_swizzle >= 0 && device.balance().swizzle_raster) {
+    // Swizzled order: the work-groups are walked in strips; a wave is a block of R M tiles by C N tiles
+    // (R * C = wave). Along M a strip is `swizzle` M tiles tall and spans all N tiles; along N it is
+    // `swizzle` N tiles wide and spans all M tiles. Swizzle 0 is the order the grid launches in: the
+    // scheduler walks the longer side's strips whole (a full column of M tiles when N is the longer
+    // side, a full row of N tiles otherwise).
+    bool const walks_m = tiles_n > tiles_m;  // the scheduler's raster order for the launched grid
+    bool const by_m = log2_swizzle == 0 ? walks_m : !swizzle_along_n;
+    double const swizzle = log2_swizzle == 0 ? (walks_m ? tiles_m : tiles_n)
+                                         : double(1 << std::clamp(log2_swizzle, 0, kMaxLog2Swizzle));
+    double const strip_tiles = by_m ? tiles_m : tiles_n;     // tiles along the strip's short side
+    double const span_tiles = by_m ? tiles_n : tiles_m;      // tiles along the strip's long side
+    double const strip = std::min({strip_tiles, wave, std::max(swizzle, std::ceil(wave / span_tiles))});
+    double const span = std::min(span_tiles, std::floor(wave / strip));
+    double const strips = std::ceil(strip_tiles / strip);
+    double const waves_per_strip = std::ceil(span_tiles / span);
+    // The strip's own operand is shared by its waves if it stays in the last-level cache next to the
+    // other operand's wave footprint, else every wave reads it again; the other operand is read once
+    // per strip unless it fits whole.
+    double const strip_wm = by_m ? wm : wn, span_wm = by_m ? wn : wm;
+    double const strip_bytes = strip * strip_wm * double(k) * eb;
+    double const span_wave_bytes = span * span_wm * double(k) * eb;
+    double const strip_total = by_m ? a_bytes : b_bytes;
+    double const span_total = by_m ? b_bytes : a_bytes;
+    double strip_reads = 1.0;
+    if (strip_bytes + 2.0 * span_wave_bytes > device.llc_bytes) strip_reads = waves_per_strip;
+    double span_reads = strips;
+    if (span_total + 2.0 * strip_bytes <= device.llc_bytes) span_reads = 1.0;
+    double const a_reads = by_m ? strip_reads : span_reads;
+    double const b_reads = by_m ? span_reads : strip_reads;
+    double const b_cost = cost_per_byte(d.b_is_k_contiguous ? wk * eb : wn * eb);
+    double const a_extra = std::max(0.0, cost_per_byte(wk * eb) - b_cost);
+    double const write_run = (by_m ? span : strip) * wn * d.output_bytes;
+    double const write_law = (1.0 + kDramWriteRunOverheadBytes / write_run) /
+                             (1.0 + kDramWriteRunOverheadBytes / kDramReferenceSegmentBytes);
+    double const dram = (a_bytes * a_reads + b_bytes * b_reads) * b_cost + a_bytes * (a_reads - 1.0) * a_extra +
+                        double(m) * double(n) * d.output_bytes * write_law / (kDramWriteToReadRate * dram_rate);
+    if (dram_share != nullptr) *dram_share = dram / compute;
+    return std::sqrt(compute * compute + dram * dram);
+  }
   // The grid walks its longer side. The shorter side's ("fixed") operand is read once if it fits in
   // the last-level cache next to two strips of the other, else once per strip of the other, less
   // the share one wave spans.
-  double const a_bytes = double(m) * double(k) * eb;
-  double const b_bytes = double(n) * double(k) * eb;
   bool const along_n = tiles_n > tiles_m;
   double const fixed_strips = along_n ? tiles_m : tiles_n;
   double const other_strips = along_n ? tiles_n : tiles_m;
@@ -300,6 +344,56 @@ inline double predict_tile_cost(Dtype dt, int64_t m, int64_t n, int64_t k, Tile 
   return std::sqrt(compute * compute + dram * dram);
 }
 
+/// The lowest cost of tile `t` over the strip orders its device class allows, and that order in
+/// *log2_swizzle (0: the order the grid launches in) and *swizzle_along_n (strips of N tiles, walked down M).
+inline double predict_tile_cost_swizzled(Dtype dt, int64_t m, int64_t n, int64_t k, Tile const& t, DeviceFacts const& device,
+                                        int* log2_swizzle, bool* swizzle_along_n = nullptr, bool* eligible = nullptr) {
+  *log2_swizzle = 0;
+  if (eligible != nullptr) *eligible = false;
+  if (swizzle_along_n != nullptr) *swizzle_along_n = false;
+  rules::DtypeRules const& r = rules::kDtypeRules[int(dt)];
+  // A device class with swizzle_raster still only swizzles a type whose swizzled order has measured
+  // evidence on real hardware (rules::DtypeRules::swizzle_validated); the other types always get the
+  // row-by-row order, regardless of swizzle_raster.
+  if (!device.balance().swizzle_raster || !r.swizzle_validated) return predict_tile_cost_at(dt, m, n, k, t, device, -1);
+  double dram_share = 0.0;
+  double const base = predict_tile_cost_at(dt, m, n, k, t, device, 0, false, &dram_share);
+  // An order only saves DRAM traffic: it cannot help a tile whose launched order is not DRAM-bound.
+  if (dram_share < rules::kSwizzleMinDramShare) return base;
+  // ... and only the re-reads of A and B: with D far larger than A and B, there is little to save.
+  if (double(m + n) * double(k) * r.element_bytes < rules::kSwizzleMinReadShareOfD * double(m) * double(n) * r.output_bytes) return base;
+  if (eligible != nullptr) *eligible = true;
+  double best = base;
+  for (int along_n = 0; along_n < 2; ++along_n) {
+    // A strip as long as the whole side it is cut from is no strip: the walk becomes one column (or row)
+    // of the grid. The model counts the operand re-reads such a walk saves, but not what it costs the
+    // work-groups of a wave to read the same blocks of the other operand at once, so it is not tried;
+    // a strip is always shorter than its side.
+    double const side_tiles = detail::ceil_div(along_n != 0 ? n : m, along_n != 0 ? t.wg_n : t.wg_m);
+    for (int s = 1; s <= rules::kMaxLog2Swizzle; ++s) {
+      if (double(1 << s) >= side_tiles) break;
+      double const cost = predict_tile_cost_at(dt, m, n, k, t, device, s, along_n != 0);
+      if (cost < best * (1.0 - 1e-12)) {
+        best = cost;
+        *log2_swizzle = s;
+        if (swizzle_along_n != nullptr) *swizzle_along_n = along_n != 0;
+      }
+    }
+  }
+  // The order has to beat the launched one by a margin; the model is not exact enough for less.
+  if (best >= base * (1.0 - rules::kSwizzleMinGain)) {
+    *log2_swizzle = 0;
+    if (swizzle_along_n != nullptr) *swizzle_along_n = false;
+    return base;
+  }
+  return best;
+}
+
+/// The cost the tile ranking uses: the row-by-row order's.
+inline double predict_tile_cost(Dtype dt, int64_t m, int64_t n, int64_t k, Tile const& t, DeviceFacts const& device) {
+  return predict_tile_cost_at(dt, m, n, k, t, device, -1);
+}
+
 /////////////////////////////////////////////////////////////////////////////////////////////////
 // Selection
 /////////////////////////////////////////////////////////////////////////////////////////////////
@@ -308,6 +402,9 @@ struct Selection {
   Tile tile;
   int index;           // position of the tile in the type's list
   double predicted_cost;  // relative cost in DPAS issues; only the ranking matters
+  // Strip order of the work-groups: 0 = the order the grid launches in, s > 0 = strips of 1 << s M tiles
+  // walked across N, s < 0 = strips of 1 << -s N tiles walked down M.
+  int log2_swizzle = 0;
 };
 
 /// Bit i of an `allowed` mask stands for position i of the type's list (64 bits cover the longest list).
@@ -322,17 +419,57 @@ inline bool select_tile(Dtype dt, int64_t m, int64_t n, int64_t k, DeviceFacts c
   constexpr double kTieTolerance = 1e-12;
   DtypeList const list = dtype_list(dt);
   int best = -1;
+  int best_swizzle = 0;
   double best_cost = 0.0;
+  // The row-by-row ranking picks the tile; a tile with a strip order replaces it only when its cost in
+  // that order is lower by the same margin an order needs, so a model error in the orders cannot
+  // reshuffle the tile choice of a shape that no order helps.
+  int base = -1;
+  double base_cost = 0.0;
+  double base_best_cost = 0.0;
+  int base_swizzle = 0;
+  bool best_eligible = false;
   for (int i = 0; i < list.count; ++i) {
     if (group_size >= 0 && list.tiles[i].group_size != group_size) continue;
     if (((allowed >> i) & 1) == 0) continue;
-    double const cost = predict_tile_cost(dt, m, n, k, list.tiles[i], device);
+    double const legacy = predict_tile_cost(dt, m, n, k, list.tiles[i], device);
+    int order = 0;
+    bool along_n = false;
+    bool eligible = false;
+    double const cost = predict_tile_cost_swizzled(dt, m, n, k, list.tiles[i], device, &order, &along_n, &eligible);
+    if (base < 0 || legacy < base_cost * (1.0 - kTieTolerance)) {
+      base = i;
+      base_cost = legacy;
+      base_best_cost = cost;
+      base_swizzle = along_n ? -order : order;
+    }
     if (best < 0 || cost < best_cost * (1.0 - kTieTolerance)) {
       best = i;
       best_cost = cost;
+      best_swizzle = along_n ? -order : order;
+      best_eligible = eligible;
     }
   }
+  // A grid one tile wide (in the chosen tile's own geometry) has no strip order at all: test the
+  // tile that would replace the row-by-row winner, not the winner's own grid, else a legacy winner
+  // that happens to be one tile wide in M or N wrongly vetoes every order a narrower candidate tile
+  // would otherwise be eligible for.
+  bool const has_orders = best >= 0 && detail::ceil_div(m, list.tiles[best].wg_m) >= 2 &&
+                          detail::ceil_div(n, list.tiles[best].wg_n) >= 2;
+  // Revert to the row-by-row winner `base` when: the candidate tile is `base` already; its grid (or
+  // the gate above) rules out any order at all; the model found it ineligible; its margin over the
+  // legacy pick isn't enough; or -- the case a plain cost-formula mismatch could otherwise exploit --
+  // its own chosen order is 0, i.e. swizzling bought it nothing, so the only reason it under-cut
+  // `base` is the discrepancy between the row-by-row-order-0 branch of predict_tile_cost_at() and
+  // predict_tile_cost()'s legacy formula, not a real strip-order gain.
+  if (best >= 0 && best != base &&
+      (!has_orders || !best_eligible || best_swizzle == 0 || best_cost >= base_best_cost * (1.0 - rules::kSwizzleMinGain))) {
+    best = base;
+    best_cost = base_best_cost;
+    best_swizzle = base_swizzle;
+  }
   if (best < 0) return false;
+  out->log2_swizzle = best_swizzle;
   out->tile = list.tiles[best];
   out->index = best;
   out->predicted_cost = best_cost;

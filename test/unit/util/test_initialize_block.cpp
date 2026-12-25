@@ -34,6 +34,7 @@
 // generates the same value range on the host and copies it to the device once.
 
 #include <cmath>
+#include <set>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -117,4 +118,37 @@ TEST(InitializeBlockOnHost, fills_every_element_float_e4m3) {
 
 TEST(InitializeBlockOnHost, generates_fractional_values) {
   expect_fractional_values<true>();
+}
+
+// A non-negative fractional_bits keeps that many fractional bits, on the device as on the host:
+// every value is a multiple of 2^-fractional_bits in range, and every multiple occurs.
+template <bool OnHost>
+void expect_limited_fractional_bits(int fractional_bits) {
+  constexpr size_t kSize = 1 << 16;
+  std::vector<float> host(kSize);
+  cutlass::DeviceAllocation<float> block(kSize);
+  if constexpr (OnHost) {
+    cutlass::initialize_block_on_host(block, /*seed=*/2026, -1.0f, 1.0f, fractional_bits);
+  } else {
+    cutlass::initialize_block(block, /*seed=*/2026, -1.0f, 1.0f, fractional_bits);
+  }
+  block.copy_to_host(host.data(), host.size());
+
+  float const step = std::ldexp(1.0f, -fractional_bits);
+  std::set<float> distinct;
+  for (float value : host) {
+    EXPECT_GE(value, -1.0f);
+    EXPECT_LE(value, 1.0f);
+    EXPECT_EQ(value, std::round(value / step) * step);
+    distinct.insert(value);
+  }
+  EXPECT_EQ(distinct.size(), (size_t(2) << fractional_bits) + 1);
+}
+
+TEST(InitializeBlock, limited_fractional_bits) {
+  expect_limited_fractional_bits<false>(4);
+}
+
+TEST(InitializeBlockOnHost, limited_fractional_bits) {
+  expect_limited_fractional_bits<true>(4);
 }

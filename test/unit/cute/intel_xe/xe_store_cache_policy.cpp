@@ -35,11 +35,13 @@
 #include <cute/atom/copy_atom.hpp>
 #include <cute/atom/copy_traits_xe_2d.hpp>
 #include <cute/arch/copy_xe_2d.hpp>
+#include <cute/atom/copy_traits_xe_load_store.hpp>
 #include <cute/util/compat.hpp>
 #include <sycl/sycl.hpp>
 
 #include <cstdint>
 #include <type_traits>
+#include <vector>
 
 #include "cutlass_unit_test.h"
 #include "utils.hpp"
@@ -147,4 +149,53 @@ TEST(XE35_CuTe_Xe, XE_STORE_2D_cache_policies) {
   test_xe_store_cache_policy<XeStoreCachePolicy::kST_WB_UC>();
   // kST_WB_WB is intentionally omitted: it triggers an IGC internal compiler
   // error on the CRI toolchain, so the policy is not defined in copy_xe_2d.hpp.
+}
+
+// Per-lane XE_LOAD with LoadPolicy then XE_STORE with StorePolicy of 4 words per lane: each lane
+// copies its own words.
+template <class...>
+class XeLaneCachePolicyKernelName;
+
+template <XeLoadCachePolicy LoadPolicy, XeStoreCachePolicy StorePolicy>
+void xe_lane_cache_policy_kernel(uint32_t const* in, uint32_t* out) {
+  using Words = cute::array<uint32_t, 4>;
+  const int lane = subgroup_lane();
+  Words v;
+  XE_LOAD<Words, Words, LoadPolicy>::copy(*reinterpret_cast<Words const*>(in + 4 * lane), v);
+  XE_STORE<Words, Words, StorePolicy>::copy(v, *reinterpret_cast<Words*>(out + 4 * lane));
+}
+
+template <XeLoadCachePolicy LoadPolicy, XeStoreCachePolicy StorePolicy>
+void test_xe_lane_cache_policy() {
+  constexpr int words = 4 * SUBGROUP_SIZE;
+  std::vector<uint32_t> host_in(words);
+  for (int i = 0; i < words; ++i) {
+    host_in[i] = 0x1000u + uint32_t(i);
+  }
+  auto in = to_device(host_in);
+  auto out = to_device(std::vector<uint32_t>(words, 0xBEEFu));
+  launch<xe_lane_cache_policy_kernel<LoadPolicy, StorePolicy>,
+         XeLaneCachePolicyKernelName<std::integral_constant<XeLoadCachePolicy, LoadPolicy>,
+                                     std::integral_constant<XeStoreCachePolicy, StorePolicy>>>(
+      single_subgroup_launch(), in.data(), out.data());
+  auto got = to_host(out);
+  for (int i = 0; i < words; ++i) {
+    EXPECT_EQ(got[i], host_in[i]) << "word " << i;
+  }
+}
+
+TEST(XE35_CuTe_Xe, XE_LOAD_cache_policies_read_own_words) {
+  test_xe_lane_cache_policy<XeLoadCachePolicy::kDefault, XeStoreCachePolicy::kDefault>();
+  test_xe_lane_cache_policy<XeLoadCachePolicy::kCA_CA_UC, XeStoreCachePolicy::kDefault>();
+  test_xe_lane_cache_policy<XeLoadCachePolicy::kCA_UC_UC, XeStoreCachePolicy::kDefault>();
+  test_xe_lane_cache_policy<XeLoadCachePolicy::kUC_UC_UC, XeStoreCachePolicy::kDefault>();
+  test_xe_lane_cache_policy<XeLoadCachePolicy::kCA_CA_CA, XeStoreCachePolicy::kDefault>();
+  test_xe_lane_cache_policy<XeLoadCachePolicy::kST_CA_CA, XeStoreCachePolicy::kDefault>();
+}
+
+TEST(XE35_CuTe_Xe, XE_STORE_cache_policies_write_own_words) {
+  test_xe_lane_cache_policy<XeLoadCachePolicy::kDefault, XeStoreCachePolicy::kUC_UC_UC>();
+  test_xe_lane_cache_policy<XeLoadCachePolicy::kDefault, XeStoreCachePolicy::kUC_WB_WB>();
+  test_xe_lane_cache_policy<XeLoadCachePolicy::kDefault, XeStoreCachePolicy::kWB_WB_UC>();
+  test_xe_lane_cache_policy<XeLoadCachePolicy::kDefault, XeStoreCachePolicy::kST_UC_UC>();
 }
