@@ -34,7 +34,7 @@
 
 #include <sycl/sycl.hpp>
 #include <cute/util/compat.hpp>
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include "xe35_grf_request.hpp"
 #include <cute/tensor.hpp>
 #include "cutlass/kernel_hardware_info.h"
 #include "cutlass/platform/platform.h"
@@ -4070,13 +4070,12 @@ void kernel_launcher(
   const int xe_core_count = xe_core_count_of(queue.get_device());
 
   namespace syclex = sycl::ext::oneapi::experimental;
-  namespace intelex = sycl::ext::intel::experimental;
   syclex::properties kernel_props{
       syclex::sub_group_size<cute::detail::subgroup_size>,
 #if defined(XPU_ENABLED_XE3P)
-      intelex::grf_size<512>
+      xe35_grf::request<512>()
 #else
-      intelex::grf_size<256>
+      xe35_grf::request<256>()
 #endif
   };
 

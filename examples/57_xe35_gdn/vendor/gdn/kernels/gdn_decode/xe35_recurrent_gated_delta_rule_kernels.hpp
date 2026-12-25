@@ -52,7 +52,7 @@
 */
 
 #include <sycl/sycl.hpp>
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include "xe35_grf_request.hpp"
 
 // CUTE_DEVICE / CUTE_UNROLL, and the XE_LOAD / XE_STORE atoms of the fp32 state path.
 #include <cute/config.hpp>
@@ -621,10 +621,9 @@ void launch_recurrent(
   static_assert(KBucket == 2 || KBucket == 4 || KBucket == 8,
                 "supported KBucket = head_k_dim/16 is 2, 4, or 8 (Dk 32, 64, 128)");
   namespace syclex = sycl::ext::oneapi::experimental;
-  namespace intelex = sycl::ext::intel::experimental;
 
   syclex::properties props{syclex::sub_group_size<sub_group_size>,
-                           intelex::grf_size<Tile::grf_size>};
+                           xe35_grf::request<Tile::grf_size>()};
 
   const int num_v_buckets = (p.head_v_dim + Tile::v_dim_per_group - 1) / Tile::v_dim_per_group;
   sycl::range<3> local(1, 1, Tile::group_size);

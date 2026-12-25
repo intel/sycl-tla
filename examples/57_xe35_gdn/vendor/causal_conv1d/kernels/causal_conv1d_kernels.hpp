@@ -40,7 +40,7 @@
 #include "causal_conv1d/kernels/causal_conv1d.hpp"
 #include <algorithm>
 #include <cstdint>
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include "xe35_grf_request.hpp"
 
 /*
   The per-block device code shared by every tiled causal conv1d prefill:
@@ -1028,8 +1028,7 @@ constexpr int kCommitGrf = 128;
 template <int Grf>
 inline auto make_kernel_props() {
   namespace syclex = sycl::ext::oneapi::experimental;
-  namespace intelex = sycl::ext::intel::experimental;
-  return syclex::properties{syclex::sub_group_size<kSubGroupSize>, intelex::grf_size<Grf>};
+  return syclex::properties{syclex::sub_group_size<kSubGroupSize>, xe35_grf::request<Grf>()};
 }
 
 /// A kernel body that carries its launch properties through get(properties_tag),
