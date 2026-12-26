@@ -39,6 +39,11 @@ add_compile_definitions(
 )
 
 if(SYCL_INTEL_TARGET)
+# Some IGC releases crash on named barriers; see cmake/DetectXeNamedBarrier.cmake.
+set(XE_NAMED_BARRIER_TESTS)
+if(CUTLASS_SYCL_NAMED_BARRIER_ENABLED)
+  set(XE_NAMED_BARRIER_TESTS xe_named_barrier.cpp)
+endif()
 cutlass_test_unit_add_executable(
   cutlass_test_unit_cute_intel_xe
   copy_1d.cpp
@@ -56,7 +61,7 @@ cutlass_test_unit_add_executable(
   quantize_block_wise.cpp
   dequantize.cpp
   conv1d_dw.cpp
-  xe_named_barrier.cpp
+  ${XE_NAMED_BARRIER_TESTS}
 )
 # bfloat16_t <-> float on every encoding. Its own executable so the CRI hardware CI can run it
 # without the rest of the CuTe unit tests.
@@ -70,10 +75,12 @@ cutlass_test_unit_add_executable(
   xe_subgroup_hreduce.cpp
 )
 # Named barrier SLM ordering race guard; its own executable so the CRI hardware CI can run it.
+if(CUTLASS_SYCL_NAMED_BARRIER_ENABLED)
 cutlass_test_unit_add_executable(
   cutlass_test_unit_cute_intel_xe_named_barrier_slm_ordering
   xe_named_barrier_slm_ordering.cpp
 )
+endif()
 # The atoms below have one executable each, so each device image holds only its own kernels.
 # Their Xe35-only cases (L1.L2.L3 cache policies) are compiled for Xe35 only.
 cutlass_test_unit_add_executable(
