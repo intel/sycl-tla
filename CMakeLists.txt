@@ -145,6 +145,7 @@ if (CUTLASS_ENABLE_SYCL)
     intel_gpu_bmg_g21
     intel_gpu_bmg_g31
     bmg
+    intel_gpu_ptl_h
     intel_gpu_cri
     cri
   )
