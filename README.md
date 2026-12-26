@@ -128,6 +128,7 @@ SYCL*TLA runs successfully on the following Intel GPUs.
 |---|---|
 |Intel Data Center GPU Max Series            |Xe-HPC|
 |Intel Arc GPU B580 Graphics                       |Xe2|
+|Intel Core Ultra with Panther Lake H graphics (`intel_gpu_ptl_h`, not tested in CI) |Xe3|
 
 ## Validated Software Configurations
 
@@ -135,8 +136,27 @@ We are regularly testing following setup in CI.
 
 |**Platform**|**Operating System** | **DPC++ Compiler** | **G++** | **Intel Compute Runtime** |**Intel Graphics Compiler** |
 |-----------------|----------|-----------------|--------|---------------------|-----------------------|
-|Xe-HPC| Ubuntu 24.04 |2025.3+ |G++13  | 25.48 | 2.24 |
-|Xe2| Ubuntu 25.04 |2025.3+  |G++13  | 26.01 | 2.27 |
+|Xe-HPC| Ubuntu 24.04 |2025.3+ |G++13  | 26.44 | 2.43.10 |
+|Xe2| Ubuntu 26.04 |2025.3+  |G++13  | 26.44 | 2.43.10 |
+
+## Recommended Graphics Driver
+
+We recommend the current Intel graphics driver from the
+[intel-graphics PPA](https://launchpad.net/~kobuk-team/+archive/ubuntu/intel-graphics), which CI uses:
+
+```bash
+sudo add-apt-repository ppa:kobuk-team/intel-graphics
+sudo apt update
+sudo apt install libze-intel-gpu1 intel-ocloc intel-opencl-icd
+```
+
+The driver packages of a Linux distribution can be older. Named barriers need the Intel Graphics Compiler
+2.36.0 or newer. Older ones fail to compile them, for example version 2.28.4 of Ubuntu 26.04
+(`longjmp causes uninitialized stack frame`). CMake
+detects this for ahead-of-time targets, and the Stream-K kernels then use a work-group barrier instead. The
+line `Xe named barriers: ON` or `OFF` in the CMake output shows the result.
+Set `-DCUTLASS_SYCL_NAMED_BARRIER=ON` or `OFF` to choose yourself. For the `spir64` target the default is
+`OFF`, because the driver that compiles the kernels is not known at build time.
 
 
 
