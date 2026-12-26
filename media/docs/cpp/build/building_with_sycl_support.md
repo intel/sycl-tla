@@ -22,7 +22,7 @@ Only Linux platforms are supported.
 
 To build SYCL*TLA support for Intel GPUs, you need the DPC++ compiler;
 you can use the latest open source [[nightly build](https://github.com/intel/llvm/releases)] 
-or a oneAPI toolkit from 2025.1 onwards. Intel Compute Runtime 25.13 (with Intel Graphics Compiler 2.10.10) is required. At the time of the release it can be installed from [intel-graphics-staging](https://launchpad.net/~kobuk-team/+archive/ubuntu/intel-graphics-staging). Installation from [intel-graphics](https://launchpad.net/~kobuk-team/+archive/ubuntu/intel-graphics) is recommended when it is available there.
+or a oneAPI toolkit from 2025.1 onwards. For the Intel Compute Runtime and Intel Graphics Compiler, see the minimum requirements, tested versions and [recommended graphics driver](../../../../README.md#recommended-graphics-driver) in the README.
 
 Building the tests and the examples requires oneMKL for random number generation.
 
