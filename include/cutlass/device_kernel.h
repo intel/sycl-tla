@@ -56,6 +56,15 @@
 #  endif
 #endif
 
+// The host pass of a SYCL build only needs the signatures of the kernel functions below. Naming one as
+// a template argument of compat::launch also instantiates its body, which is expensive, so the bodies
+// are left empty there. The kernel arguments live in the launch functor and do not depend on the body.
+#if defined(CUTLASS_ENABLE_SYCL) && !defined(__SYCL_DEVICE_ONLY__)
+#  define CUTLASS_SKIP_KERNEL_BODY 1
+#else
+#  define CUTLASS_SKIP_KERNEL_BODY 0
+#endif
+
 ////////////////////////////////////////////////////////////////////////////////
 
 namespace cutlass {
@@ -73,6 +82,7 @@ template <typename  T>                                                          
 #if defined(CUTLASS_ENABLE_SYCL) && !defined(SYCL_EXT_ONEAPI_WORK_GROUP_SCRATCH_MEMORY)
 template <typename Operator>
 void Kernel(typename Operator::Params params, char* smem) {
+#if !CUTLASS_SKIP_KERNEL_BODY
   // Dynamic shared memory base pointer
   int* SharedStorageBase = reinterpret_cast<int*>(smem);
   // Declare pointer to dynamic shared memory.
@@ -83,11 +93,13 @@ void Kernel(typename Operator::Params params, char* smem) {
 
   op(params, *shared_storage);
   cutlass::arch::synclog_print();
+#endif // !CUTLASS_SKIP_KERNEL_BODY
 }
 #else
 template <typename Operator>
 CUTLASS_GLOBAL
 void Kernel(typename Operator::Params params) {
+#if !CUTLASS_SKIP_KERNEL_BODY
   // Dynamic shared memory base pointer
 #if defined(CUTLASS_ENABLE_SYCL)
   int* SharedStorageBase = static_cast<int*>(
@@ -103,6 +115,7 @@ void Kernel(typename Operator::Params params) {
 
   op(params, *shared_storage);
   cutlass::arch::synclog_print();
+#endif // !CUTLASS_SKIP_KERNEL_BODY
 }
 #endif
 
@@ -110,6 +123,7 @@ void Kernel(typename Operator::Params params) {
 #if defined(CUTLASS_ENABLE_SYCL) && !defined(SYCL_EXT_ONEAPI_WORK_GROUP_SCRATCH_MEMORY)
 template <typename Operator>
 void Kernel2(typename Operator::Params params, char* smem) {
+#if !CUTLASS_SKIP_KERNEL_BODY
   // Dynamic shared memory base pointer
   int* SharedStorageBase = reinterpret_cast<int*>(smem);
   // Declare pointer to dynamic shared memory.
@@ -118,12 +132,13 @@ void Kernel2(typename Operator::Params params, char* smem) {
 
   Operator::invoke(params, *shared_storage);
   cutlass::arch::synclog_print();
-
+#endif // !CUTLASS_SKIP_KERNEL_BODY
 }
 #else
 template <typename Operator>
 CUTLASS_GLOBAL
 void Kernel2(typename Operator::Params params) {
+#if !CUTLASS_SKIP_KERNEL_BODY
   // Dynamic shared memory base pointer
 #if defined(CUTLASS_ENABLE_SYCL)
   int* SharedStorageBase = static_cast<int*>(
@@ -138,7 +153,7 @@ void Kernel2(typename Operator::Params params) {
 
   Operator::invoke(params, *shared_storage);
   cutlass::arch::synclog_print();
-
+#endif // !CUTLASS_SKIP_KERNEL_BODY
 }
 #endif
 
@@ -154,9 +169,11 @@ void Kernel2(typename Operator::Params params) {
 template <typename Operator>
 void device_kernel(typename Operator::Params const& params, sycl::local_ptr<char> smem)
 {
+#if !CUTLASS_SKIP_KERNEL_BODY
   Operator op;
   op(params, smem);
   cutlass::arch::synclog_print();
+#endif // !CUTLASS_SKIP_KERNEL_BODY
 }
 #else
 template <typename Operator>
@@ -171,6 +188,7 @@ void device_kernel(typename Operator::Params const& params)
 void device_kernel(CUTLASS_GRID_CONSTANT typename Operator::Params const params)
 #endif
 {
+#if !CUTLASS_SKIP_KERNEL_BODY
   // Dynamic shared memory base pointer
 #if defined(CUTLASS_ENABLE_SYCL)
   char* smem = static_cast<char*>(sycl::ext::oneapi::experimental::get_work_group_scratch_memory());
@@ -180,6 +198,7 @@ void device_kernel(CUTLASS_GRID_CONSTANT typename Operator::Params const params)
   Operator op;
   op(params, smem);
   cutlass::arch::synclog_print();
+#endif // !CUTLASS_SKIP_KERNEL_BODY
 }
 #endif // defined(CUTLASS_ENABLE_SYCL) && !defined(SYCL_EXT_ONEAPI_WORK_GROUP_SCRATCH_MEMORY)
 
