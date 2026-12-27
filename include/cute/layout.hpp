@@ -146,28 +146,64 @@ struct Layout
   CUTE_HOST_DEVICE constexpr
   decltype(auto)
   shape() {
-    return get<0,I...>(static_cast<cute::tuple<Shape, Stride>&>(*this));
+    if constexpr (sizeof...(I) == 0) {   // Shortcut to avoid the overload set of get
+      if constexpr (is_empty<Shape>::value) {
+        return Shape{};
+      } else {
+        return eso::getr<Shape&, 0>(static_cast<cute::tuple<Shape, Stride>&>(*this));
+      }
+    } else {
+      return get<I...>(this->shape());
+    }
+    CUTE_GCC_UNREACHABLE;
   }
 
   template <int... I>
   CUTE_HOST_DEVICE constexpr
   decltype(auto)
   shape() const {
-    return get<0,I...>(static_cast<cute::tuple<Shape, Stride> const&>(*this));
+    if constexpr (sizeof...(I) == 0) {   // Shortcut to avoid the overload set of get
+      if constexpr (is_empty<Shape>::value) {
+        return Shape{};
+      } else {
+        return eso::getr<Shape const&, 0>(static_cast<cute::tuple<Shape, Stride> const&>(*this));
+      }
+    } else {
+      return get<I...>(this->shape());
+    }
+    CUTE_GCC_UNREACHABLE;
   }
 
   template <int... I>
   CUTE_HOST_DEVICE constexpr
   decltype(auto)
   stride() {
-    return get<1,I...>(static_cast<cute::tuple<Shape, Stride>&>(*this));
+    if constexpr (sizeof...(I) == 0) {   // Shortcut to avoid the overload set of get
+      if constexpr (is_empty<Stride>::value) {
+        return Stride{};
+      } else {
+        return eso::getr<Stride&, 1>(static_cast<cute::tuple<Shape, Stride>&>(*this));
+      }
+    } else {
+      return get<I...>(this->stride());
+    }
+    CUTE_GCC_UNREACHABLE;
   }
 
   template <int... I>
   CUTE_HOST_DEVICE constexpr
   decltype(auto)
   stride() const {
-    return get<1,I...>(static_cast<cute::tuple<Shape, Stride> const&>(*this));
+    if constexpr (sizeof...(I) == 0) {   // Shortcut to avoid the overload set of get
+      if constexpr (is_empty<Stride>::value) {
+        return Stride{};
+      } else {
+        return eso::getr<Stride const&, 1>(static_cast<cute::tuple<Shape, Stride> const&>(*this));
+      }
+    } else {
+      return get<I...>(this->stride());
+    }
+    CUTE_GCC_UNREACHABLE;
   }
 
   //
