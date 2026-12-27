@@ -70,7 +70,7 @@ crd2idx_ttt(Coord  const& coord,
             Shape  const& shape,
             Stride const& stride, seq<Is...>)
 {
-  return (... + crd2idx(get<Is>(coord), get<Is>(shape), get<Is>(stride)));
+  return (... + crd2idx(detail::at<Is>(coord), detail::at<Is>(shape), detail::at<Is>(stride)));
 }
 
 template <class CInt, class STuple, class DTuple, int I0, int... Is>
@@ -81,13 +81,13 @@ crd2idx_itt(CInt   const& coord,
             DTuple const& stride, seq<I0,Is...>)
 {
   if constexpr (sizeof...(Is) == 0) {  // Avoid recursion and mod on single/last iter
-    return crd2idx(coord, get<I0>(shape), get<I0>(stride));
+    return crd2idx(coord, detail::at<I0>(shape), detail::at<I0>(stride));
   } else if constexpr (is_constant<0, CInt>::value) {
-    return crd2idx(_0{}, get<I0>(shape), get<I0>(stride))
-         + (_0{} + ... + crd2idx(_0{}, get<Is>(shape), get<Is>(stride)));
+    return crd2idx(_0{}, detail::at<I0>(shape), detail::at<I0>(stride))
+         + (_0{} + ... + crd2idx(_0{}, detail::at<Is>(shape), detail::at<Is>(stride)));
   } else {                             // General case
-    auto [div, mod] = divmod(coord, product(get<I0>(shape)));
-    return crd2idx(mod, get<I0>(shape), get<I0>(stride))
+    auto [div, mod] = divmod(coord, product(detail::at<I0>(shape)));
+    return crd2idx(mod, detail::at<I0>(shape), detail::at<I0>(stride))
          + crd2idx_itt(div, shape, stride, seq<Is...>{});
   }
 
@@ -132,9 +132,9 @@ crd2idx_horner(CTuple const& coord,
                STuple const& shape, seq<I0,Is...>)
 {
   if constexpr (sizeof...(Is) == 0) {  // No recursion on single/last iter
-    return get<I0>(coord);
+    return detail::at<I0>(coord);
   } else {                             // General case
-    return get<I0>(coord) + get<I0>(shape) * crd2idx_horner(coord, shape, seq<Is...>{});
+    return detail::at<I0>(coord) + detail::at<I0>(shape) * crd2idx_horner(coord, shape, seq<Is...>{});
   }
 
   CUTE_GCC_UNREACHABLE;
@@ -316,8 +316,8 @@ struct CompactLambda<LayoutLeft>
   template <class Init, class Shape>
   CUTE_HOST_DEVICE constexpr auto
   operator()(Init const& init, Shape const& si) {
-    auto result = detail::compact<LayoutLeft>(si, get<1>(init));
-    return cute::make_tuple(append(get<0>(init), get<0>(result)), get<1>(result));  // Append
+    auto result = detail::compact<LayoutLeft>(si, detail::at<1>(init));
+    return cute::make_tuple(append(detail::at<0>(init), detail::at<0>(result)), detail::at<1>(result));  // Append
   }
 
   template <class Shape>
@@ -331,8 +331,8 @@ struct CompactLambda<LayoutRight>
   template <class Init, class Shape>
   CUTE_HOST_DEVICE constexpr auto
   operator()(Init const& init, Shape const& si) {
-    auto result = detail::compact<LayoutRight>(si, get<1>(init));
-    return cute::make_tuple(prepend(get<0>(init), get<0>(result)), get<1>(result));  // Prepend
+    auto result = detail::compact<LayoutRight>(si, detail::at<1>(init));
+    return cute::make_tuple(prepend(detail::at<0>(init), detail::at<0>(result)), detail::at<1>(result));  // Prepend
   }
 
   template <class Shape>
@@ -354,7 +354,7 @@ compact_major(Shape   const& shape,
     // Recurse to apply to the terminals of current
     return transform(shape, current, [&](auto const& s, auto const& c){ return compact_major<Major>(s,c); });
   } else {
-    return get<0>(detail::compact<Major>(shape, current));
+    return detail::at<0>(detail::compact<Major>(shape, current));
   }
 
   CUTE_GCC_UNREACHABLE;
@@ -491,11 +491,11 @@ CUTE_HOST_DEVICE constexpr
 void
 increment(Coord& coord, Shape const& shape, Order const& order)
 {
-  ++basis_get(get<0>(order), coord);
+  ++basis_get(detail::at<0>(order), coord);
   cute::for_each(make_range<1, tuple_size<Order>::value>{}, [&](auto i){
     if (basis_get(get<i-1>(order), coord) == basis_get(get<i-1>(order), shape)) {
       basis_get(get<i-1>(order), coord) = 0;
-      ++basis_get(get<i>(order), coord);
+      ++basis_get(detail::at<i>(order), coord);
     }
   });
 }
@@ -562,7 +562,7 @@ make_coord_iterator(Coord const& coord, Shape const& shape)
   static_assert(is_congruent<Order, Shape>::value);
   auto flat_order  = flatten_to_tuple(Order{});
   auto inv_order   = transform(make_seq<rank(flat_order)>{}, [&](auto i){ return find(flat_order, i); });
-  auto basis_order = transform_leaf(inv_order, [&](auto i) { return get<i>(flatten_to_tuple(make_basis_like(shape))); });
+  auto basis_order = transform_leaf(inv_order, [&](auto i) { return detail::at<i>(flatten_to_tuple(make_basis_like(shape))); });
   return ForwardCoordIterator<Coord,Shape,decltype(basis_order)>{coord,shape};
 }
 

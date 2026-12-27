@@ -513,8 +513,8 @@ make_fragment_like(Layout<Shape,Stride> const& layout)
   if constexpr (is_arithmetic_tuple_like<decltype(layout(0))>::value) {
     return make_fragment_like(project_strides(layout));
   } else if constexpr (R > 1 && is_static<Shape>::value) {
-    return tiled_product(make_layout(get<0>(layout.shape()),
-                                     compact_major<LayoutLeft>(filter_zeros(get<0>(layout.stride()), get<0>(layout.shape())))),
+    return tiled_product(make_layout(detail::at<0>(layout.shape()),
+                                     compact_major<LayoutLeft>(filter_zeros(detail::at<0>(layout.stride()), detail::at<0>(layout.shape())))),
                          make_ordered_layout(take<1,R>(layout.shape()), take<1,R>(layout.stride())));
   } else {
     return make_layout(layout.shape());
@@ -549,7 +549,7 @@ make_identity_layout(Shape const& shape)
 //
 
 // Return the Is...th sublayout.
-// For Is... = <I0,I1,...,IN>, equivalent to get<IN>(...get<I1>(get<I0>(layout)))
+// For Is... = <I0,I1,...,IN>, equivalent to get<IN>(...get<I1>(detail::at<I0>(layout)))
 template <size_t... Is, class Shape, class Stride>
 CUTE_HOST_DEVICE constexpr
 auto
@@ -833,7 +833,7 @@ CUTE_HOST_DEVICE constexpr
 auto
 transform_layout(Tuple const& t, F&& f, seq<I...>)
 {
-  return make_layout(f(get<I>(t))...);
+  return make_layout(f(detail::at<I>(t))...);
 }
 
 template <class Tuple0, class Tuple1, class F, int... I, int... I0, int... I1>
@@ -841,7 +841,7 @@ CUTE_HOST_DEVICE constexpr
 auto
 transform_layout(Tuple0 const& t0, Tuple1 const& t1, F&& f, seq<I...>, seq<I0...>, seq<I1...>)
 {
-  return make_layout(f(get<I>(t0),get<I>(t1))..., get<I0>(t0)..., get<I1>(t1)...);
+  return make_layout(f(detail::at<I>(t0),detail::at<I>(t1))..., detail::at<I0>(t0)..., detail::at<I1>(t1)...);
 }
 
 } // end namespace detail
@@ -872,7 +872,7 @@ transform_layout(Tuple0 const& t0, Tuple1 const& t1, F&& f)
 namespace detail {
 
 // Look at each element and the front of the stack (in order of priority)
-// front(NewLayout)  get<I>(Layout)
+// front(NewLayout)  detail::at<I>(Layout)
 //      s0:d0           _1:d1     =>  continue
 //      _1:d0           s1:d1     =>  replace_front    s1:d1
 //      s0:s1*d1        s1:d1     =>  replace_front s0*s1:d1
@@ -892,23 +892,23 @@ bw_coalesce(OldShape const& old_shape, OldStride const& old_stride,
     } else {
       return Layout<NewShape,NewStride>{new_shape,new_stride};
     }
-  } else if constexpr (is_constant<1, decltype(get<I>(old_shape))>::value) {
+  } else if constexpr (is_constant<1, decltype(detail::at<I>(old_shape))>::value) {
     // shape<I>(layout) == _1, skip it and continue
     return bw_coalesce<I-1>(old_shape, old_stride, new_shape, new_stride);
   } else if constexpr (is_constant<1, NewShape>::value) {
     // Replace our shape-1 with anything (Can only happen on input new_shape/new_stride)
-    return bw_coalesce<I-1>(old_shape, old_stride, get<I>(old_shape), get<I>(old_stride));
-  } else if constexpr (is_static<decltype(get<0>(new_shape))>::value &&
-                       is_constant<true, decltype(get<I>(old_shape) * get<I>(old_stride) == get<0>(new_stride))>::value) {
+    return bw_coalesce<I-1>(old_shape, old_stride, detail::at<I>(old_shape), detail::at<I>(old_stride));
+  } else if constexpr (is_static<decltype(detail::at<0>(new_shape))>::value &&
+                       is_constant<true, decltype(detail::at<I>(old_shape) * detail::at<I>(old_stride) == detail::at<0>(new_stride))>::value) {
     // Merge modes because the shapes and strides match
     return bw_coalesce<I-1>(old_shape, old_stride,
-                            replace_front(new_shape,  get<I>(old_shape) * get<0>(new_shape)),
-                            replace_front(new_stride, get<I>(old_stride)));
+                            replace_front(new_shape,  detail::at<I>(old_shape) * detail::at<0>(new_shape)),
+                            replace_front(new_stride, detail::at<I>(old_stride)));
   } else {
     // Can't replace or merge, so prepend a new mode
     return bw_coalesce<I-1>(old_shape, old_stride,
-                            prepend(new_shape,  get<I>(old_shape)),
-                            prepend(new_stride, get<I>(old_stride)));
+                            prepend(new_shape,  detail::at<I>(old_shape)),
+                            prepend(new_stride, detail::at<I>(old_stride)));
   }
 
   CUTE_GCC_UNREACHABLE;
@@ -930,10 +930,10 @@ coalesce_x(Layout<Shape,Stride> const& layout)
   auto flat_stride = flatten(layout.stride());
 
   constexpr int R = decltype(rank(flat_shape))::value;
-  if constexpr (is_constant<1, decltype(get<R-1>(flat_shape))>::value) {
-    CUTE_RETURN_BY_TYPE_IF_STATIC(detail::bw_coalesce<R-2>(flat_shape, flat_stride,             Int<2>{}, get<R-1>(flat_stride)));
+  if constexpr (is_constant<1, decltype(detail::at<R-1>(flat_shape))>::value) {
+    CUTE_RETURN_BY_TYPE_IF_STATIC(detail::bw_coalesce<R-2>(flat_shape, flat_stride,             Int<2>{}, detail::at<R-1>(flat_stride)));
   } else {
-    CUTE_RETURN_BY_TYPE_IF_STATIC(detail::bw_coalesce<R-2>(flat_shape, flat_stride, get<R-1>(flat_shape), get<R-1>(flat_stride)));
+    CUTE_RETURN_BY_TYPE_IF_STATIC(detail::bw_coalesce<R-2>(flat_shape, flat_stride, detail::at<R-1>(flat_shape), detail::at<R-1>(flat_stride)));
   }
 
   CUTE_GCC_UNREACHABLE;
@@ -971,7 +971,7 @@ coalesce(Layout<Shape,Stride> const& layout)
   auto flat_stride = flatten(layout.stride());
 
   constexpr int R = decltype(rank(flat_shape))::value;
-  CUTE_RETURN_BY_TYPE_IF_STATIC(detail::bw_coalesce<R-2>(flat_shape, flat_stride, get<R-1>(flat_shape), get<R-1>(flat_stride)));
+  CUTE_RETURN_BY_TYPE_IF_STATIC(detail::bw_coalesce<R-2>(flat_shape, flat_stride, detail::at<R-1>(flat_shape), detail::at<R-1>(flat_stride)));
 }
 
 // Apply coalesce at the terminals of trg_profile
@@ -1171,13 +1171,13 @@ composition_impl(LShape const& lhs_shape, [[maybe_unused]] LStride const& lhs_st
                    //auto [result_shape, result_stride, rest_shape, rest_stride] = init;
                    //auto [curr_shape, curr_stride] = curr;
                    // Unpack inputs
-                   auto result_shape  = get<0>(init);
-                   auto result_stride = get<1>(init);
-                   auto rest_shape    = get<2>(init);
-                   auto rest_stride   = get<3>(init);
+                   auto result_shape  = detail::at<0>(init);
+                   auto result_stride = detail::at<1>(init);
+                   auto rest_shape    = detail::at<2>(init);
+                   auto rest_stride   = detail::at<3>(init);
 
-                   auto curr_shape  = get<curr_i>(lhs_shape);
-                   [[maybe_unused]] auto curr_stride = get<curr_i>(lhs_stride);
+                   auto curr_shape  = detail::at<curr_i>(lhs_shape);
+                   [[maybe_unused]] auto curr_stride = detail::at<curr_i>(lhs_stride);
 
                    // Strong divisibility condition -- requires composition to be statically verifiable.
                    //CUTE_STATIC_ASSERT_V(((rest_stride % curr_shape) == Int<0>{}) or (rest_stride < curr_shape), "Stride Divisibility Condition");
@@ -1224,13 +1224,13 @@ composition_impl(LShape const& lhs_shape, [[maybe_unused]] LStride const& lhs_st
                  });
 
     if constexpr (tuple_size<decltype(result_shape)>::value == 0) {
-      return Layout{rest_shape, rest_stride * get<R-1>(lhs_stride)};
+      return Layout{rest_shape, rest_stride * detail::at<R-1>(lhs_stride)};
     } else
     if constexpr (is_constant<1, decltype(rest_shape)>::value) {
       return Layout{unwrap(result_shape), unwrap(result_stride)};
     } else {
       return Layout{append(result_shape,  rest_shape),
-                    append(result_stride, rest_stride * get<R-1>(lhs_stride))};
+                    append(result_stride, rest_stride * detail::at<R-1>(lhs_stride))};
     }
   }
 
@@ -1309,8 +1309,8 @@ complement(Shape const& shape, Stride const& stride, CoTarget const& cotarget)
               auto [shape, stride, result_shape, result_stride] = init;
               auto min_stride = cute::min(stride);
               auto min_idx    = cute::find(stride, min_stride);
-              auto new_shape  = min_stride / get<i>(result_stride);
-              auto new_stride = min_stride * get<min_idx>(shape);
+              auto new_shape  = min_stride / detail::at<i>(result_stride);
+              auto new_stride = min_stride * detail::at<min_idx>(shape);
               static_assert(not is_constant<0, decltype(new_shape)>::value, "Non-injective Layout detected in complement.");
 
               return cute::make_tuple(remove<min_idx>(shape),              // Remove the min_idx from shape
@@ -1320,12 +1320,12 @@ complement(Shape const& shape, Stride const& stride, CoTarget const& cotarget)
             });
 
     // Append the last shape mode
-    auto new_shape    = get<0>(stride_) / get<R-1>(result_stride);         // new shape  = min_stride / last_stride
+    auto new_shape    = detail::at<0>(stride_) / detail::at<R-1>(result_stride);         // new shape  = min_stride / last_stride
     static_assert(not is_constant<0, decltype(new_shape)>::value, "Non-injective Layout detected in complement.");
     auto result_shape = append(result_shape_, new_shape);
 
     // Compute the rest_shape and rest_stride
-    auto new_stride  = get<0>(stride_) * get<0>(shape_);                   // new stride = min_stride * curr_shape
+    auto new_stride  = detail::at<0>(stride_) * detail::at<0>(shape_);                   // new stride = min_stride * curr_shape
     auto rest_shape  = coalesce(ceil_div(cotarget, new_stride));
     auto rest_stride = compact_major<LayoutLeft>(rest_shape, new_stride);
 
@@ -1386,7 +1386,7 @@ right_inverse(Layout<Shape,Stride> const& layout)
   // Filter out any dynamic strides
   [[maybe_unused]] auto filtered_seq    = filter_tuple(make_seq<rank(lstride)>{}, lstride, [](auto i, auto d) {
                                                          return conditional_return<is_static_v<decltype(d)>>(cute::tuple{i}, cute::tuple<>{}); });
-  [[maybe_unused]] auto filtered_stride = transform(filtered_seq, [&](auto i) { return get<i>(lstride); });
+  [[maybe_unused]] auto filtered_stride = transform(filtered_seq, [&](auto i) { return detail::at<i>(lstride); });
 
   // Sort by strides
   using Sorted = detail::SortByKey<decltype(filtered_stride), decltype(filtered_seq)>;
@@ -1395,13 +1395,13 @@ right_inverse(Layout<Shape,Stride> const& layout)
 
   auto [result_shape, result_stride, curr] = cute::fold(sorted_seq, tuple<tuple<_1>,tuple<_0>,_1>{},
     [&](auto const& init, auto i) {
-      [[maybe_unused]] auto ishape  = get<i>(lshape);
-      [[maybe_unused]] auto istride = get<i>(lstride);
-      [[maybe_unused]] auto curr_stride = get<2>(init);
+      [[maybe_unused]] auto ishape  = detail::at<i>(lshape);
+      [[maybe_unused]] auto istride = detail::at<i>(lstride);
+      [[maybe_unused]] auto curr_stride = detail::at<2>(init);
 
       if constexpr (is_constant<decltype(istride)::value, decltype(curr_stride)>::value) {
-        return make_tuple(append(get<0>(init),  ishape),                // result_shape
-                          append(get<1>(init), get<i>(preprod_shape)),  // result_stride
+        return make_tuple(append(detail::at<0>(init),  ishape),                // result_shape
+                          append(detail::at<1>(init), detail::at<i>(preprod_shape)),  // result_stride
                           ishape * istride);
       } else {
         return init;
@@ -1450,18 +1450,18 @@ left_inverse(Layout<Shape,Stride> const& layout)
 
   auto [result_shape, result_stride] = cute::fold(sorted_seq, tuple<tuple<>,tuple<_0>>{},
     [&](auto const& init, auto i) {
-      [[maybe_unused]] auto istride = get<i>(lstride);
+      [[maybe_unused]] auto istride = detail::at<i>(lstride);
 
       if constexpr (is_constant<0, decltype(istride)>::value) {
         return init;
       } else {
-        auto result_shape  = get<0>(init);
-        auto result_stride = get<1>(init);
+        auto result_shape  = detail::at<0>(init);
+        auto result_stride = detail::at<1>(init);
 
         CUTE_STATIC_ASSERT_V((istride % size(result_shape)) == Int<0>{}, "Left inverse divisibility condition");
 
         return make_tuple(append(result_shape,  istride / size(result_shape)),
-                          append(result_stride, get<i>(preprod_shape)));
+                          append(result_stride, detail::at<i>(preprod_shape)));
       }
 
       CUTE_GCC_UNREACHABLE;
@@ -1600,7 +1600,7 @@ nullspace(Layout<Shape,Stride> const& layout)
   // Select all indices corresponding to stride-0s
   auto iseq = cute::fold(make_seq<rank_v<decltype(flat_stride)>>{}, cute::tuple<>{},
                          [&](auto init, auto i){
-                           if constexpr (is_constant_v<0, decltype(get<i>(flat_stride))>) { return append(init, i); }
+                           if constexpr (is_constant_v<0, decltype(detail::at<i>(flat_stride))>) { return append(init, i); }
                            else                                                           { return init;            }
                            CUTE_GCC_UNREACHABLE;
                          });
@@ -1611,8 +1611,8 @@ nullspace(Layout<Shape,Stride> const& layout)
     // Generate the corresponding new strides and construct
     auto flat_shape = flatten(layout.shape());
     auto rstride = compact_major<LayoutLeft>(flat_shape);
-    return make_layout(unwrap(transform(iseq, [&](auto i) { return get<i>(flat_shape); })),
-                       unwrap(transform(iseq, [&](auto i) { return get<i>(rstride); })));
+    return make_layout(unwrap(transform(iseq, [&](auto i) { return detail::at<i>(flat_shape); })),
+                       unwrap(transform(iseq, [&](auto i) { return detail::at<i>(rstride); })));
   }
 
   CUTE_GCC_UNREACHABLE;
@@ -1850,7 +1850,7 @@ blocked_product(Layout<TShape,TStride> const& block,
 
   auto result = logical_product(append<R>(block), append<R>(tiler));
 
-  return zip(get<0>(result), get<1>(result));
+  return zip(detail::at<0>(result), detail::at<1>(result));
 }
 
 // raked_product -- Reproduce a block over a tiler with block-interleaving.
@@ -1868,7 +1868,7 @@ raked_product(Layout<TShape,TStride> const& block,
 
   auto result = logical_product(append<R>(block), append<R>(tiler));
 
-  return zip(get<1>(result), get<0>(result));
+  return zip(detail::at<1>(result), detail::at<0>(result));
 }
 
 // tile_to_shape -- Perform a product of a layout so that the result matches a target shape.

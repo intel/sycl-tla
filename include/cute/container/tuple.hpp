@@ -243,6 +243,42 @@ get(tuple<T...>&& t) noexcept
   CUTE_GCC_UNREACHABLE;
 }
 
+namespace detail {
+
+// Same result as get<I>(t), for use inside tuple and layout algorithms.
+// Always call it as detail::at<I>(t): the qualified name skips argument-dependent lookup, and only two overloads
+// are considered instead of every get in cute. This matters because these algorithms contain most get calls.
+template <size_t I, class T>
+CUTE_HOST_DEVICE constexpr
+decltype(auto)
+at(T&& t) noexcept
+{
+  if constexpr (is_std_integral<remove_cvref_t<T>>::value) {   // Not found by argument-dependent lookup
+    static_assert(I == 0, "Index out of range");
+    return static_cast<T&&>(t);
+  } else {
+    return get<I>(static_cast<T&&>(t));
+  }
+  CUTE_GCC_UNREACHABLE;
+}
+
+template <size_t I, class... T>
+CUTE_HOST_DEVICE constexpr
+decltype(auto)
+at(tuple<T...> const& t) noexcept
+{
+  static_assert(I < sizeof...(T), "Index out of range");
+  using R = eso::element_t<I, T...>;
+  if constexpr (cute::is_empty<R>::value) {
+    return R{};
+  } else {
+    return eso::getr<R const&, I>(t);
+  }
+  CUTE_GCC_UNREACHABLE;
+}
+
+} // end namespace detail
+
 // Returns the first position of type X (as a static integer) in the tuple
 // type's argument list.
 template <class X, class... T>
