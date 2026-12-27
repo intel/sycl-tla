@@ -1136,6 +1136,73 @@ remove(Layout<Shape,Stride> const& layout)
 
 namespace detail {
 
+// General case of composition_impl: LHS tuple, RHS integral. Visits the LHS modes I,I+1,...,R-1.
+//   result_shape, result_stride: modes of the result so far
+//   rest_shape, rest_stride:     integral remainder of the RHS
+// A recursion on plain arguments compiles faster than a fold over a tuple of these four.
+template <int I, class LShape, class LStride,
+          class ResultShape, class ResultStride, class RestShape, class RestStride>
+CUTE_HOST_DEVICE constexpr
+auto
+composition_fold(LShape const& lhs_shape, LStride const& lhs_stride,
+                 ResultShape const& result_shape, ResultStride const& result_stride,
+                 RestShape const& rest_shape, RestStride const& rest_stride)
+{
+  if constexpr (I == tuple_size<LShape>::value - 1) {       // Last mode takes what is left
+    if constexpr (tuple_size<ResultShape>::value == 0) {
+      return Layout{rest_shape, rest_stride * detail::at<I>(lhs_stride)};
+    } else
+    if constexpr (is_constant<1, RestShape>::value) {
+      return Layout{unwrap(result_shape), unwrap(result_stride)};
+    } else {
+      return Layout{append(result_shape,  rest_shape),
+                    append(result_stride, rest_stride * detail::at<I>(lhs_stride))};
+    }
+  } else {
+    auto curr_shape = detail::at<I>(lhs_shape);
+
+    // Strong divisibility condition -- requires composition to be statically verifiable.
+    //CUTE_STATIC_ASSERT_V(((rest_stride % curr_shape) == Int<0>{}) or (rest_stride < curr_shape), "Stride Divisibility Condition");
+
+    // Weak divisibility condition -- verify the divisibility condition whenever possible
+    if constexpr (is_static<decltype(curr_shape)>::value and is_static<RestStride>::value) {
+      CUTE_STATIC_ASSERT_V(((rest_stride % curr_shape) == Int<0>{}) or (rest_stride < curr_shape), "Stride Divisibility Condition");
+    } else {
+      // DEBUG assert can cause extra registers and inappropriate compile-time/run-time failure
+      //assert((((rest_stride % curr_shape) == 0) or (rest_stride < curr_shape)) && "Stride Divisibility Condition");
+    }
+
+    // next_shape:  ceil(exclusive_prefix_product<r>(lhs_shape) / rhs_stride)
+    [[maybe_unused]] auto next_shape  = cute::ceil_div(curr_shape, abs(rest_stride));
+    // next_stride: ceil(rhs_stride / exclusive_prefix_product<r>(lhs_shape))
+    [[maybe_unused]] auto next_stride = cute::ceil_div(abs(rest_stride), curr_shape) * signum(rest_stride);
+
+    if constexpr (is_constant<1, decltype(next_shape)>::value or is_constant<1, RestShape>::value) {
+      return detail::composition_fold<I+1>(lhs_shape, lhs_stride, result_shape, result_stride, rest_shape, next_stride);
+    } else {
+      auto new_shape = cute::min(next_shape, rest_shape);
+
+      // Strong divisibility condition
+      //CUTE_STATIC_ASSERT_V(((rest_shape % new_shape) == Int<0>{}), "Shape Divisibility Condition");
+
+      // Weak divisibility condition
+      if constexpr (is_static<decltype(new_shape)>::value and is_static<RestShape>::value) {
+        CUTE_STATIC_ASSERT_V(((rest_shape % new_shape) == Int<0>{}), "Shape Divisibility Condition");
+      } else {
+        // DEBUG assert can cause extra registers and inappropriate compile-time/run-time failure
+        //assert(((rest_shape % new_shape) == 0) && "Shape Divisibility Condition");
+      }
+
+      return detail::composition_fold<I+1>(lhs_shape, lhs_stride,
+                                           append(result_shape,  new_shape),
+                                           append(result_stride, rest_stride * detail::at<I>(lhs_stride)),
+                                           rest_shape / new_shape, next_stride);
+    }
+  }
+
+  CUTE_GCC_UNREACHABLE;
+}
+
 template <class LShape, class LStride,
           class RShape, class RStride>
 CUTE_HOST_DEVICE constexpr
@@ -1158,80 +1225,7 @@ composition_impl(LShape const& lhs_shape, [[maybe_unused]] LStride const& lhs_st
   if constexpr (is_integral<LShape>::value) {              // Special case shortcut for any LHS integral shape
     return Layout{rhs_shape, rhs_stride * lhs_stride};
   } else {                                                 // General case: LHS tuple, RHS integral
-    constexpr int R = tuple_size<LShape>::value;
-
-    auto [result_shape, result_stride, rest_shape, rest_stride] =
-      cute::fold(make_seq<R-1>{},                           // t = [0,1,2,...,R-1)
-                 cute::make_tuple(cute::tuple<>{},          // v = (result_shape,
-                                  cute::tuple<>{},          //      result_stride,
-                                  rhs_shape,                //      rest_shape:Integral,
-                                  rhs_stride),              //      rest_stride:Integral)
-                 [&](auto const& init, auto curr_i) {       // f(v,t) -> v'
-                   // Can ICE on some compilers
-                   //auto [result_shape, result_stride, rest_shape, rest_stride] = init;
-                   //auto [curr_shape, curr_stride] = curr;
-                   // Unpack inputs
-                   auto result_shape  = detail::at<0>(init);
-                   auto result_stride = detail::at<1>(init);
-                   auto rest_shape    = detail::at<2>(init);
-                   auto rest_stride   = detail::at<3>(init);
-
-                   auto curr_shape  = detail::at<curr_i>(lhs_shape);
-                   [[maybe_unused]] auto curr_stride = detail::at<curr_i>(lhs_stride);
-
-                   // Strong divisibility condition -- requires composition to be statically verifiable.
-                   //CUTE_STATIC_ASSERT_V(((rest_stride % curr_shape) == Int<0>{}) or (rest_stride < curr_shape), "Stride Divisibility Condition");
-
-                   // Weak divisibility condition -- verify the divisibility condition whenever possible
-                   if constexpr (is_static<decltype(curr_shape)>::value and is_static<decltype(rest_stride)>::value) {
-                     CUTE_STATIC_ASSERT_V(((rest_stride % curr_shape) == Int<0>{}) or (rest_stride < curr_shape), "Stride Divisibility Condition");
-                   } else {
-                     // DEBUG assert can cause extra registers and inappropriate compile-time/run-time failure
-                     //assert((((rest_stride % curr_shape) == 0) or (rest_stride < curr_shape)) && "Stride Divisibility Condition");
-                   }
-
-                   // next_shape:  ceil(exclusive_prefix_product<r>(lhs_shape) / rhs_stride)
-                   [[maybe_unused]] auto next_shape  = cute::ceil_div(curr_shape, abs(rest_stride));
-                   // next_stride: ceil(rhs_stride / exclusive_prefix_product<r>(lhs_shape))
-                   [[maybe_unused]] auto next_stride = cute::ceil_div(abs(rest_stride), curr_shape) * signum(rest_stride);
-
-                   if constexpr (is_constant<1, decltype(next_shape)>::value or is_constant<1, decltype(rest_shape)>::value) {
-                     return cute::make_tuple(result_shape,
-                                             result_stride,
-                                             rest_shape,
-                                             next_stride);
-                   } else {
-                     auto new_shape = cute::min(next_shape, rest_shape);
-
-                     // Strong divisibility condition
-                     //CUTE_STATIC_ASSERT_V(((rest_shape % new_shape) == Int<0>{}), "Shape Divisibility Condition");
-
-                     // Weak divisibility condition
-                     if constexpr (is_static<decltype(new_shape)>::value and is_static<decltype(rest_shape)>::value) {
-                       CUTE_STATIC_ASSERT_V(((rest_shape % new_shape) == Int<0>{}), "Shape Divisibility Condition");
-                     } else {
-                       // DEBUG assert can cause extra registers and inappropriate compile-time/run-time failure
-                       //assert(((rest_shape % new_shape) == 0) && "Shape Divisibility Condition");
-                     }
-
-                     return cute::make_tuple(append(result_shape,  new_shape),
-                                             append(result_stride, rest_stride * curr_stride),
-                                             rest_shape / new_shape,
-                                             next_stride);
-                   }
-
-                   CUTE_GCC_UNREACHABLE;
-                 });
-
-    if constexpr (tuple_size<decltype(result_shape)>::value == 0) {
-      return Layout{rest_shape, rest_stride * detail::at<R-1>(lhs_stride)};
-    } else
-    if constexpr (is_constant<1, decltype(rest_shape)>::value) {
-      return Layout{unwrap(result_shape), unwrap(result_stride)};
-    } else {
-      return Layout{append(result_shape,  rest_shape),
-                    append(result_stride, rest_stride * detail::at<R-1>(lhs_stride))};
-    }
+    return detail::composition_fold<0>(lhs_shape, lhs_stride, cute::tuple<>{}, cute::tuple<>{}, rhs_shape, rhs_stride);
   }
 
   CUTE_GCC_UNREACHABLE;
