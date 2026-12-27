@@ -135,62 +135,37 @@ struct ESO<false, false, First, Rest...> {
   ESO_t<Rest...> rest_;
 };
 
-// Get Nth value from ESO
+// Nth type of a parameter pack
+#if defined(__clang__) && !defined(__CUDACC__)
+#  if __has_builtin(__type_pack_element)
+#    define CUTE_HAS_TYPE_PACK_ELEMENT
+#  endif
+#endif
+#if defined(CUTE_HAS_TYPE_PACK_ELEMENT)
+template <size_t N, class... T>
+using element_t = __type_pack_element<N, T...>;
+#else
+template <size_t N, class... T>
+using element_t = cute::tuple_element_t<N, cute::tuple<T...>>;
+#endif
+#undef CUTE_HAS_TYPE_PACK_ELEMENT
+
+// Get Nth value from ESO. Unrolled to instantiate fewer functions.
 template <class R, size_t N, class S>
 CUTE_HOST_DEVICE constexpr
 R
 getr(S&& s) noexcept
 {
   if constexpr (N == 0) {
-    return static_cast<S&&>(s).first_;
+    return static_cast<R>(s.first_);
+  } else if constexpr (N == 1) {
+    return static_cast<R>(s.rest_.first_);
+  } else if constexpr (N == 2) {
+    return static_cast<R>(s.rest_.rest_.first_);
+  } else if constexpr (N == 3) {
+    return static_cast<R>(s.rest_.rest_.rest_.first_);
   } else {
-    return getr<R,N-1>(static_cast<S&&>(s).rest_);
-  }
-  CUTE_GCC_UNREACHABLE;
-}
-
-// Compilers disagree on decltype(auto), so these implementations avoid it at cost
-template <size_t N, bool F, bool R, class... T>
-CUTE_HOST_DEVICE constexpr
-cute::conditional_t<cute::is_empty<cute::tuple_element_t<N, cute::tuple<T...>>>::value,
-                    cute::tuple_element_t<N, cute::tuple<T...>>,
-                    cute::tuple_element_t<N, cute::tuple<T...>> const&>
-getv_cr(ESO<F, R, T...> const& s) noexcept
-{
-  if constexpr (cute::is_empty<cute::tuple_element_t<N, cute::tuple<T...>>>::value) {
-    return {};
-  } else {
-    return getr<cute::tuple_element_t<N, cute::tuple<T...>> const&, N>(s);
-  }
-  CUTE_GCC_UNREACHABLE;
-}
-
-template <size_t N, bool F, bool R, class... T>
-CUTE_HOST_DEVICE constexpr
-cute::conditional_t<cute::is_empty<cute::tuple_element_t<N, cute::tuple<T...>>>::value,
-                    cute::tuple_element_t<N, cute::tuple<T...>>,
-                    cute::tuple_element_t<N, cute::tuple<T...>> &>
-getv_r(ESO<F, R, T...>& s) noexcept
-{
-  if constexpr (cute::is_empty<cute::tuple_element_t<N, cute::tuple<T...>>>::value) {
-    return {};
-  } else {
-    return getr<cute::tuple_element_t<N, cute::tuple<T...>> &, N>(s);
-  }
-  CUTE_GCC_UNREACHABLE;
-}
-
-template <size_t N, bool F, bool R, class... T>
-CUTE_HOST_DEVICE constexpr
-cute::conditional_t<cute::is_empty<cute::tuple_element_t<N, cute::tuple<T...>>>::value,
-                    cute::tuple_element_t<N, cute::tuple<T...>>,
-                    cute::tuple_element_t<N, cute::tuple<T...>> &&>
-getv_rr(ESO<F, R, T...>&& s) noexcept
-{
-  if constexpr (cute::is_empty<cute::tuple_element_t<N, cute::tuple<T...>>>::value) {
-    return {};
-  } else {
-    return getr<cute::tuple_element_t<N, cute::tuple<T...>> &&, N>(static_cast<ESO<F, R, T...>&&>(s));
+    return getr<R,N-4>(static_cast<S&&>(s).rest_.rest_.rest_.rest_);
   }
   CUTE_GCC_UNREACHABLE;
 }
@@ -229,7 +204,13 @@ decltype(auto)
 get(tuple<T...> const& t) noexcept
 {
   static_assert(I < sizeof...(T), "Index out of range");
-  return eso::getv_cr<I>(t);
+  using R = eso::element_t<I, T...>;
+  if constexpr (cute::is_empty<R>::value) {
+    return R{};
+  } else {
+    return eso::getr<R const&, I>(t);
+  }
+  CUTE_GCC_UNREACHABLE;
 }
 
 template <size_t I, class... T>
@@ -238,7 +219,13 @@ decltype(auto)
 get(tuple<T...>& t) noexcept
 {
   static_assert(I < sizeof...(T), "Index out of range");
-  return eso::getv_r<I>(t);
+  using R = eso::element_t<I, T...>;
+  if constexpr (cute::is_empty<R>::value) {
+    return R{};
+  } else {
+    return eso::getr<R&, I>(t);
+  }
+  CUTE_GCC_UNREACHABLE;
 }
 
 template <size_t I, class... T>
@@ -247,7 +234,13 @@ decltype(auto)
 get(tuple<T...>&& t) noexcept
 {
   static_assert(I < sizeof...(T), "Index out of range");
-  return eso::getv_rr<I>(static_cast<eso::ESO_t<T...>&&>(t));
+  using R = eso::element_t<I, T...>;
+  if constexpr (cute::is_empty<R>::value) {
+    return R{};
+  } else {
+    return eso::getr<R&&, I>(static_cast<tuple<T...>&&>(t));
+  }
+  CUTE_GCC_UNREACHABLE;
 }
 
 // Returns the first position of type X (as a static integer) in the tuple
