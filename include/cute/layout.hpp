@@ -40,6 +40,21 @@
 #include <cute/numeric/integral_ratio.hpp>
 #include <cute/numeric/numeric_types.hpp>  // cute::sizeof_bits
 
+// Return the value of an expression. If its type is static, the type is the whole
+// answer: return an empty object of that type and generate no code for the expression.
+// The expression must not contain a lambda (C++17 does not allow that in decltype).
+#if defined(CUTLASS_ENABLE_SYCL)
+#  define CUTE_RETURN_BY_TYPE_IF_STATIC(...)                         \
+  if constexpr (is_static<decltype(__VA_ARGS__)>::value) {           \
+    return decltype(__VA_ARGS__){};                                  \
+  } else {                                                           \
+    return __VA_ARGS__;                                              \
+  }                                                                  \
+  CUTE_GCC_UNREACHABLE
+#else
+#  define CUTE_RETURN_BY_TYPE_IF_STATIC(...) return __VA_ARGS__
+#endif
+
 namespace cute
 {
 
@@ -880,9 +895,9 @@ coalesce_x(Layout<Shape,Stride> const& layout)
 
   constexpr int R = decltype(rank(flat_shape))::value;
   if constexpr (is_constant<1, decltype(get<R-1>(flat_shape))>::value) {
-    return detail::bw_coalesce<R-2>(flat_shape, flat_stride,             Int<2>{}, get<R-1>(flat_stride));
+    CUTE_RETURN_BY_TYPE_IF_STATIC(detail::bw_coalesce<R-2>(flat_shape, flat_stride,             Int<2>{}, get<R-1>(flat_stride)));
   } else {
-    return detail::bw_coalesce<R-2>(flat_shape, flat_stride, get<R-1>(flat_shape), get<R-1>(flat_stride));
+    CUTE_RETURN_BY_TYPE_IF_STATIC(detail::bw_coalesce<R-2>(flat_shape, flat_stride, get<R-1>(flat_shape), get<R-1>(flat_stride)));
   }
 
   CUTE_GCC_UNREACHABLE;
@@ -920,7 +935,7 @@ coalesce(Layout<Shape,Stride> const& layout)
   auto flat_stride = flatten(layout.stride());
 
   constexpr int R = decltype(rank(flat_shape))::value;
-  return detail::bw_coalesce<R-2>(flat_shape, flat_stride, get<R-1>(flat_shape), get<R-1>(flat_stride));
+  CUTE_RETURN_BY_TYPE_IF_STATIC(detail::bw_coalesce<R-2>(flat_shape, flat_stride, get<R-1>(flat_shape), get<R-1>(flat_stride)));
 }
 
 // Apply coalesce at the terminals of trg_profile
@@ -985,7 +1000,7 @@ CUTE_HOST_DEVICE constexpr
 auto
 filter(Layout<Shape,Stride> const& layout)
 {
-  return coalesce(filter_zeros(layout));
+  CUTE_RETURN_BY_TYPE_IF_STATIC(coalesce(filter_zeros(layout)));
 }
 
 // Apply filter at the terminals of trg_profile
@@ -1196,7 +1211,7 @@ composition(Layout<LShape,LStride> const& lhs,
             Layout<RShape,RStride> const& rhs)
 {
   auto flat_lhs = detail::coalesce_x(lhs, coprofile(rhs));
-  return detail::composition_impl(flat_lhs.shape(), flat_lhs.stride(), rhs.shape(), rhs.stride());
+  CUTE_RETURN_BY_TYPE_IF_STATIC(detail::composition_impl(flat_lhs.shape(), flat_lhs.stride(), rhs.shape(), rhs.stride()));
 }
 
 template <class LShape, class LStride, class Tiler>
@@ -1208,12 +1223,13 @@ composition(Layout<LShape,LStride> const& lhs,
   if constexpr (is_tuple<Tiler>::value) {
     static_assert(tuple_size<Tiler>::value <= Layout<LShape,LStride>::rank);
     // Drop any modes of lhs that aren't hit by rhs
-    return detail::transform_layout(lhs, rhs, [](auto const& l, auto const& r) { return composition(l,r); }, make_seq<tuple_size<Tiler>::value>{}, seq<>{}, seq<>{});
+    auto compose = [](auto const& l, auto const& r) { return composition(l,r); };
+    CUTE_RETURN_BY_TYPE_IF_STATIC(detail::transform_layout(lhs, rhs, compose, make_seq<tuple_size<Tiler>::value>{}, seq<>{}, seq<>{}));
   } else if constexpr (is_underscore<Tiler>::value) {
     return lhs;
   } else if constexpr (is_integral<Tiler>::value) {
     auto flat_lhs = detail::coalesce_x(lhs);
-    return detail::composition_impl(flat_lhs.shape(), flat_lhs.stride(), rhs, Int<1>{});
+    CUTE_RETURN_BY_TYPE_IF_STATIC(detail::composition_impl(flat_lhs.shape(), flat_lhs.stride(), rhs, Int<1>{}));
   }
 
   CUTE_GCC_UNREACHABLE;
@@ -1293,7 +1309,7 @@ auto
 complement(Layout<Shape,Stride> const& layout, CoTarget const& cotarget)
 {
   auto filter_layout = filter(layout);
-  return detail::complement(filter_layout.shape(), filter_layout.stride(), shape(cotarget));
+  CUTE_RETURN_BY_TYPE_IF_STATIC(detail::complement(filter_layout.shape(), filter_layout.stride(), shape(cotarget)));
 }
 
 template <class Shape, class Stride>
@@ -1302,7 +1318,7 @@ auto
 complement(Layout<Shape,Stride> const& layout)
 {
   auto filter_layout = filter(layout);
-  return detail::complement(filter_layout.shape(), filter_layout.stride(), cosize(filter_layout));
+  CUTE_RETURN_BY_TYPE_IF_STATIC(detail::complement(filter_layout.shape(), filter_layout.stride(), cosize(filter_layout)));
 }
 
 //
@@ -1618,7 +1634,7 @@ auto
 logical_divide(Layout<LShape,LStride> const& layout,
                Layout<TShape,TStride> const& tiler)
 {
-  return composition(layout, make_layout(tiler, complement(tiler, shape(coalesce(layout)))));
+  CUTE_RETURN_BY_TYPE_IF_STATIC(composition(layout, make_layout(tiler, complement(tiler, shape(coalesce(layout))))));
 }
 
 template <class LShape, class LStride, class Tiler>
@@ -1629,11 +1645,12 @@ logical_divide(Layout<LShape,LStride> const& layout,
 {
   if constexpr (is_tuple<Tiler>::value) {
     static_assert(tuple_size<Tiler>::value <= Layout<LShape,LStride>::rank, "logical_divide: Too many modes in tiler.");
-    return transform_layout(layout, tiler, [](auto const& l, auto const& t) { return logical_divide(l,t); });
+    auto divide = [](auto const& l, auto const& t) { return logical_divide(l,t); };
+    CUTE_RETURN_BY_TYPE_IF_STATIC(transform_layout(layout, tiler, divide));
   } else if constexpr (is_underscore<Tiler>::value) {
     return layout;
   } else if constexpr (is_integral<Tiler>::value) {
-    return logical_divide(layout, make_layout(tiler));
+    CUTE_RETURN_BY_TYPE_IF_STATIC(logical_divide(layout, make_layout(tiler)));
   }
 
   CUTE_GCC_UNREACHABLE;
@@ -1669,7 +1686,7 @@ auto
 zipped_divide(Layout<LShape,LStride> const& layout,
               Tiler                  const& tiler)
 {
-  return tile_unzip(logical_divide(layout, tiler), tiler);
+  CUTE_RETURN_BY_TYPE_IF_STATIC(tile_unzip(logical_divide(layout, tiler), tiler));
 }
 
 // Same as zipped_divide, but unpacks the second mode: ((BLK_A,BLK_B,...),a,b,...,x,y)
