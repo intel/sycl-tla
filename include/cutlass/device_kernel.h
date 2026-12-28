@@ -59,9 +59,14 @@
 // The host pass of a SYCL build only needs the signatures of the kernel functions below. Naming one as
 // a template argument of compat::launch also instantiates its body, which is expensive, so the bodies
 // are left empty there. The kernel arguments live in the launch functor and do not depend on the body.
+// Build with -DCUTLASS_SKIP_KERNEL_BODY=0 to keep the bodies in the host pass, e.g. for static analysis
+// or host debugging. All other passes always compile the bodies.
 #if defined(CUTLASS_ENABLE_SYCL) && !defined(__SYCL_DEVICE_ONLY__)
-#  define CUTLASS_SKIP_KERNEL_BODY 1
+#  ifndef CUTLASS_SKIP_KERNEL_BODY
+#    define CUTLASS_SKIP_KERNEL_BODY 1
+#  endif
 #else
+#  undef CUTLASS_SKIP_KERNEL_BODY
 #  define CUTLASS_SKIP_KERNEL_BODY 0
 #endif
 
@@ -204,3 +209,5 @@ void device_kernel(CUTLASS_GRID_CONSTANT typename Operator::Params const params)
 
 ////////////////////////////////////////////////////////////////////////////////
 } /// namespace cutlass
+
+#undef CUTLASS_SKIP_KERNEL_BODY
