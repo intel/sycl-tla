@@ -123,6 +123,12 @@ cutlass::Status fmha_fwd_make_operation(Config, FmhaFwdArguments const& args,
       constexpr int64_t kMaxKvRows = (1 << 24) - 1;
       int64_t const rows = args.batch > 0 && sequence_rows > 0
           && sequence_rows <= kMaxKvRows / args.batch ? int64_t(args.batch) * sequence_rows : 0;
+      auto stride_fits_i32 = [&](FmhaFwdStride const& s) {
+        constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+        return s.seq >= 0 && s.head >= 0 && s.batch >= 0
+            && s.seq <= kMaxInt && s.head <= kMaxInt
+            && (args.batch <= 1 || s.batch <= kMaxInt);
+      };
       if (args.queue == nullptr || args.k == nullptr || args.v == nullptr || args.batch <= 0
           || args.num_heads_kv <= 0 || length <= 0 || args.seq_len_kv_cache < 0
           || args.head_size_qk <= 0 || args.head_size_vo <= 0
@@ -134,6 +140,7 @@ cutlass::Status fmha_fwd_make_operation(Config, FmhaFwdArguments const& args,
           || (isVarLen && (args.cu_seqlens_kv == nullptr
               || fmha_is_nhd(args.stride_k, args.num_heads_kv)
                   != fmha_is_nhd(args.stride_v, args.num_heads_kv)))
+          || !stride_fits_i32(args.stride_k) || !stride_fits_i32(args.stride_v)
           || rows <= 0
           || rows > std::numeric_limits<int>::max() / args.num_heads_kv
               / std::max(args.head_size_qk, args.head_size_vo)
@@ -178,6 +185,13 @@ cutlass::Status fmha_fwd_make_operation(Config, FmhaFwdArguments const& args,
 template <bool isVarLen, bool PagedKVOnly = false, bool FastExp = false, class Select>
 cutlass::Status fmha_fwd_prepare(FmhaFwdArguments const& args, Select&& select,
                                  std::unique_ptr<FmhaFwdOperation>& operation) {
+  if (!fmha_valid_softmax_scale(args.softmax_scale)) {
+    return fmha_reject(args, "FMHA softmax_scale must be finite and positive");
+  }
+  if (!fmha_kv_length_fits(args) || args.seq_len_qo > kFmhaMaxBlock2DRows ||
+      int64_t(args.batch) * args.num_heads_q > std::numeric_limits<int>::max()) {
+    return fmha_reject(args, "FMHA sequence length or batch-head count exceeds the kernel range");
+  }
   // A sliding window runs the windowed variant of a causal configuration.
   auto make = [&](auto config, auto... schedule) {
     using Config = decltype(config);

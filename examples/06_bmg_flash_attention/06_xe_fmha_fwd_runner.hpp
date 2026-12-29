@@ -1928,7 +1928,7 @@ struct SequenceParallelRunner
       chunk_params.push_back(FMHAKernel::to_underlying_arguments(args, workspace.get()));
 
     auto launch = [&](typename FMHAKernel::Params const& params) {
-      cutlass::mha::device::detail::fmha_launch_kernel<FMHAKernel>(params, queue, params.kernel.smem_size);
+      cutlass::mha::device::detail::fmha_launch_kernel<FMHAKernel>(params, queue, full_args.kernel.smem_size);
     };
     auto launch_full = [&]() { launch(full_params); };
     auto launch_sp = [&]() { for (auto const& p : chunk_params) launch(p); };

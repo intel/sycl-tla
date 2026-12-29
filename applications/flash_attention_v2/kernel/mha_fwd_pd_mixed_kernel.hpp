@@ -37,9 +37,10 @@
       - BF16     hdim256 (16-SG/WG: Xe35Bf16D256Mono 2-SG D-Split Prefill + 16-SG ShapeQK16 Decode;
                            8-SG/WG: Mono + split-KV Decode or CuTe Q64xK64 + ShapeQK8 Decode)
 
-    Persistent variants use static role partitioning or self-resetting work-stealing counters.
-    Static split-KV assigns one WG per tile or partition. The last WG for a decode head merges
-    the partitions and resets that head's arrival counter without a second launch.
+    Persistent variants use static role partitioning or work-stealing counters reset at launch
+    entry by the cooperative single-launch prologue before the root-group barrier.
+    Static split-KV assigns one WG per tile or partition; the last WG for each decode head
+    merges the partitions in place without a second launch.
 */
 #pragma once
 
@@ -88,7 +89,6 @@ constexpr size_t pd_align_up_64(size_t bytes) {
 // (485..501 GRF monolithic vISA prefill callees) does not pin outer scheduling scalars in GRFs.
 struct PdMixedWgState {
   int slot;          // Atomic claim broadcast slot / static tile cursor
-  int phase;         // Current phase (0 or 1)
   int num_phases;    // 1 (static or D->P only prefill WG) or 2 (work-stealing)
   int start_decode;  // 1 if this WG starts in Decode role, 0 if Prefill
   int d_start;       // Static initial Decode task index
@@ -140,11 +140,11 @@ struct PdMixedStubScheduler {
 };
 
 using PdElementO = cutlass::bfloat16_t;
-using PdStrideQ  = Stride<int, _1, int, int>;
-using PdStrideK  = Stride<int, _1, int, int>;
-using PdStrideV  = Stride<_1, int, int, int>;
-using PdStrideO  = Stride<int, _1, int, int>;
-using PdStrideS  = Stride<_1, int, int, int>;
+using PdStrideQ  = cute::Stride<int64_t, cute::_1, int64_t, int64_t>;
+using PdStrideK  = PdStrideQ;
+using PdStrideV  = cute::Stride<cute::_1, int64_t, int64_t, int64_t>;
+using PdStrideO  = PdStrideQ;
+using PdStrideS  = PdStrideV;
 
 template <class Elem, class Str>
 auto pd_dummy_tensor(Elem val, Str s) {
@@ -225,6 +225,7 @@ struct PdMixedDecodeTypes {
   static constexpr int kHeadDim = HeadDim;
   static constexpr int kNumSGs  = SgQ * SgK;
   static constexpr int kSplits = 1;
+  static constexpr bool kDecodeToPrefillOnly = false;
   static constexpr bool kPerTensorScale = std::is_same_v<ElementQKV, cutlass::float_e4m3_t>;
 
   using TensorQ  = decltype(pd_dummy_tensor(ElementQ{}, PdStrideQ{}));
@@ -263,12 +264,15 @@ using PdMixedDecodeBf16D128Gqa16Types      = PdMixedDecodeTypes<cutlass::bfloat1
 using PdMixedDecodeBf16D128Gqa8_16SGTypes  = PdMixedDecodeTypes<cutlass::bfloat16_t,   128,  8, 256, 128,  64, 1, 16>;
 using PdMixedDecodeBf16D128Gqa16_16SGTypes = PdMixedDecodeTypes<cutlass::bfloat16_t,   128, 16, 128,  64,  64, 2, 8>;
 using PdMixedDecodeBf16D256Gqa8_8SGTypes   = PdMixedDecodeTypes<cutlass::bfloat16_t,   256,  8, 128, 128,  64, 2, 4>;
-using PdMixedDecodeBf16D256Gqa8_16SGTypes  = PdMixedDecodeTypes<cutlass::bfloat16_t,   256,  8, 256, 128,  64, 2, 8>;
 using PdMixedDecodeBf16D256Gqa16_16SGTypes = PdMixedDecodeTypes<cutlass::bfloat16_t,   256, 16, 128, 128,  64, 4, 4>;
+
+struct PdMixedDecodeBf16D256Gqa8_16SGTypes : PdMixedDecodeTypes<cutlass::bfloat16_t, 256, 8, 256, 128, 64, 2, 8> {
+  static constexpr bool kDecodeToPrefillOnly = true;
+};
 
 struct PdMixedDecodeBf16D256SplitTypes : PdMixedDecodeBf16D256Gqa8_8SGTypes {
   static constexpr int kSplits = 4;
-  static constexpr int kMaxSplits = 32;
+  static constexpr int kMaxSplits = 8;
   static constexpr int kRows = get<0>(ShapeQK{});
   static constexpr int kPartialFloatsPerSplit = kRows * (kHeadDim + 2);
   using TensorPartial = decltype(pd_dummy_tensor(float{}, PdStrideO{}));
@@ -285,13 +289,18 @@ CUTLASS_DEVICE int pd_claim_atomic(
   auto wg = item.get_group();
   if (int(item.get_local_id(2)) == 0) {
     sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                     sycl::access::address_space::global_space> a(*counter);
-    st->slot = a.fetch_add(1);
+                     sycl::access::address_space::global_space> next(*counter);
+    st->slot = next.fetch_add(1);
   }
   sycl::group_barrier(wg);
   int const idx = st->slot;
   sycl::group_barrier(wg);
   return idx;
+}
+
+CUTLASS_DEVICE int pd_claim_tail(
+    sycl::nd_item<3> const& item, int* counter, PdLocalWgStatePtr st, int reserved, int total) {
+  return total <= reserved ? total : reserved + pd_claim_atomic(item, counter, st);
 }
 
 // Initializes WG role/partition state in SLM tail.
@@ -308,10 +317,8 @@ CUTLASS_DEVICE void pd_init_wg_state(
     int const block = wg_id / role_mod;
     int const rem = wg_id - block * role_mod;
     int const start_decode = (rem < role_decode_count) ? 1 : 0;
-    int const d_wgs = (total_wgs / role_mod) * role_decode_count;
+    int const d_wgs = (total_wgs / role_mod) * role_decode_count + cute::min(total_wgs % role_mod, role_decode_count);
     int const p_wgs = total_wgs - d_wgs;
-    st->slot = 0;
-    st->phase = 0;
     st->num_phases = (!allow_steal) ? 1 : ((start_decode != 0 || allow_p_steal_d) ? 2 : 1);
     st->start_decode = start_decode;
     st->d_start = block * role_decode_count + rem;
@@ -322,30 +329,8 @@ CUTLASS_DEVICE void pd_init_wg_state(
   sycl::group_barrier(item.get_group());
 }
 
-// Self-resetting completion barrier: the last WG to exit resets all 3 device counters to 0.
-CUTLASS_DEVICE void pd_finalize_counters(
-    sycl::nd_item<3> const& item, int* counters, bool allow_steal) {
-  if (!allow_steal) {
-    return;
-  }
-  sycl::group_barrier(item.get_group());
-  if (int(item.get_local_id(2)) == 0) {
-    int const total_wgs = int(item.get_group_range(2));
-    sycl::atomic_ref<int, sycl::memory_order::acq_rel, sycl::memory_scope::device,
-                     sycl::access::address_space::global_space> done(counters[2]);
-    if (done.fetch_add(1) + 1 == total_wgs) {
-      using RelaxedDevAtomic = sycl::atomic_ref<
-          int, sycl::memory_order::relaxed, sycl::memory_scope::device,
-          sycl::access::address_space::global_space>;
-      RelaxedDevAtomic(counters[0]).store(0);
-      RelaxedDevAtomic(counters[1]).store(0);
-      RelaxedDevAtomic(counters[2]).store(0);
-    }
-  }
-}
-
 // Shared two-phase persistent driver (Phase 0 = primary role, Phase 1 = steal opposite queue).
-template <class ParamsT, class RunDecodeFn, class RunPrefillFn>
+template <bool StaticSchedule = false, bool DecodeToPrefillOnly = false, class ParamsT, class RunDecodeFn, class RunPrefillFn>
 inline __attribute__((always_inline)) void pd_run_persistent_phases(
     sycl::nd_item<3> const& item,
     ParamsT const* params_ptr,
@@ -354,33 +339,37 @@ inline __attribute__((always_inline)) void pd_run_persistent_phases(
     RunPrefillFn&& run_prefill_fn) {
   pd_init_wg_state(
       item, st, params_ptr->role_mod, params_ptr->role_decode_count,
-      params_ptr->allow_steal, params_ptr->allow_p_steal_d);
+      !StaticSchedule && params_ptr->allow_steal, !StaticSchedule && params_ptr->allow_p_steal_d);
 
-  CUTLASS_PRAGMA_NO_UNROLL
-  for (;;) {
-    int const phase = st->phase;
-    int const num_phases = st->num_phases;
-    if (phase >= num_phases) {
-      break;
-    }
-    bool const start_decode = (st->start_decode != 0);
-    bool const run_decode = (phase == 0) ? start_decode : !start_decode;
-    bool const static_mode = !params_ptr->allow_steal;
-
-    if (run_decode) {
+  if constexpr (StaticSchedule) {
+    if (st->start_decode) {
       run_decode_fn();
     } else {
-      run_prefill_fn(static_mode);
+      run_prefill_fn(true);
     }
-
-    sycl::group_barrier(item.get_group());
-    if (int(item.get_local_id(2)) == 0) {
-      st->phase = phase + 1;
-    }
-    sycl::group_barrier(item.get_group());
+    return;
   }
 
-  pd_finalize_counters(item, params_ptr->counters, params_ptr->allow_steal);
+  if constexpr (DecodeToPrefillOnly) {
+    if (st->start_decode) {
+      run_decode_fn();
+      sycl::group_barrier(item.get_group());
+    }
+    run_prefill_fn(false);
+    return;
+  }
+
+  CUTLASS_PRAGMA_NO_UNROLL
+  for (int phase = 0; phase < st->num_phases; ++phase) {
+    if (phase != 0) {
+      sycl::group_barrier(item.get_group());
+    }
+    if (st->start_decode != phase) {
+      run_decode_fn();
+    } else {
+      run_prefill_fn(!params_ptr->allow_steal);
+    }
+  }
 }
 
 template <class DTypes, class Output>
@@ -395,8 +384,8 @@ CUTLASS_DEVICE void pd_finish_split_decode(
   constexpr int cols = DTypes::kHeadDim;
   static_assert(rows == DTypes::kNumSGs);
   auto tile = make_tensor(make_gmem_ptr(partials + part * rows * cols),
-                          make_layout(make_shape(int(rows), int(cols)), make_stride(int(cols), _1{})));
-  auto stats_layout = make_layout(make_shape(int(rows), int(splits)), make_stride(int(splits), _1{}));
+                          make_layout(make_shape(int(rows), int(cols)), make_stride(int64_t(cols), _1{})));
+  auto stats_layout = make_layout(make_shape(int(rows), int(splits)), make_stride(int64_t(splits), _1{}));
   auto exp_sums = make_tensor(make_gmem_ptr(partials + splits * rows * cols), stats_layout);
   auto max_logits = make_tensor(exp_sums.data() + rows * splits, stats_layout);
   typename SplitEpilogue::Params epilogue_params{};
@@ -409,10 +398,8 @@ CUTLASS_DEVICE void pd_finish_split_decode(
     sycl::atomic_ref<int, sycl::memory_order::acq_rel, sycl::memory_scope::device,
                      sycl::access::address_space::global_space> done(arrivals);
     bool const last = done.fetch_add(1) == splits - 1;
+    if (last) done.store(0, sycl::memory_order::relaxed);
     st->slot = last;
-    if (last) {
-      done.store(0, sycl::memory_order::relaxed);
-    }
   }
   sycl::group_barrier(item.get_group(), sycl::memory_scope::device);
   if (!st->slot) {
@@ -422,35 +409,55 @@ CUTLASS_DEVICE void pd_finish_split_decode(
   auto sg = item.get_sub_group();
   int const row = int(sg.get_group_linear_id());
   int const lane = int(sg.get_local_linear_id());
-  // Sub-group parallel softmax merge supporting up to 32 runtime splits without local arrays.
-  float const neg_inf = -std::numeric_limits<float>::infinity();
-  float const m0 = (lane < splits) ? max_logits(row, lane) : neg_inf;
-  float const s0 = (lane < splits) ? exp_sums(row, lane) : 0.0f;
-  float const m1 = (lane + intel::sg_size < splits) ? max_logits(row, lane + intel::sg_size) : neg_inf;
-  float const s1 = (lane + intel::sg_size < splits) ? exp_sums(row, lane + intel::sg_size) : 0.0f;
-  float const max_logit = sycl::reduce_over_group(sg, sycl::max(m0, m1), sycl::maximum<float>{});
-  float w0 = (lane < splits && s0 > 0.0f) ? s0 * sycl::native::exp2(m0 - max_logit) : 0.0f;
-  float w1 = (lane + intel::sg_size < splits && s1 > 0.0f) ? s1 * sycl::native::exp2(m1 - max_logit) : 0.0f;
-  float const total = sycl::reduce_over_group(sg, w0 + w1, sycl::plus<float>{});
-  float const inv_sum = (total == 0.0f) ? 0.0f : (1.0f / total);
-  w0 *= inv_sum;
-  w1 *= inv_sum;
-
+  // Overlap the first 4-split subgroup block-read batch with softmax weight reduction.
   constexpr int kVecCols = cols / intel::sg_size;
-  float acc[kVecCols];
-  CUTLASS_PRAGMA_UNROLL
-  for (int c = 0; c < kVecCols; ++c) {
-    acc[c] = 0.0f;
-  }
-  for (int split = 0; split < splits; ++split) {
-    float const w = (split < intel::sg_size)
-        ? sycl::select_from_group(sg, w0, uint32_t(split))
-        : sycl::select_from_group(sg, w1, uint32_t(split - intel::sg_size));
-    float const* p_row = partials + (split * rows + row) * cols + lane;
+  constexpr int kStep = 4;
+  constexpr int kBlock = 8;
+  static_assert(kVecCols % kBlock == 0 && DTypes::kMaxSplits <= intel::sg_size);
+  using PartialBlock = intel::vector_t<uint32_t, kBlock>;
+  PartialBlock data[kStep][kVecCols / kBlock];
+  auto load_step = [&](int first) {
     CUTLASS_PRAGMA_UNROLL
-    for (int c = 0; c < kVecCols; ++c) {
-      acc[c] += p_row[c * intel::sg_size] * w;
+    for (int index = 0; index < kStep; ++index) {
+      int const split = first + index;
+      if (split >= splits) break;
+      float const* src = partials + (split * rows + row) * cols;
+      CUTLASS_PRAGMA_UNROLL
+      for (int block = 0; block < kVecCols / kBlock; ++block) {
+        auto const* ptr = src + block * kBlock * intel::sg_size;
+#ifdef __SYCL_DEVICE_ONLY__
+        data[index][block] = __spirv_SubgroupBlockReadINTEL<PartialBlock>(
+            (uint32_t const __attribute__((opencl_global)) *)ptr);
+#else
+        for (int elem = 0; elem < kBlock; ++elem) {
+          data[index][block][elem] = sycl::bit_cast<uint32_t>(ptr[lane + elem * intel::sg_size]);
+        }
+#endif
+      }
     }
+  };
+  load_step(0);
+
+  float const neg_inf = -std::numeric_limits<float>::infinity();
+  float const split_max = (lane < splits) ? max_logits(row, lane) : neg_inf;
+  float const split_sum = (lane < splits) ? exp_sums(row, lane) : 0.0f;
+  float const max_logit = sycl::reduce_over_group(sg, split_max, sycl::maximum<float>{});
+  float const mass = split_sum > 0.0f ? split_sum * sycl::native::exp2(split_max - max_logit) : 0.0f;
+  float const total = sycl::reduce_over_group(sg, mass, sycl::plus<float>{});
+  float const lane_weight = (total == 0.0f) ? 0.0f : mass * (1.0f / total);
+
+  float acc[kVecCols] = {};
+  for (int first = 0; first < splits; first += kStep) {
+    CUTLASS_PRAGMA_UNROLL
+    for (int index = 0; index < kStep; ++index) {
+      if (first + index >= splits) break;
+      float const weight = sycl::select_from_group(sg, lane_weight, uint32_t(first + index));
+      CUTLASS_PRAGMA_UNROLL
+      for (int col = 0; col < kVecCols; ++col) {
+        acc[col] += sycl::bit_cast<float>(data[index][col / kBlock][col % kBlock]) * weight;
+      }
+    }
+    if (first + kStep < splits) load_step(first + kStep);
   }
   CUTLASS_PRAGMA_UNROLL
   for (int c = 0; c < kVecCols; ++c) {
@@ -476,7 +483,7 @@ CUTLASS_DEVICE void pd_run_decode_queue_impl(
   auto const& d_m = params_ptr->d_m;
   auto const& d_e = params_ptr->d_e;
   auto const& d_s = params_ptr->d_s;
-  bool const static_mode = !params_ptr->allow_steal;
+  bool const static_mode = !DTypes::kDecodeToPrefillOnly && !params_ptr->allow_steal;
 
   auto const& s = d_k.shape;
   int const thr_id = int(item.get_local_id(2));
@@ -508,25 +515,29 @@ CUTLASS_DEVICE void pd_run_decode_queue_impl(
   DMainloop mainloop(d_m, *reinterpret_cast<typename DMainloop::SharedStorage*>(smem));
   DEpilogue epilogue(d_e, *reinterpret_cast<typename DEpilogue::SharedStorage*>(smem));
 
-  int const q_row_stride = (q_len == 1) ? int(stride<2>(Q.layout())) : int(stride<0>(Q.layout()));
-  int const o_row_stride = (q_len == 1) ? int(stride<2>(O.layout())) : int(stride<0>(O.layout()));
+  int64_t const q_row_stride = (q_len == 1) ? stride<2>(Q.layout()) : stride<0>(Q.layout());
+  int64_t const o_row_stride = (q_len == 1) ? stride<2>(O.layout()) : stride<0>(O.layout());
 
   constexpr bool kIsSplit = (DTypes::kSplits > 1);
   int splits = 1;
+  int bh_idx;
   if constexpr (kIsSplit) {
     splits = params_ptr->d_splits;
+    bh_idx = split_wg_idx / splits;
+  } else if (DTypes::kDecodeToPrefillOnly || static_mode) {
+    bh_idx = st->d_start;
+  } else {
+    bh_idx = pd_claim_atomic(item, d_s.counter, st);
   }
-  int bh_idx = kIsSplit ? (split_wg_idx / splits)
-                        : (static_mode ? st->d_start : pd_claim_atomic(item, d_s.counter, st));
   CUTLASS_PRAGMA_NO_UNROLL
   while (bh_idx < d_s.total_bh) {
     int const idx_b = bh_idx / d_s.num_heads_kv;
     int const head_kv = bh_idx - idx_b * d_s.num_heads_kv;
 
     int64_t const q_offset = int64_t(idx_b) * int64_t(stride<3>(Q.layout()))
-                           + int64_t(head_kv * g) * int64_t(stride<2>(Q.layout()));
+                           + int64_t(head_kv) * g * stride<2>(Q.layout());
     int64_t const o_offset = int64_t(idx_b) * int64_t(stride<3>(O.layout()))
-                           + int64_t(head_kv * g) * int64_t(stride<2>(O.layout()));
+                           + int64_t(head_kv) * g * stride<2>(O.layout());
     auto q_view = make_tensor(
         Q.data() + q_offset,
         make_layout(make_shape(total_rows, int(s.head_size_qk)),
@@ -544,7 +555,13 @@ CUTLASS_DEVICE void pd_run_decode_queue_impl(
     int const start_blk = part * k_blocks / splits;
     int const end_blk = (part + 1) * k_blocks / splits;
 
-    mainloop.template operator()<true, false, true>(
+    // Overlap V block loads with softmax/rescale on non-split 8-SG BF16 GQA8 decode tiles.
+    constexpr bool kPreloadDecodeV = cute::is_any_of_v<
+        DTypes, PdMixedDecodeBf16D128Gqa8Types, PdMixedDecodeBf16D256Gqa8_8SGTypes>;
+    mainloop.template operator()<
+        /*DisableKVPrefetch=*/true, /*DisableVPrefetch=*/false, /*MaskInvalidV=*/true,
+        /*SubgroupBarrier=*/false, /*InactiveEarlyExit=*/false, /*ShiftQRows=*/false,
+        decltype(blk_qv), DMainloop::kIsDecodeTile, kPreloadDecodeV>(
         q_view,
         slice_2d_wide(K, head_kv, idx_b),
         slice_2d_wide(V, head_kv, idx_b),
@@ -565,7 +582,11 @@ CUTLASS_DEVICE void pd_run_decode_queue_impl(
     epilogue(o_view, tArA, tA_max, tA_sum, blk_qv, thr_id, head_kv * g, idx_b, scale_v);
     sycl::group_barrier(item.get_group());
 
-    bh_idx = static_mode ? (bh_idx + st->d_stride) : pd_claim_atomic(item, d_s.counter, st);
+    if constexpr (DTypes::kDecodeToPrefillOnly) {
+      bh_idx = pd_claim_tail(item, d_s.counter, st, st->d_stride, d_s.total_bh);
+    } else {
+      bh_idx = static_mode ? (bh_idx + st->d_stride) : pd_claim_atomic(item, d_s.counter, st);
+    }
   }
 }
 
@@ -598,6 +619,8 @@ struct XeFmhaFwdPdMixedMonoKernel {
   using DMainloop  = typename DTypes::Mainloop;
   using DEpilogue  = typename DTypes::Epilogue;
 
+  static constexpr bool kMonoPrefill = true;
+  static constexpr bool kSplitKV = DTypes::kSplits > 1;
   static constexpr int kNumSGs = DTypes::kNumSGs;
   static constexpr int kBlkQ   = kNumSGs * MonoTraits::kQPerSg;
   static constexpr size_t kMonoSlmBytes = size_t(kNumSGs) * MonoTraits::kSlmBytesPerSg;
@@ -656,28 +679,50 @@ struct XeFmhaFwdPdMixedMonoKernel {
     auto sg = item.get_sub_group();
     int const lane = int(sg.get_local_id()[0]);
     int const sg_id = int(sg.get_group_id()[0]);
+    constexpr int kQRowsPerSlot = 32;
+    static_assert(kQRowsPerSlot % MonoTraits::kQPerSg == 0);
+    constexpr int kSgsPerSlot = kQRowsPerSlot / MonoTraits::kQPerSg;
+    int q_slot = sg_id / kSgsPerSlot;
+    int mono_head = head_q;
+    if constexpr (cute::is_any_of_v<DTypes, detail::PdMixedDecodeBf16D128Gqa8_16SGTypes,
+                                    detail::PdMixedDecodeBf16D256Gqa8_16SGTypes>) {
+      // For causal 16-SG BF16 GQA8 prefill, transpose (head-in-KV-group, q_slot) so SGs in a WG
+      // span all 8 Q heads of the same KV head at matched causal depth (max K-tile spread drops
+      // from 15->1 on d=128 and 7->0 on d=256) while preserving KV sharing and tail-first order.
+      constexpr int kHeadsPerKv = 8;
+      constexpr int kHeadMask = kHeadsPerKv - 1;
+      constexpr int kSlotsPerHead = kBlkQ / (kHeadsPerKv * kQRowsPerSlot);
+      static_assert((kHeadsPerKv & kHeadMask) == 0 && kBlkQ % (kHeadsPerKv * kQRowsPerSlot) == 0);
+      if (params_ptr->p_s.gqa_group_size == kHeadsPerKv && params_ptr->p_mono.is_causal) {
+        int const tail_first = kHeadMask - (head_q & kHeadMask);
+        mono_head = (head_q & ~kHeadMask) + (q_slot & kHeadMask);
+        q_slot = tail_first * kSlotsPerHead + (kSlotsPerHead == 1 ? 0 : q_slot / kHeadsPerKv);
+      }
+    }
 
     if constexpr (std::is_same_v<MonoTag, MHA_NAMESPACE::device::detail::Xe35MonoFp8Tag>) {
       auto const w = MHA_NAMESPACE::device::detail::xe35_mono_make_work<kNumSGs, 64, 32>(
           params_ptr->p_mono, lane, sg_id, idx_b, head_q, q_tile);
       if (w.valid) {
-        MHA_NAMESPACE::device::detail::xe35_fp8_mono_run_tile<kNumSGs, true, FastExp>(
+        MHA_NAMESPACE::device::detail::xe35_fp8_mono_run_tile<kNumSGs, true, FastExp, true>(
             params_ptr->p_mono, w, slm_base_offset);
       }
     } else if constexpr (std::is_same_v<MonoTag, MHA_NAMESPACE::device::detail::Xe35MonoBf16Tag>) {
       (void)slm_base_offset;
-      auto const w = MHA_NAMESPACE::device::detail::xe35_mono_make_work<kNumSGs, 32, 32>(
-          params_ptr->p_mono, lane, sg_id, idx_b, head_q, q_tile);
+      auto w = MHA_NAMESPACE::device::detail::xe35_mono_make_work<kNumSGs, 32, 32>(
+          params_ptr->p_mono, lane, q_slot, idx_b, mono_head, q_tile);
       if (w.valid) {
+        // Restore physical sg_id for cooperative KV prefetch slicing.
+        w.sg_id = sg_id;
         MHA_NAMESPACE::device::detail::xe35_bf16_mono_run_tile<kNumSGs, true>(
             params_ptr->p_mono, w);
       }
     } else if constexpr (std::is_same_v<MonoTag, MHA_NAMESPACE::device::detail::Xe35MonoBf16D256Tag>) {
-      int const pair_id = sg_id >> 1;
-      if constexpr (DTypes::kSplits > 1) {
+      if constexpr (kSplitKV) {
+        int const pair_id = sg_id >> 1;
         int const split_total = params_ptr->p_split_q_blocks * total_bh;
-        bool const is_split4 = (tile_idx < split_total);
-        int const local_idx = is_split4 ? tile_idx : (tile_idx - split_total);
+        bool const split_prefill = (tile_idx < split_total);
+        int const local_idx = split_prefill ? tile_idx : (tile_idx - split_total);
         int const q_loc = local_idx / total_bh;
         int const bh_loc = local_idx - q_loc * total_bh;
         int const b_loc = bh_loc / num_heads_q;
@@ -685,7 +730,7 @@ struct XeFmhaFwdPdMixedMonoKernel {
         MHA_NAMESPACE::device::detail::Xe35MonoSubgroupWork w;
         int k_start = 0;
         int k_split = 1;
-        if (is_split4) {
+        if (split_prefill) {
           // 2-way Intra-WG Split-K: 64 Q-rows/WG (Group 0 = pairs 0,1; Group 1 = pairs 2,3).
           int const q_tile64 = (params_ptr->p_q_blocks - 1) - q_loc;
           int const grp = pair_id >> 1;
@@ -710,10 +755,12 @@ struct XeFmhaFwdPdMixedMonoKernel {
         }
       } else {
         auto w = MHA_NAMESPACE::device::detail::xe35_mono_make_work<kNumSGs / 2, 32, 32>(
-            params_ptr->p_mono, lane, pair_id, idx_b, head_q, q_tile);
+            params_ptr->p_mono, lane, q_slot, idx_b, mono_head, q_tile);
         if (w.valid) {
           w.sg_id = sg_id;
-          MHA_NAMESPACE::device::detail::xe35_bf16_d256_mono_run_tile<kNumSGs, true>(
+          // Use compact wordx32/98-GRF layout (AlignBank=false) in the always_inline PD-mixed
+          // caller so outer-loop register pressure does not spill into the inner prefill loop.
+          MHA_NAMESPACE::device::detail::xe35_bf16_d256_mono_run_tile<kNumSGs, true, false>(
               params_ptr->p_mono, w, slm_base_offset);
         }
       }
@@ -751,6 +798,7 @@ struct XeFmhaFwdPdMixedMonoKernel {
       sycl::group_barrier(item.get_group());
     }
 
+    bool first_prefill = DTypes::kDecodeToPrefillOnly && !st->start_decode;
     CUTLASS_PRAGMA_NO_UNROLL
     for (;;) {
       int tile_idx;
@@ -765,7 +813,14 @@ struct XeFmhaFwdPdMixedMonoKernel {
         }
         sycl::group_barrier(item.get_group());
       } else {
-        tile_idx = detail::pd_claim_atomic(item, params_ptr->p_s.counter, st);
+        auto const& prefill = params_ptr->p_s;
+        if constexpr (DTypes::kDecodeToPrefillOnly) {
+          tile_idx = first_prefill ? st->p_start
+                                   : detail::pd_claim_tail(item, prefill.counter, st, st->p_stride, prefill.total_tiles);
+          first_prefill = false;
+        } else {
+          tile_idx = detail::pd_claim_atomic(item, prefill.counter, st);
+        }
         if (tile_idx >= params_ptr->p_s.total_tiles) {
           break;
         }
@@ -797,7 +852,7 @@ struct XeFmhaFwdPdMixedMonoKernel {
     auto st = detail::PdLocalWgStatePtr(
         reinterpret_cast<detail::PdLocalWgStatePtr::pointer>(slm_local.get() + kSmemBaseBytes));
 
-    if constexpr (DTypes::kSplits > 1) {
+    if constexpr (kSplitKV) {
       int const wg = int(item.get_group(2));
       int const d_wgs = params_ptr->d_s.total_bh * params_ptr->d_splits;
       if (wg < d_wgs) {
@@ -808,7 +863,7 @@ struct XeFmhaFwdPdMixedMonoKernel {
       return;
     }
 
-    detail::pd_run_persistent_phases(
+    detail::pd_run_persistent_phases<false, DTypes::kDecodeToPrefillOnly>(
         item, params_ptr, st,
         [&]() __attribute__((always_inline)) {
           if constexpr (std::is_same_v<MonoTag, MHA_NAMESPACE::device::detail::Xe35MonoBf16D256Tag>) {
@@ -841,6 +896,8 @@ struct XeFmhaFwdPdMixedCuteKernel {
   using DMainloop = typename DTypes::Mainloop;
   using DEpilogue = typename DTypes::Epilogue;
 
+  static constexpr bool kMonoPrefill = false;
+  static constexpr bool kSplitKV = false;
   static constexpr int kNumSGs = DTypes::kNumSGs;
   static_assert(PTypes::kNumSGs == DTypes::kNumSGs,
                 "CuTe Prefill and Decode must use the same subgroup count per WG");
@@ -927,56 +984,43 @@ struct XeFmhaFwdPdMixedCuteKernel {
       int const q_tile_start = q_tile * blk_rows;
 
       if (q_tile_start < int(s.seq_len_qo)) {
-        int discard = 0;
+        // Validation enforces seq_len_qo <= seq_len_kv for causal prefill (discard == 0).
         int full_off = 0;
         int seq_len_new = int(s.seq_len_kv);
         int seq_len_new_wg = int(s.seq_len_kv);
-        bool skip_sg = false;
 
         if constexpr (CausalPrefill) {
-          if (int(s.seq_len_kv) > 0) {
-            int const offset = cute::min(int(s.seq_len_qo), int(s.seq_len_kv));
-            discard = int(s.seq_len_qo) - offset;
-            full_off = int(s.seq_len_kv) - offset;
-            int const seq_coord = cute::min(int(s.seq_len_qo), q_tile_start + q_offset_sg);
-            if (seq_coord + q_sg_tile <= discard) {
-              skip_sg = true;
-            } else {
-              seq_len_new = cute::min(int(s.seq_len_kv),
-                  full_off + cute::min(int(s.seq_len_kv), seq_coord - discard) + q_sg_tile);
-              int const q_tile_rows = cute::min(blk_rows, int(s.seq_len_qo) - q_tile_start);
-              int const seq_coord_wg = cute::min(int(s.seq_len_qo), q_tile_start + q_tile_rows - q_sg_tile);
-              seq_len_new_wg = cute::min(int(s.seq_len_kv),
-                  full_off + cute::min(int(s.seq_len_kv), seq_coord_wg - discard) + q_sg_tile);
-            }
-          }
+          full_off = int(s.seq_len_kv) - int(s.seq_len_qo);
+          int const seq_coord = cute::min(int(s.seq_len_qo), q_tile_start + q_offset_sg);
+          seq_len_new = cute::min(int(s.seq_len_kv), full_off + seq_coord + q_sg_tile);
+          int const q_tile_rows = cute::min(blk_rows, int(s.seq_len_qo) - q_tile_start);
+          int const seq_coord_wg = cute::min(int(s.seq_len_qo), q_tile_start + q_tile_rows - q_sg_tile);
+          seq_len_new_wg = cute::min(int(s.seq_len_kv), full_off + seq_coord_wg + q_sg_tile);
         }
 
-        if (!skip_sg) {
-          int const seq_len = seq_len_new + int(s.seq_len_kv_cache);
-          int const k_blocks = cute::ceil_div(seq_len, kBlkK);
-          int const k_blocks_pf = cute::ceil_div(seq_len_new_wg + int(s.seq_len_kv_cache), kBlkK);
+        int const seq_len = seq_len_new + int(s.seq_len_kv_cache);
+        int const k_blocks = cute::ceil_div(seq_len, kBlkK);
+        int const k_blocks_pf = cute::ceil_div(seq_len_new_wg + int(s.seq_len_kv_cache), kBlkK);
 
-          typename PMainloop::FragA tArA;
-          typename PMainloop::FragARow tA_max;
-          typename PMainloop::FragSPartialRow tA_sum;
-          auto blk_qv = make_coord(q_tile, 0);
+        typename PMainloop::FragA tArA;
+        typename PMainloop::FragARow tA_max;
+        typename PMainloop::FragSPartialRow tA_sum;
+        auto blk_qv = make_coord(q_tile, 0);
 
-          mainloop.template operator()<false, false, true, CausalPrefill, false, false, decltype(blk_qv), true>(
-              slice_2d_wide(Q, head_q, idx_b),
-              slice_2d_wide(K, head_kv, idx_b),
-              slice_2d_wide(V, head_kv, idx_b),
-              tArA, tA_max, tA_sum,
-              blk_qv, 0, k_blocks, k_blocks, k_blocks_pf,
-              thr_id, seq_len, int(s.seq_len_kv_cache), idx_b,
-              full_off, discard, 0, 1, 0,
-              scale_k, scale_v, scale_q,
-              dummy_sc(_, _, 0, 0), dummy_sc(_, _, 0, 0), dummy_sc(_, _, 0, 0));
+        mainloop.template operator()<false, false, true, CausalPrefill, false, false, decltype(blk_qv), true>(
+            slice_2d_wide(Q, head_q, idx_b),
+            slice_2d_wide(K, head_kv, idx_b),
+            slice_2d_wide(V, head_kv, idx_b),
+            tArA, tA_max, tA_sum,
+            blk_qv, 0, k_blocks, k_blocks, k_blocks_pf,
+            thr_id, seq_len, int(s.seq_len_kv_cache), idx_b,
+            full_off, /*discard=*/0, 0, 1, 0,
+            scale_k, scale_v, scale_q,
+            dummy_sc(_, _, 0, 0), dummy_sc(_, _, 0, 0), dummy_sc(_, _, 0, 0));
 
-          epilogue.template operator()<false>(
-              slice_2d_wide(O, head_q, idx_b), tArA, tA_max, tA_sum,
-              blk_qv, thr_id, head_q, idx_b, scale_v);
-        }
+        epilogue.template operator()<false>(
+            slice_2d_wide(O, head_q, idx_b), tArA, tA_max, tA_sum,
+            blk_qv, thr_id, head_q, idx_b, scale_v);
       }
 
       tile_idx = static_mode ? (tile_idx + st->p_stride) : detail::pd_claim_atomic(item, params_ptr->p_s.counter, st);
@@ -986,7 +1030,8 @@ struct XeFmhaFwdPdMixedCuteKernel {
 #endif
   }
 
-  void operator()(sycl::nd_item<3> item) const {
+  template <bool StaticSchedule>
+  CUTLASS_DEVICE void run_cute(sycl::nd_item<3> const& item) const {
 #if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
     auto slm_local = slm.get_multi_ptr<sycl::access::decorated::yes>();
     char* smem = reinterpret_cast<char*>(
@@ -994,7 +1039,7 @@ struct XeFmhaFwdPdMixedCuteKernel {
     auto st = detail::PdLocalWgStatePtr(
         reinterpret_cast<detail::PdLocalWgStatePtr::pointer>(slm_local.get() + kSmemBaseBytes));
 
-    detail::pd_run_persistent_phases(
+    detail::pd_run_persistent_phases<StaticSchedule>(
         item, params_ptr, st,
         [&]() __attribute__((always_inline)) {
           detail::pd_run_decode_queue_impl<DTypes>(item, params_ptr, smem, st);
@@ -1005,6 +1050,10 @@ struct XeFmhaFwdPdMixedCuteKernel {
 #else
     (void)item;
 #endif
+  }
+
+  void operator()(sycl::nd_item<3> item) const {
+    run_cute<false>(item);
   }
 };
 

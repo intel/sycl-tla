@@ -47,6 +47,7 @@
 
 #include "cutlass/util/device_memory.h"
 #include "flash_attention_v2/device/prefill/mha_fwd_prefill_base.hpp"
+#include "flash_attention_v2/device/prefill/mha_fwd_prefill_varlen.hpp"
 
 namespace xe_fmha_prefill_fast_exp_test {
 
@@ -213,12 +214,159 @@ void run_fast_exp_check() {
   ASSERT_EQ(run(true, fast_out), 0);
   check_reference(native_out, ref);
   check_reference(fast_out, ref);
+  if constexpr (std::is_same_v<Format, dtype::Fp8E4M3>) {
+    for (int col = 0; col < kHeadDim; ++col) {
+      float const expected = float(cutlass::bfloat16_t(float(v.values[physical_row(0) * kHeadDim + col]) * v.descale));
+      EXPECT_EQ(float(fast_out[col]), expected) << "single visible key, column=" << col;
+    }
+  }
   EXPECT_NE(std::memcmp(native_out.data(), fast_out.data(),
                         native_out.size() * sizeof(native_out[0])), 0)
       << "fast_exp=true is bit-identical to fast_exp=false; approximation not applied";
 }
 
 #if INTEL_TARGET_XE35
+void check_bf16_visible_prefix(int queries, int keys, bool causal, int used = 0) {
+  using Element = cutlass::bfloat16_t;
+  using cutlass::mha::DeviceBuffer;
+  auto queue = compat::get_default_queue();
+  constexpr int heads = 32;
+  constexpr int kv_heads = 4;
+  bool const paged = causal || used != 0;
+  int const pages = (keys + kBlockSize - 1) / kBlockSize;
+  int const rows = paged ? pages * kBlockSize : keys;
+  int const length = used ? used : keys;
+  std::vector<Element> host_value(rows * kv_heads * kHeadDim, Element(32.f));
+  for (int row = 0; row < length; ++row) {
+    for (int head = 0; head < kv_heads; ++head) {
+      float const value = row == length - 1 ? 1024.f : float(head + 1);
+      std::fill_n(host_value.begin() + (row * kv_heads + head) * kHeadDim, kHeadDim, Element(value));
+    }
+  }
+  DeviceBuffer<Element> zeros, values, output;
+  output.reset(queue, queries * heads * kHeadDim);
+  zeros.reset(queue, std::max(output.size(), host_value.size()));
+  zeros.zero();
+  values.reset(queue, host_value.size());
+  values.copy_from_host(host_value.data(), host_value.size());
+  cutlass::mha::device::FmhaFwdArguments args;
+  args.queue = &queue;
+  args.dtype_q = dtype::Bf16::name;
+  args.batch = 1;
+  args.num_heads_q = heads;
+  args.num_heads_kv = kv_heads;
+  args.seq_len_qo = queries;
+  args.seq_len_kv = keys;
+  args.seq_len_kv_cache = 0;
+  args.head_size_qk = args.head_size_vo = kHeadDim;
+  args.is_causal = causal;
+  args.softmax_scale = 1.f / std::sqrt(float(kHeadDim));
+  args.q = args.k = zeros.get();
+  args.v = values.get();
+  args.o = output.get();
+  args.stride_q = args.stride_o = {heads * kHeadDim, kHeadDim, queries * heads * kHeadDim};
+  args.stride_k = args.stride_v = {kv_heads * kHeadDim, kHeadDim, rows * kv_heads * kHeadDim};
+  DeviceBuffer<int> table, lengths;
+  if (paged) {
+    std::vector<int> indices(pages);
+    for (int page = 0; page < pages; ++page) indices[page] = page;
+    table.reset(queue, pages);
+    table.copy_from_host(indices.data(), pages);
+    args.page_table = table.get();
+    args.max_pages_per_seq = pages;
+    args.page_size = kBlockSize;
+    args.kv_pool_rows = rows;
+  }
+  queue.memset(args.o, 0xff, output.size() * sizeof(Element)).wait_and_throw();
+  if (used) {
+    int const sizes[] = {0, queries, 0, keys, used};
+    lengths.reset(queue, 5);
+    lengths.copy_from_host(sizes, 5);
+    args.cu_seqlens_q = lengths.get();
+    args.cu_seqlens_kv = lengths.get() + 2;
+    args.seqused_kv = lengths.get() + 4;
+    ASSERT_EQ((detail::fmha_fwd_run_select<true, detail::XeFmhaFwdPrefillVarlen<kHeadDim>, false, true>(
+                  dtype::List<dtype::Bf16>{}, args)), 0);
+  } else {
+    ASSERT_EQ((detail::fmha_fwd_run_select<false, detail::XeFmhaFwdPrefillBase<kHeadDim>, false, true>(
+                  dtype::List<dtype::Bf16>{}, args)), 0);
+  }
+  std::vector<Element> actual(output.size());
+  queue.memcpy(actual.data(), output.get(), output.size() * sizeof(Element)).wait_and_throw();
+  for (int row = 0; row < queries; ++row) {
+    int const visible = causal ? length - queries + row + 1 : length;
+    for (int head = 0; head < heads; ++head) {
+      float const base = float(head / (heads / kv_heads) + 1);
+      float const expected = visible == length ? base + (1024.f - base) / length : base;
+      for (int col = 0; col < kHeadDim; ++col) {
+        float const result = float(actual[(row * heads + head) * kHeadDim + col]);
+        if (!(std::abs(result - expected) <= 0.02f)) {
+          FAIL() << "row=" << row << " head=" << head << " col=" << col << " got=" << result
+                 << " expected=" << expected;
+        }
+      }
+    }
+  }
+}
+
+template <class Format>
+void check_mono_extreme_negative_logits() {
+  constexpr int queries = 4096;
+  constexpr int heads = 16;
+  constexpr bool bf16 = dtype::is_bf16<Format>;
+  using Input = typename Format::ElementQ;
+  float const magnitude = bf16 ? 0x1p50f : 1.f;
+  constexpr float expected = 1.f;
+  std::vector<Input> query(queries * heads * kHeadDim, Input(-magnitude));
+  std::vector<Input> key(queries * kHeadDim, Input(magnitude));
+  std::vector<Input> value(key.size(), Input(expected));
+  cutlass::DeviceAllocation<Input> device_query(query.size()), device_key(key.size()), device_value(value.size());
+  cutlass::DeviceAllocation<cutlass::bfloat16_t> device_output(query.size());
+  device_query.copy_from_host(query.data());
+  device_key.copy_from_host(key.data());
+  device_value.copy_from_host(value.data());
+  auto queue = compat::get_default_queue();
+  cutlass::mha::device::FmhaFwdArguments args;
+  args.queue = &queue;
+  args.dtype_q = Format::name;
+  args.batch = args.num_heads_kv = 1;
+  args.num_heads_q = heads;
+  args.seq_len_qo = args.seq_len_kv = queries;
+  args.seq_len_kv_cache = 0;
+  args.head_size_qk = args.head_size_vo = kHeadDim;
+  args.is_causal = true;
+  args.softmax_scale = 1.f / std::sqrt(float(kHeadDim));
+  args.q = device_query.get();
+  args.k = device_key.get();
+  args.v = device_value.get();
+  args.o = device_output.get();
+  args.stride_q = args.stride_o = {heads * kHeadDim, kHeadDim, queries * heads * kHeadDim};
+  args.stride_k = args.stride_v = {kHeadDim, kHeadDim, queries * kHeadDim};
+  cutlass::DeviceAllocation<float> descales(3);
+  if constexpr (!bf16) {
+    float const scales[] = {0x1p50f, 0x1p50f, 1.f};
+    descales.copy_from_host(scales);
+    args.descale_q = descales.get();
+    args.descale_k = descales.get() + 1;
+    args.descale_v = descales.get() + 2;
+  }
+  std::vector<cutlass::bfloat16_t> output(heads * kHeadDim);
+  for (bool fast : {false, true}) {
+    if (bf16 && fast) continue;
+    args.fast_exp = fast;
+    queue.memset(args.o, 0xff, output.size() * sizeof(output[0])).wait_and_throw();
+    ASSERT_EQ((detail::fmha_fwd_run_select<false, detail::XeFmhaFwdPrefillBase<kHeadDim>, false, true>(
+                  dtype::List<Format>{}, args)), 0);
+    device_output.copy_to_host(output.data(), output.size());
+    for (size_t index = 0; index < output.size(); ++index) {
+      float const actual = float(output[index]);
+      if (!(std::abs(actual / expected - 1.f) <= 0.01f)) {
+        FAIL() << "index=" << index << " fast_exp=" << fast << " got=" << actual << " expected=" << expected;
+      }
+    }
+  }
+}
+
 template <class Format>
 void check_peak_weights(int queries, int keys, int heads, int dot, bool causal, bool fast_exp,
                         int subsequent_tile_dot = 0, int peak_keys = 1) {
@@ -321,6 +469,20 @@ TEST(XE_FMHA_Fwd_PrefillFastExp, fp8_e5m2) {
 }
 
 #if INTEL_TARGET_XE35
+TEST(XE_FMHA_Fwd_PrefillFastExp, bf16_dense_and_paged_tails) {
+  check_bf16_visible_prefix(1025, 1027, false);
+  check_bf16_visible_prefix(2049, 2049, true);
+}
+
+TEST(XE_FMHA_Fwd_PrefillFastExp, bf16_varlen_used_kv_prefix) {
+  check_bf16_visible_prefix(2560, 2560, false, 256);
+}
+
+TEST(XE_FMHA_Fwd_PrefillFastExp, mono_extreme_negative_logits) {
+  check_mono_extreme_negative_logits<dtype::Fp8E4M3>();
+  check_mono_extreme_negative_logits<dtype::Bf16>();
+}
+
 TEST(XE_FMHA_Fwd_PrefillFastExp, q16_small_probabilities) {
   check_peak_weights<dtype::Fp8E4M3>(512, 4096, 1, 80, true, false);
   check_peak_weights<dtype::Fp8E4M3>(512, 65536, 1, 144, true, false);

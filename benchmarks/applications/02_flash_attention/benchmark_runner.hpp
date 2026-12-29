@@ -975,8 +975,8 @@ template <class FMHAConfiguration> struct BenchmarkRunnerFMHA {
 #endif
   }
 
-  static void run(typename FMHAKernel::Params params) {
-    launch_kernel<FMHAKernel>(params, params.kernel.smem_size);
+  static void run(typename FMHAKernel::Params params, int smem_size = 0) {
+    launch_kernel<FMHAKernel>(params, smem_size);
     if constexpr (!is_same_v<ReductionKernel, void>) {
       if (ReductionKernel::requires_reduction(params)) {
         // The in-order queue orders the reduction after the attention kernel.
@@ -1087,13 +1087,13 @@ template <class FMHAConfiguration> struct BenchmarkRunnerFMHA {
     typename FMHAKernel::Params params = FMHAKernel::to_underlying_arguments(arguments, workspace.get());
 
     for (int i = 0; i < options.warmup; ++i) {
-      run(params);
+      run(params, arguments.kernel.smem_size);
     }
     compat::wait();
 
     if (options.verify_mode != VerifyMode::None) {
       if (options.warmup == 0){
-        run(params);
+        run(params, arguments.kernel.smem_size);
         compat::wait();
       }
       bool passed = verify(problem_size, Causal, options.verify_mode == VerifyMode::Device);
@@ -1204,7 +1204,7 @@ template <class FMHAConfiguration> struct BenchmarkRunnerFMHA {
 
       GPU_Clock timer;
       timer.start();
-      run(params);
+      run(params, arguments.kernel.smem_size);
       auto ms_elapsed = timer.milliseconds();
       update_counters(state, ms_elapsed);
       state.SetIterationTime(ms_elapsed / 1000);

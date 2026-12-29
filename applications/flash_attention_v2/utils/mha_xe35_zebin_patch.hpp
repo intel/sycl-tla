@@ -47,6 +47,9 @@
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
+#if __has_include(<level_zero/ze_api.h>)
+#include <level_zero/ze_api.h>
+#endif
 
 #include <array>
 #include <cstdint>
@@ -187,6 +190,175 @@ inline bool xe35_has_grf_operands(uint64_t lo, uint64_t hi) {
   return (lo & (1ULL << 50)) && (hi & 0xFFu) == 4u;
 }
 
+inline bool xe35_grf_range_hits_live(
+    uint32_t reg, uint32_t span,
+    uint32_t const* live_lo, uint32_t const* live_hi, size_t live_count) {
+  if (span == 0u || live_count == 0u) return false;
+  uint32_t const r1 = reg + span - 1u;
+  for (size_t i = 0; i < live_count; ++i) {
+    if (reg <= live_hi[i] && live_lo[i] <= r1) return true;
+  }
+  return false;
+}
+
+inline uint32_t xe35_alu_dst_elem_bytes(uint64_t lo) {
+  uint32_t const dt = xe35_dst_type(lo);
+  return (dt == 0x15u) ? 8u : (1u << ((dt >> 1) & 3u));
+}
+
+inline uint32_t xe35_alu_dst_lane_bytes(uint64_t lo) {
+  uint32_t const hs = xe35_dst_hstride(lo);
+  uint32_t const stride = (hs <= 1u) ? 1u : (hs == 2u ? 2u : 4u);
+  return stride * xe35_alu_dst_elem_bytes(lo);
+}
+
+inline uint32_t xe35_alu_dst_span(uint64_t lo) {
+  uint32_t const lanes = 1u << xe35_exec_size(lo);
+  uint32_t const nbytes = xe35_dst_subreg(lo) + (lanes - 1u) * xe35_alu_dst_lane_bytes(lo) +
+                          xe35_alu_dst_elem_bytes(lo);
+  return (nbytes + 63u) / 64u;
+}
+
+inline uint32_t xe35_alu_src_span(uint64_t lo, uint64_t hi, bool src1) {
+  uint32_t const lanes = 1u << xe35_exec_size(lo);
+  uint32_t const bytes = 1u << (src1 ? (hi >> 24) & 3u : (lo >> 40) & 3u);
+  uint32_t const offset = ((hi >> (src1 ? 35 : 3)) & 31u) * 2u + (bytes == 1u);
+  if (src1) {
+    // Xe3p 2-src ALU Src1 uses flat regioning: hi[52] selects scalar (<0;1,0>), otherwise
+    // each lane advances by the destination's lane byte stride (Dst.HStride * Dst.TypeSize).
+    uint32_t const dst_lane_bytes = xe35_alu_dst_lane_bytes(lo);
+    uint32_t const lane_bytes = ((hi >> 52) & 1u) ? 0u : (dst_lane_bytes < bytes ? bytes : dst_lane_bytes);
+    return (offset + (lanes - 1u) * lane_bytes + bytes + 63u) / 64u;
+  }
+  auto stride = [](uint32_t code) { return code == 0 ? 0u : 1u << (code - 1u); };
+  uint32_t const width = 1u << ((hi >> 17) & 7u);
+  uint32_t const vertical = stride((hi >> 20) & 15u);
+  uint32_t const horizontal = stride(hi & 3u);
+  uint32_t const last = ((lanes - 1u) / width) * vertical + ((lanes - 1u) % width) * horizontal;
+  return (offset + (last + 1u) * bytes + 63u) / 64u;
+}
+
+inline uint32_t xe35_sendg_dst_span(uint64_t lo, uint64_t hi) {
+  uint32_t const desc = uint32_t((hi >> 48) & 0xFFFFu);
+  uint32_t const lsc_op = desc & 0x3Fu;
+  if (lsc_op == 0x04u || lsc_op == 0x05u || lsc_op == 0x06u || lsc_op == 0x07u || lsc_op == 0x1Fu) {
+    return 0u; // LSC store / fence messages write 0 destination GRFs
+  }
+  if (lsc_op == 0x00u) { // LSC vector load
+    static constexpr uint32_t kVecElems[8] = {1u, 2u, 3u, 4u, 8u, 16u, 32u, 64u};
+    uint32_t const vec = kVecElems[(desc >> 7) & 7u];
+    bool const transposed = ((desc >> 10) & 1u) != 0u;
+    uint32_t const dsize = (desc >> 11) & 7u;
+    uint32_t const eb = (dsize == 3u) ? 8u : 4u;
+    uint32_t const lanes = transposed ? 1u : (1u << xe35_exec_size(lo));
+    uint32_t const nbytes = lanes * vec * eb;
+    return (nbytes + 63u) / 64u > 0u ? (nbytes + 63u) / 64u : 1u;
+  }
+  return 32u; // Conservative upper bound for block2D / other LSC response messages
+}
+
+// Returns true if the instruction at `off` reads, writes, or may indirectly touch any GRF in
+// `[live_lo[i], live_hi[i]]`, or if its opcode/format is unrecognized while MAD registers are live.
+inline bool xe35_inst_touches_live_grf(
+    uint8_t const* text, size_t size, size_t off,
+    uint32_t const* live_lo, uint32_t const* live_hi, size_t live_count) {
+  if (live_count == 0u) return false;
+  if (off + 8u > size) return true;
+  uint64_t lo = 0;
+  std::memcpy(&lo, text + off, 8);
+  uint32_t const op = xe35_opcode(lo);
+  auto hits = [&](uint32_t reg, uint32_t span) {
+    return xe35_grf_range_hits_live(reg, span, live_lo, live_hi, live_count);
+  };
+
+  if (xe35_is_compacted(lo)) {
+    if (op == 0x01u) return false; // sync.*
+    if (op == 0x40u) { // compacted add (only r0..r255)
+      uint32_t const dst = uint32_t((lo >> 32) & 0xFFu);
+      uint32_t const s0  = uint32_t((lo >> 40) & 0xFFu);
+      if (hits(dst, 2u) || hits(s0, 2u)) return true;
+      if (((lo >> 28) & 1u) == 0u && hits(uint32_t((lo >> 56) & 0xFFu), 2u)) return true;
+      return false;
+    }
+    return true;
+  }
+
+  if (off + 16u > size) return true;
+  uint64_t hi = 0;
+  std::memcpy(&hi, text + off + 8u, 8);
+
+  if (op == 0x01u) return false; // sync.*
+
+  // 1-src / 2-src ALU instructions (mov, add, mul, sel, bitwise, shifts, cmp, math).
+  if (op == kXe35OpMov || op == 0x40u || op == 0x41u || op == 0x62u ||
+      op == 0x65u || op == 0x66u || op == 0x67u || op == 0x68u || op == 0x69u ||
+      op == 0x70u || op == kXe35OpMath) {
+    bool const src1_imm = ((lo >> 47) & 1u) != 0u;
+    bool const src0_imm = !src1_imm && (((lo >> 46) & 1u) != 0u);
+    bool const dst_grf  = ((lo >> 50) & 1u) != 0u;
+    // Reject indirect register addressing while producer registers are live.
+    if (!dst_grf && (((lo >> 35) & 1u) != 0u)) return true;
+    uint32_t const dst_span = xe35_alu_dst_span(lo);
+    uint32_t const src_span = xe35_alu_src_span(lo, hi, false);
+    if (src1_imm) {
+      uint32_t const dst_reg = uint32_t(((lo >> 56) & 0xFFu) | (((lo >> 46) & 1u) << 8));
+      uint32_t const s0_reg  = uint32_t(((hi >> 8) & 0xFFu) | (((lo >> 43) & 1u) << 8));
+      bool const s0_grf = ((hi >> 2) & 1u) != 0u;
+      if (((hi >> 16) & 1u) != 0u) return true;
+      if (dst_grf && hits(dst_reg, dst_span)) return true;
+      if (s0_grf && hits(s0_reg, src_span)) return true;
+      return false;
+    }
+    if (src0_imm) {
+      uint32_t const dst_reg = uint32_t(((lo >> 56) & 0xFFu) | (((lo >> 44) & 1u) << 8));
+      return dst_grf && hits(dst_reg, dst_span);
+    }
+    if (dst_grf && hits(xe35_dst_reg(lo, hi), dst_span)) return true;
+    bool const s0_grf = ((hi >> 2) & 1u) != 0u;
+    if (((hi >> 16) & 1u) != 0u) return true;
+    if (s0_grf && hits(xe35_src0_reg(hi), src_span)) return true;
+    if (op != kXe35OpMov && op != kXe35OpMath) {
+      bool const s1_grf = ((hi >> 34) & 1u) != 0u;
+      if (((hi >> 48) & 1u) != 0u) return true;
+      uint32_t const s1_reg = uint32_t(((hi >> 40) & 0xFFu) | (((hi >> 58) & 1u) << 8));
+      if (s1_grf && hits(s1_reg, xe35_alu_src_span(lo, hi, true))) return true;
+    }
+    return false;
+  }
+
+  // dpas (0x59)
+  if (op == 0x59u) {
+    uint32_t const rc = uint32_t(((lo >> 45) & 7u) + 1u);
+    if (((lo >> 50) & 1u) && hits(xe35_dst_reg(lo, hi), rc)) return true;
+    if (((hi >> 2) & 1u) && hits(xe35_src0_reg(hi), rc)) return true;
+    if (((hi >> 34) & 1u) && hits(uint32_t(((hi >> 40) & 0xFFu) | (((hi >> 19) & 1u) << 8)), 8u)) return true;
+    if (((hi >> 50) & 1u) && hits(uint32_t(((hi >> 56) & 0xFFu) | (((hi >> 27) & 1u) << 8)), rc)) return true;
+    return false;
+  }
+
+  // Bits 33, 66 and 98 select GRF vs null in sendg, but extend the register numbers in sendgx.
+  if (op == 0x33u || op == 0x35u) {
+    constexpr uint32_t kNull = 0x1FFu;
+    auto reg = [op](uint64_t number, uint64_t selector) {
+      uint32_t const low = uint32_t(number & 0xFFu);
+      uint32_t const flag = uint32_t(selector & 1u);
+      return op == 0x35u ? low | (flag << 8) : (flag ? low : kNull);
+    };
+    uint32_t const dst_reg  = reg(lo >> 56, lo >> 33);
+    uint32_t const src0_reg = reg(hi >> 8, hi >> 2);
+    uint32_t const src0_len = uint32_t((hi >> 3) & 0x1Fu);
+    uint32_t const src1_reg = reg(hi >> 40, hi >> 34);
+    uint32_t const src1_len = uint32_t((hi >> 35) & 0x1Fu);
+    if (src0_len > 0u && src0_reg != kNull && hits(src0_reg, src0_len)) return true;
+    if (src1_len > 0u && src1_reg != kNull && hits(src1_reg, src1_len)) return true;
+    if (dst_reg != kNull && hits(dst_reg, xe35_sendg_dst_span(lo, hi))) return true;
+    return false;
+  }
+
+  // Reject any unrecognized instruction (including branches or non-matching 3-src ops) while live.
+  return true;
+}
+
 struct Xe35EmvecStep {
   uint32_t grf;
   size_t mad;
@@ -202,15 +374,41 @@ inline bool xe35_match_emvec(uint8_t const* text, size_t size, std::vector<size_
   constexpr bool fp8 = Steps == 64;
   size_t produced = 0, halves = 0, converted = 0, packed = 0;
   for (size_t pos = 0; pos < offsets.size(); ++pos) {
+    size_t const retired = fp8 ? converted : halves / 2;
+    uint32_t live_lo[4]{}, live_hi[4]{};
+    size_t live_count = 0;
+    for (size_t live = retired; live < produced; ++live) {
+      uint32_t const g = steps[live].grf;
+      if (!fp8 && live == halves / 2 && (halves & 1u) != 0u) {
+        live_lo[live_count] = g + 1u;
+        live_hi[live_count] = g + 1u;
+      } else {
+        live_lo[live_count] = g;
+        live_hi[live_count] = g + 1u;
+      }
+      ++live_count;
+    }
+
     uint64_t lo = 0, hi = 0;
-    if (!xe35_read_inst16(text, size, offsets[pos], lo, hi)) continue;
+    if (!xe35_read_inst16(text, size, offsets[pos], lo, hi)) {
+      if (xe35_inst_touches_live_grf(text, size, offsets[pos], live_lo, live_hi, live_count)) {
+        return false;
+      }
+      continue;
+    }
     if (xe35_opcode(lo) == kXe35OpMad && xe35_exec_size(lo) == kXe35ExecSize32) {
-      size_t const retired = fp8 ? converted : halves / 2;
       if (!xe35_is_emvec_mad(lo, hi) || produced == Steps || produced - retired >= 4) return false;
       uint32_t const grf = xe35_dst_reg(lo, hi);
-      for (size_t live = retired; live < produced; ++live) {
-        if (grf <= steps[live].grf + 1 && steps[live].grf <= grf + 1) return false;
-      }
+      if (xe35_grf_range_hits_live(grf, 2u, live_lo, live_hi, live_count)) return false;
+      // Reject if this MAD reads any still-live producer GRF as src0/src1/src2.
+      if (((hi >> 2) & 1u) &&
+          xe35_grf_range_hits_live(xe35_src0_reg(hi), 2u, live_lo, live_hi, live_count)) return false;
+      if (((hi >> 34) & 1u) &&
+          xe35_grf_range_hits_live(uint32_t(((hi >> 40) & 0xFFu) | (((hi >> 19) & 1u) << 8)), 2u,
+                                   live_lo, live_hi, live_count)) return false;
+      if (((hi >> 50) & 1u) &&
+          xe35_grf_range_hits_live(uint32_t(((hi >> 56) & 0xFFu) | (((hi >> 27) & 1u) << 8)), 2u,
+                                   live_lo, live_hi, live_count)) return false;
       steps[produced++] = {grf, pos, {}, 0, 0};
     } else if (produced && xe35_is_math_exp16(lo, hi)) {
       if (halves == 2 * produced) return false;
@@ -221,13 +419,16 @@ inline bool xe35_match_emvec(uint8_t const* text, size_t size, std::vector<size_
           xe35_dst_reg(lo, hi) != reg || xe35_src0_reg(hi) != reg) return false;
       step.exp[halves & 1] = pos;
       if (++halves == 2 * Steps && !fp8) return true;
-    } else if (fp8 && produced && xe35_opcode(lo) == kXe35OpMov) {
+    } else if (fp8 && produced && xe35_opcode(lo) == kXe35OpMov &&
+               ((xe35_exec_size(lo) == kXe35ExecSize32 && xe35_dst_hstride(lo) == kXe35HStride2) ||
+                xe35_dst_type(lo) == kXe35TypeHf8)) {
       if (xe35_exec_size(lo) == kXe35ExecSize32 && xe35_dst_hstride(lo) == kXe35HStride2) {
         if (converted >= halves / 2 || !xe35_has_grf_operands(lo, hi) || xe35_is_saturating(lo) ||
             xe35_dst_type(lo) != kXe35TypeHf || xe35_dst_subreg(lo) != 0 ||
             xe35_src0_reg(hi) != steps[converted].grf || pos - steps[converted].mad > 32) return false;
+        if (xe35_grf_range_hits_live(xe35_dst_reg(lo, hi), 2u, live_lo, live_hi, live_count)) return false;
         steps[converted++].convert = pos;
-      } else if (xe35_dst_type(lo) == kXe35TypeHf8) {
+      } else {
         if (packed >= converted || pos + 1 >= offsets.size()) return false;
         auto& step = steps[packed];
         uint64_t cvt_lo = 0, cvt_hi = 0;
@@ -240,10 +441,14 @@ inline bool xe35_match_emvec(uint8_t const* text, size_t size, std::vector<size_
               xe35_dst_type(lo) != kXe35TypeHf8 || xe35_dst_hstride(lo) != kXe35HStride4 ||
               xe35_dst_reg(lo, hi) != dst || xe35_dst_subreg(lo) != 2 * (packed & 1) + half ||
               xe35_src0_reg(hi) != xe35_dst_reg(cvt_lo, cvt_hi) + half) return false;
+          if (xe35_grf_range_hits_live(dst, 1u, live_lo, live_hi, live_count) ||
+              xe35_grf_range_hits_live(xe35_src0_reg(hi), 1u, live_lo, live_hi, live_count)) return false;
         }
         step.pack = pos++;
         if (++packed == Steps) return true;
       }
+    } else if (xe35_inst_touches_live_grf(text, size, offsets[pos], live_lo, live_hi, live_count)) {
+      return false;
     }
   }
   return false;
@@ -254,9 +459,15 @@ inline bool xe35_match_emvec(uint8_t const* text, size_t size, std::vector<size_
 // -------------------------------------------------------------------------------------------------
 struct Xe35L0Api {
   using ze_result_t = int32_t;
-  static constexpr uint32_t kZeStructureTypeModuleDesc = 0x16u;
-  static constexpr uint32_t kZeStructureTypeKernelDesc = 0x18u;
+#if defined(ZE_API_VERSION_CURRENT)
+  static constexpr uint32_t kZeStructureTypeModuleDesc = ZE_STRUCTURE_TYPE_MODULE_DESC;
+  static constexpr uint32_t kZeStructureTypeKernelDesc = ZE_STRUCTURE_TYPE_KERNEL_DESC;
+  static constexpr uint32_t kZeModuleFormatNative      = ZE_MODULE_FORMAT_NATIVE;
+#else
+  static constexpr uint32_t kZeStructureTypeModuleDesc = 0x1Bu;
+  static constexpr uint32_t kZeStructureTypeKernelDesc = 0x1Du;
   static constexpr uint32_t kZeModuleFormatNative      = 1u;
+#endif
 
   struct module_desc_t {
     uint32_t stype;
