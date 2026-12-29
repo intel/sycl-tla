@@ -420,10 +420,10 @@ struct XeFmhaFwdPrefillBase<256> {
     using ShapeOut_Causal = std::conditional_t<kv_storage_16bit, Shape<_128, _256>, ShapeOut>;
     using SubgroupLayoutQK_Causal = std::conditional_t<kv_storage_16bit, Layout<Shape<_8, _1, _1>>, SubgroupLayoutQK>;
 
-    using ShapeQKLowWave = Shape<_256, _64, _64>;
-    using ShapePVLowWave = Shape<_256, _64, _64>;
-    using ShapeOutLowWave = Shape<_256, _256>;
-    using SubgroupLayoutQKLowWave = Layout<Shape<_32, _1, _1>>;
+    using ShapeQKLowWave = std::conditional_t<kv_storage_16bit, Shape<_64, _64, _64>, Shape<_256, _64, _64>>;
+    using ShapePVLowWave = std::conditional_t<kv_storage_16bit, Shape<_64, _64, _64>, Shape<_256, _64, _64>>;
+    using ShapeOutLowWave = std::conditional_t<kv_storage_16bit, Shape<_64, _256>, Shape<_256, _256>>;
+    using SubgroupLayoutQKLowWave = std::conditional_t<kv_storage_16bit, Layout<Shape<_8, _1, _1>>, Layout<Shape<_32, _1, _1>>>;
 #else
     using ShapeQK_Causal = ShapeQK;
     using ShapePV_Causal = ShapePV;
@@ -437,10 +437,29 @@ struct XeFmhaFwdPrefillBase<256> {
     using FMHANonCausal = XeFmhaFwdConfig<false, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV>;
 
 #if INTEL_TARGET_XE35
+    using FMHABf16D256Mono64  = XeFmhaFwdBf16D256MonoConfig<4>;
+    using FMHABf16D256Mono128 = XeFmhaFwdBf16D256MonoConfig<8>;
+    using FMHABf16D256Mono256 = XeFmhaFwdBf16D256MonoConfig<16>;
+    using FMHABf16D256Mono512 = XeFmhaFwdBf16D256MonoConfig<32>;
     using FMHACausalLowWave    = XeFmhaFwdConfig<true, false, ShapeQKLowWave, ShapePVLowWave, ShapeOutLowWave, SubgroupLayoutQKLowWave, void, PipelineStages, ElementQ, ElementK, ElementV>;
     using FMHANonCausalLowWave = XeFmhaFwdConfig<false, false, ShapeQKLowWave, ShapePVLowWave, ShapeOutLowWave, SubgroupLayoutQKLowWave, void, PipelineStages, ElementQ, ElementK, ElementV>;
 
     int const num_xe_cores = query_sm_count(*args.queue);
+    if constexpr (dtype::is_bf16<D>) {
+      int const mono_rows = xe35_bf16_d256_mono_tile_rows(args, num_xe_cores);
+      if (mono_rows == 512) {
+        return visit(FMHABf16D256Mono512{});
+      }
+      if (mono_rows == 256) {
+        return visit(FMHABf16D256Mono256{});
+      }
+      if (mono_rows == 128) {
+        return visit(FMHABf16D256Mono128{});
+      }
+      if (mono_rows == 64) {
+        return visit(FMHABf16D256Mono64{});
+      }
+    }
     int64_t const original_wgs = ((int64_t(args.seq_len_qo) + 511) / 512) *
         args.num_heads_q * args.batch;
     if (original_wgs <= num_xe_cores) {

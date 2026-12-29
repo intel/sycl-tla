@@ -138,7 +138,12 @@ struct RandomUniformFunc {
     // testing
     Element result;
 
-    if (params.int_scale >= 0) {
+    if (params.int_scale > 0) {
+      // int_scale fractional bits, as in the host fill: the cast to integer below would drop them.
+      FloatType const step = FloatType(IntType(1) << params.int_scale);
+      result = Element(sycl::round(rnd * step) / step);
+    }
+    else if (params.int_scale == 0) {
       rnd = FloatType(IntType(sycl::round(rnd * params.float_scale_up)));
       result = Element(IntType(rnd * params.float_scale_down));
     }

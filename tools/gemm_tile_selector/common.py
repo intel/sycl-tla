@@ -55,6 +55,9 @@ FACTS = [
     "memory_clock_mhz",
     "dpas_rate",
 ]
+# The facts the cost model's host tool takes (its flags): two devices that agree on these get the
+# same cost-model pick. dpas_rate carries the device class.
+DEVICE_KEY = FACTS[:3] + ["dpas_rate"]
 SHAPE = ["dtype", "M", "N", "K"]
 MEASURED = SHAPE + ["tile", "us"] + FACTS + ["run_group"]
 # Rows of one group are ranked against each other: one device, one run, one shape.
@@ -103,6 +106,44 @@ def read_measured(paths):
     for c in FACTS:
         d[c] = d[c].astype(float)
     return d
+
+
+def device_identity(d):
+    """The FACTS of each row of d as one device is told apart in the hold-out: a dpas_rate of 0 (the
+    run did not report it) is the 1 the C++ reads, so a card recorded with 0 and later with 1 is
+    one device."""
+    dev = d[FACTS].copy()
+    dev["dpas_rate"] = dev.dpas_rate.where(dev.dpas_rate != 0, 1.0)
+    return dev
+
+
+def holdout_keys(d):
+    """The hold-out key of each row of d: 'dtype,N,K,<the FACTS values>', a layer on one device (see
+    device_identity()). A layer is held out per device (a card of one device can be held out while
+    another trains on the same layer), as the shipped model's was."""
+    facts = device_identity(d)
+    dev = facts.groupby(FACTS, sort=False).ngroup()
+    first = facts.loc[~dev.duplicated()]
+    text = pd.Series(
+        [",".join(f"{v:.17g}" for v in r) for r in first.values], index=dev[first.index]
+    )
+    return d.dtype + "," + d.N.astype(str) + "," + d.K.astype(str) + "," + dev.map(text)
+
+
+def heldout_mask(d, entries):
+    """Rows of d whose key is among the held-out `entries` of a model (the npz's heldout_layers).
+    An entry of only 'dtype,N,K' is from a model trained on a single device: it names the layer on
+    every device. An entry that records a dpas_rate of 0 names the device with a rate of 1."""
+    entries = [str(e) for e in entries]
+    entries = [
+        e[:-1] + "1" if e.count(",") == len(FACTS) + 2 and e.endswith(",0") else e
+        for e in entries
+    ]
+    layers = {e for e in entries if e.count(",") == 2}
+    keys = holdout_keys(d)
+    return (
+        keys.isin(entries) | (keys.str.rsplit(",", n=len(FACTS)).str[0].isin(layers))
+    ).values
 
 
 def parse_facts(text):
@@ -244,11 +285,26 @@ def tile_lists(tools):
     return out
 
 
+def hybrid_gate(tools):
+    """The constants of the runtime's hybrid (the solver tool's `hybrid-gate` mode, from
+    gemm_solver.hpp): margin = how close, relative, the learned model must predict the cost model's
+    pick to its own pick for the cost model's pick to run; narrow_max_n and narrow_width_factor =
+    the narrow-N gate (N <= narrow_max_n and a pick with WG_N >= narrow_width_factor * N runs the
+    cost model's pick instead)."""
+    g = pd.read_csv(
+        io.StringIO(_run(tools.path("gemm_tile_solver_tool"), "hybrid-gate", ""))
+    )
+    return {k: float(v) for k, v in g.iloc[0].items()}
+
+
 def cost_model_picks(shapes, tools):
-    """The cost model's tile per (FACTS, dtype, M, N, K) row of shapes (solver tool `select`)."""
+    """The cost model's tile per (FACTS, dtype, M, N, K) row of shapes (solver tool `select`), as the
+    runtime picks on each device: the tool is given the facts the cost model reads, and the DPAS
+    rate the run reported, from which the tool derives the device's class (the class is the tool's
+    to decide, not this script's)."""
     exe = tools.path("gemm_tile_solver_tool")
     out = []
-    for facts, g in shapes.groupby(FACTS[:3]):
+    for facts, g in shapes.groupby(DEVICE_KEY):
         flags = [
             "--xe-cores",
             str(int(facts[0])),
@@ -257,6 +313,8 @@ def cost_model_picks(shapes, tools):
         ]
         if facts[2] > 0:
             flags += ["--llc-bytes", str(int(facts[2]))]
+        if facts[3] > 0:  # 0 = the run did not report it
+            flags += ["--dpas-rate", f"{facts[3]:g}"]
         with tempfile.NamedTemporaryFile("w", suffix=".csv") as f:
             g[SHAPE].drop_duplicates().to_csv(f, index=False)
             f.flush()
@@ -280,6 +338,10 @@ def header_feature_set():
 WEIGHTS_HEADER = os.path.join(GEMM, "runner", "gemm_tile_nn_weights.hpp")
 TILES_HEADER = os.path.join(GEMM, "runner", "gemm_tile_nn_tiles.hpp")
 
+
+# The default of export.py --min-rows and evaluate.py --min-rows: training rows a (type, tile) pair
+# needs for the learned solver to support it.
+DEFAULT_MIN_ROWS = 20
 
 # The row count read_model() gives each tile of a weights header: above any --min-rows.
 TRAINED_IN_HEADER = 1 << 40

@@ -182,6 +182,10 @@ public:
     }
     queue_ = args.queue;
 
+    if ((args.window_left >= 0) != CollectiveMainloop::LocalMask) {
+      return fmha_reject(args, "This kernel configuration has no sliding-window variant (a window "
+                               "needs a causal prefill or a decode of one query token)");
+    }
     ProblemShapeType shape;
     shape.batch        = args.batch;
     shape.num_heads_q  = args.num_heads_q;
@@ -305,15 +309,20 @@ public:
     if constexpr (IsPersistent) {
       constexpr int qk_kv_tile_size = int(get<1>(typename CollectiveMainloop::TileShapeQK{}));
       if constexpr (DecodeVarLen) {
+        int kv_blocks = cute::ceil_div(max_seq_len_kv_total, qk_kv_tile_size);
+        if constexpr (CollectiveMainloop::LocalMask) {
+          kv_blocks = MHA_NAMESPACE::kernel::fmha_window_max_blocks(
+              args.window_left, args.seq_len_qo, kv_blocks, qk_kv_tile_size);
+        }
         saturation_cores_hint = MHA_NAMESPACE::kernel::estimate_saturation_cores(
-            shape.batch * shape.num_heads_kv,
-            cute::ceil_div(max_seq_len_kv_total, qk_kv_tile_size));
+            shape.batch * shape.num_heads_kv, kv_blocks);
       } else {
         saturation_cores_hint = MHA_NAMESPACE::kernel::estimate_saturation_cores_for_shape(
             shape.batch, shape.num_heads_kv, shape.seq_len_qo,
             shape.seq_len_kv, shape.seq_len_kv_cache, qk_kv_tile_size,
             shape.num_heads_q,
-            /*allow_small_grid_1k_split=*/BlockScale || F8kvF16mma);
+            /*allow_small_grid_1k_split=*/BlockScale || F8kvF16mma,
+            CollectiveMainloop::LocalMask ? args.window_left : -1);
       }
     }
 
@@ -348,7 +357,9 @@ public:
         max_pages_per_seq,
         page_size,
         args.kv_pool_rows,
-        max_seq_kv_rows
+        max_seq_kv_rows,
+        // No sequence is 2^30 keys long; the cap keeps the mask arithmetic from overflowing.
+        cute::min(args.window_left, 1 << 30)
       },
       {},
       hw_info

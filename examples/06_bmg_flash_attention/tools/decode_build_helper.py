@@ -635,44 +635,32 @@ def head_dim_tag(head_dim: int) -> str:
     return f"std::integral_constant<int, {head_dim}>"
 
 
-def entry_source(source_text: str, chain_begin: int, chain_end: int, branch: Branch, entry: str | None,
-                 splits: list[HeadDimSplit]) -> str:
+def entry_source(source_text: str, chain_begin: int, chain_end: int, branch: Branch, entry: str) -> str:
     """Replaces the data-format chain with the branch of the target's format.
 
     The head-dimension chain and kDefaultHeadDim, which come before main(), are replaced by the
     caller.
 
-    With `entry`, main() keeps the real selection for the cheap visitors (KV tile size, scaleQ
-    layout) and builds the launch through <entry>_prepare(), a copy of the target's select()
-    whose launches call the split units.
+    main() keeps the real selection for the cheap visitors (KV tile size, scaleQ layout) and
+    builds the launch through <entry>_prepare_op(), defined in prepare.cpp (which dispatches to
+    the split units when split_launches is enabled, or calls fmha_fwd_prepare directly otherwise).
     """
     branch_body = source_text[branch.body_begin:branch.body_end]
     branch_line = source_text[source_text.rfind("\n", 0, branch.begin) + 1:branch.begin]
     branch_indent = branch_line[:len(branch_line) - len(branch_line.lstrip())]
-    prepare = ""
-    if entry is not None:
-        call_end = branch.call_end - branch.body_begin
-        branch_body = (
-            branch_body[:call_end - 1]
-            + f",\n{branch_indent}      [](auto head_dim, auto const& args, auto& operation) {{\n"
-            + f"{branch_indent}        return fmha::{entry}_prepare<fmha::dtype::{branch.dtype}>(head_dim, args, operation);\n"
-            + f"{branch_indent}      }})"
-            + branch_body[call_end:]
-        )
-        calls = dict.fromkeys(launch.call for split in splits for launch in split.launches)
-        prepare = (
-            "namespace MHA_NAMESPACE::device::detail {\n\n"
-            + "".join(f"{operation_signature(call)};\n" for call in calls)
-            + "\n"
-            + "".join(
-                "template <class D>\n"
-                + operation_signature(f"{entry}_prepare", head_dim_tag(split.head_dim)) + " {"
-                + replace_spans(split.body, split.spans,
-                                [f"return {launch.call}(args, operation);" for launch in split.launches])
-                + "}\n\n"
-                for split in splits)
-            + "} // namespace MHA_NAMESPACE::device::detail\n\n"
-        )
+    call_end = branch.call_end - branch.body_begin
+    branch_body = (
+        branch_body[:call_end - 1]
+        + f",\n{branch_indent}      [](auto, auto const& args, auto& operation) {{\n"
+        + f"{branch_indent}        return fmha::{entry}_prepare_op(args, operation);\n"
+        + f"{branch_indent}      }})"
+        + branch_body[call_end:]
+    )
+    prepare_decl = (
+        "namespace MHA_NAMESPACE::device::detail {\n\n"
+        f"{operation_signature(f'{entry}_prepare_op')};\n\n"
+        "} // namespace MHA_NAMESPACE::device::detail\n\n"
+    )
 
     line_begin = source_text.rfind("\n", 0, chain_begin) + 1
     indent = source_text[line_begin:chain_begin]
@@ -698,7 +686,50 @@ def entry_source(source_text: str, chain_begin: int, chain_end: int, branch: Bra
     chain = varlen_guard + f"{{{branch_body}}}"
     text = source_text[:chain_begin] + chain + source_text[chain_end:]
     main_begin = MAIN_DEF.search(text).start()
-    return text[:main_begin] + prepare + text[main_begin:]
+    return text[:main_begin] + prepare_decl + text[main_begin:]
+
+
+def prepare_source(
+    header_view_path: Path,
+    branch: Branch,
+    head_dim: int,
+    entry: str,
+    splits: list[HeadDimSplit],
+) -> str:
+    """Defines <entry>_prepare_op() in its own TU so other targets (e.g. PD-mixed) can share it."""
+    if splits:
+        calls = dict.fromkeys(launch.call for split in splits for launch in split.launches)
+        return (
+            f'#include "{header_view_path.as_posix()}"\n'
+            "#include <type_traits>\n\n"
+            "namespace MHA_NAMESPACE::device::detail {\n\n"
+            + "".join(f"{operation_signature(call)};\n" for call in calls)
+            + "\n"
+            + "".join(
+                "template <class D>\n"
+                + operation_signature(f"{entry}_prepare", head_dim_tag(split.head_dim)) + " {"
+                + replace_spans(split.body, split.spans,
+                                [f"return {launch.call}(args, operation);" for launch in split.launches])
+                + "}\n\n"
+                for split in splits)
+            + operation_signature(f"{entry}_prepare_op") + " {\n"
+            + f"  return {entry}_prepare<dtype::{branch.dtype}>("
+              f"std::integral_constant<int, {head_dim}>{{}}, args, operation);\n"
+            + "}\n\n"
+            + "} // namespace MHA_NAMESPACE::device::detail\n"
+        )
+    varlen_lit = "true" if branch.varlen else "false"
+    fast_exp_lit = "true" if branch.mode == "prefill" else "false"
+    return (
+        f'#include "{header_view_path.as_posix()}"\n\n'
+        "namespace MHA_NAMESPACE::device::detail {\n\n"
+        + operation_signature(f"{entry}_prepare_op") + " {\n"
+        + f"  return fmha_fwd_prepare<{varlen_lit}, false, {fast_exp_lit}>(args, [&](auto&& visit) {{\n"
+        + f"    return {branch.select}<{head_dim}>::template select<dtype::{branch.dtype}>(args, visit);\n"
+        + "  }, operation);\n"
+        + "}\n\n"
+        + "} // namespace MHA_NAMESPACE::device::detail\n"
+    )
 
 
 def run_source(header_view_path: Path, format_name: str, varlen: bool, fast_exp: bool, split: HeadDimSplit, label: str) -> str:
@@ -731,10 +762,21 @@ def cmake_quote(path: Path) -> str:
     return path.as_posix().replace('\\', '\\\\').replace('"', '\\"')
 
 
-def write_split_sources_cmake(path: Path, sources: list[Path], header: Path) -> None:
-    lines = ["set(FMHA_GENERATED_SOURCES"]
-    lines += [f'  "{cmake_quote(source)}"' for source in sources]
-    lines += [")"]
+def write_split_sources_cmake(
+    path: Path, entry_source_path: Path, prepare_sources: list[Path], header: Path
+) -> None:
+    lines = [
+        f'set(FMHA_GENERATED_ENTRY "{cmake_quote(entry_source_path)}")',
+        "set(FMHA_GENERATED_PREPARE_SOURCES",
+    ]
+    lines += [f'  "{cmake_quote(source)}"' for source in prepare_sources]
+    lines += [
+        ")",
+        "set(FMHA_GENERATED_SOURCES",
+        "  ${FMHA_GENERATED_ENTRY}",
+        "  ${FMHA_GENERATED_PREPARE_SOURCES}",
+        ")",
+    ]
     # The generated files copy the header (skeleton, view of the target's specialization, split
     # units) and the format must stay in its dispatch list, so regenerate them when it changes.
     lines += [f'set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "{cmake_quote(header)}")', ""]
@@ -911,9 +953,8 @@ def split_source(args: argparse.Namespace) -> int:
         raise ValueError(f"expected run_{branch.mode}() and kDefaultHeadDim before main() in {source.name}")
 
     splits: list[HeadDimSplit] = []
-    entry = None
+    entry = re.sub(r"\W", "_", f"fmha_{branch.mode}_{args.target}")
     if args.split_launches:
-        entry = re.sub(r"\W", "_", f"fmha_{branch.mode}_{args.target}")
         try:
             body_begin, body_end, header_spans = find_select_launches(header_masked, spec.body_begin, spec.body_end)
             labels = label_launches(header_text, header_masked, header_spans)
@@ -935,7 +976,7 @@ def split_source(args: argparse.Namespace) -> int:
         view_path: prelude + header_view(skeleton_path, header_text, header_masked, spec),
     }
 
-    entry_text = entry_source(source_text, chain_begin, chain_end, branch, entry, splits)
+    entry_text = entry_source(source_text, chain_begin, chain_end, branch, entry)
     # The head-dimension chain and kDefaultHeadDim come before main(), so entry_source() did not
     # move them; replace them back to front.
     kept_body = source_text[kept_begin:kept_end]
@@ -949,9 +990,13 @@ def split_source(args: argparse.Namespace) -> int:
     entry_text = API_INCLUDE.sub(
         lambda match: f'#include "{view_path.as_posix()}"' if match[1] == header_include else "", entry_text)
     entry_text = re.sub(r"\n{3,}", "\n\n", entry_text)
-    generated_sources = [output_dir / "entry.cpp"]
-    generated_texts[generated_sources[0]] = prelude + rebase_includes(
+    entry_path = output_dir / "entry.cpp"
+    prepare_path = output_dir / "prepare.cpp"
+    generated_texts[entry_path] = prelude + rebase_includes(
         strip_generated_file_doc_comment(entry_text), source.parent, source_root)
+    generated_texts[prepare_path] = prelude + prepare_source(
+        view_path, branch, args.head_dim, entry, splits)
+    prepare_sources = [prepare_path]
     run_sources: dict[tuple[int, str], Path] = {}
 
     for split in splits:
@@ -959,7 +1004,7 @@ def split_source(args: argparse.Namespace) -> int:
             part_path = output_dir / "runs" / f"{label}.cpp"
             generated_texts[part_path] = prelude + run_source(
                 view_path, format_name, bool(branch.varlen), branch.mode == "prefill", split, label)
-            generated_sources.append(part_path)
+            prepare_sources.append(part_path)
             run_sources[(split.head_dim, label)] = part_path
 
     manifest = output_dir / "split_manifest.txt"
@@ -967,7 +1012,7 @@ def split_source(args: argparse.Namespace) -> int:
     expected_files = set(generated_texts) | {output_dir / "split_sources.cmake", manifest}
     for path, generated_text in generated_texts.items():
         write_if_changed(path, generated_text)
-    write_split_sources_cmake(output_dir / "split_sources.cmake", generated_sources, header)
+    write_split_sources_cmake(output_dir / "split_sources.cmake", entry_path, prepare_sources, header)
     write_manifest(manifest, source, source_text, branch, header, header_text, source_root, build_dir, format_name,
                    args.target, args.head_dim, splits, list(generated_texts), run_sources)
     remove_stale_files(output_dir, previous_files, expected_files)

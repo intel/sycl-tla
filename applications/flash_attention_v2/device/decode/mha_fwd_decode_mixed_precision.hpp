@@ -639,7 +639,8 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
             ? FMHA_RUN_ONE_PREFETCH(ShapeQK16_2SG, ShapePV16_2SG, ShapeOut16, SubgroupLayoutQK16_2SG, true)
             : FMHA_RUN_ONE_PREFETCH(ShapeQK16_2SG, ShapePV16_2SG, ShapeOut16, SubgroupLayoutQK16_2SG, false);
         // fmha-split-label: mixed_kv32_v128_rows32_4sg_pf
-        if (base_units >= 128 && kv_len > 512 && kv_len <= 4096 && total_rows > 16 && total_rows <= 32)
+        if (base_units >= 128 && kv_len > 512 && kv_len <= 4096 && total_rows > 16 && total_rows <= 32
+            && (!blhd_packed || 1ll * base_units * kv_len <= 400ll * 1024))
           return args.is_causal
             ? FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK32_4SG, ShapePV32_4SG_V128, ShapeOut32, SubgroupLayoutQK32_4SG, true)
             : FMHA_RUN_ONE_COLOCATE_PREFETCH(ShapeQK32_4SG, ShapePV32_4SG_V128, ShapeOut32, SubgroupLayoutQK32_4SG, false);
@@ -655,7 +656,8 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
     if constexpr (kMixedPreloadV) {
       if constexpr (BlockScale) {
         const bool q8_use_4sg = mixed_preload_v && !lockstep_q_split
-            && total_rows <= 8 && base_units >= 64 && kv_len > 512 && kv_len <= 2064;
+            && total_rows <= 8 && base_units >= 64 && kv_len > 512 && kv_len <= 2064
+            && (!blhd_packed || (base_units <= 160 && kv_len <= 1536));
         // fmha-split-label: rows8_4sg
         if (q8_use_4sg)
           return args.is_causal
@@ -695,8 +697,11 @@ struct XeFmhaFwdDecodeMixedPrecision<128> {
     else if (total_rows <= 32 || short_q32) {
       const bool q32_use_4sg = !kFp8Mma && !use_split && use_packed_gqa
           && !short_q32 && base_units >= 128 && kv_len <= 512;
+      const bool q32_8sg_blhd_ok = !blhd_packed || BlockScale
+          || (1ll * base_units * kv_len <= 400ll * 1024);
       const bool q32_use_8sg = !kFp8Mma && !use_split && use_packed_gqa
-          && !short_q32 && !q32_use_4sg && base_units >= 64 && kv_len <= 4096;
+          && !short_q32 && !q32_use_4sg && base_units >= 64 && kv_len <= 4096
+          && q32_8sg_blhd_ok;
       const bool q32_use_16sg = !kFp8Mma && !BlockScale && !use_split && use_packed_gqa
           && !short_q32 && base_units == 32 && kv_len > 512;
       if constexpr (!kFp8Mma) {

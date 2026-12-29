@@ -51,6 +51,10 @@
 using namespace cute;
 using namespace compat::experimental;
 
+// Kernel names need external linkage: g++ as host compiler rejects them in an anonymous namespace.
+template <class...> class LoadAtCoordinateName;
+template <class...> class StoreAtCoordinateName;
+
 namespace {
 
 constexpr int kSgSize = intel::sg_size;
@@ -124,8 +128,6 @@ auto coord_at(int const* c) {
     return make_coord(c[0], c[1], c[2]);
   }
 }
-
-template <class...> class LoadAtCoordinateName;
 
 // kRank 3 needs kTiled: hand-built traits are rank 2.
 template <class Op, class T, class R, bool kTiled, int kRank, class PrefetchOp>
@@ -239,8 +241,6 @@ std::vector<Coord3> const kInside = {{3, 8, 0}, {7, 16, 0}};
 std::vector<Coord3> const kAcrossEdges = {{30, 40, 0}, {32, 24, 0}};
 // Second batch: inside and across the bottom and right edges.
 std::vector<Coord3> const kBatched = {{3, 8, 1}, {30, 40, 1}};
-
-template <class...> class StoreAtCoordinateName;
 
 // Value j of a work-item is T part j % q of register j / q, q = sizeof(R) / sizeof(T).
 template <class Op, class T, class R, bool kTiled, int kRank>

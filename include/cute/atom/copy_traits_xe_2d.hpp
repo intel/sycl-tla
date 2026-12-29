@@ -584,11 +584,11 @@ struct Copy_Traits<XE_LOAD_2D<CopyBits, Height, Width, BlockWidth, CachePolicy>,
 
 // Block 2D VNNI load traits.
 template <class XMode, class YMode, typename ValType, typename TiledStrides,
-          int CopyBits, int Height, int Width, int BlockWidth>
-struct Copy_Traits<XE_LOAD_2D_VNNI<CopyBits, Height, Width, BlockWidth>, XMode, YMode, ValType, TiledStrides>
-    : Xe2DLoadTraitsBase<XE_LOAD_2D_VNNI<CopyBits, Height, Width, BlockWidth>, XMode, YMode, ValType, TiledStrides>
+          int CopyBits, int Height, int Width, int BlockWidth, XeLoadCachePolicy CachePolicy>
+struct Copy_Traits<XE_LOAD_2D_VNNI<CopyBits, Height, Width, BlockWidth, CachePolicy>, XMode, YMode, ValType, TiledStrides>
+    : Xe2DLoadTraitsBase<XE_LOAD_2D_VNNI<CopyBits, Height, Width, BlockWidth, CachePolicy>, XMode, YMode, ValType, TiledStrides>
 {
-  using Super = Xe2DLoadTraitsBase<XE_LOAD_2D_VNNI<CopyBits, Height, Width, BlockWidth>, XMode, YMode, ValType, TiledStrides>;
+  using Super = Xe2DLoadTraitsBase<XE_LOAD_2D_VNNI<CopyBits, Height, Width, BlockWidth, CachePolicy>, XMode, YMode, ValType, TiledStrides>;
   using Super::Super;
 
   static constexpr int BV = 32 / CopyBits;
@@ -605,11 +605,11 @@ struct Copy_Traits<XE_LOAD_2D_VNNI<CopyBits, Height, Width, BlockWidth>, XMode, 
 
 // Block 2D transposed load traits.
 template <class XMode, class YMode, typename ValType, typename TiledStrides,
-          int CopyBits, int Height, int Width>
-struct Copy_Traits<XE_LOAD_2D_TRANSPOSE<CopyBits, Height, Width>, XMode, YMode, ValType, TiledStrides>
-    : Xe2DLoadTraitsBase<XE_LOAD_2D_TRANSPOSE<CopyBits, Height, Width>, XMode, YMode, ValType, TiledStrides>
+          int CopyBits, int Height, int Width, XeLoadCachePolicy CachePolicy>
+struct Copy_Traits<XE_LOAD_2D_TRANSPOSE<CopyBits, Height, Width, CachePolicy>, XMode, YMode, ValType, TiledStrides>
+    : Xe2DLoadTraitsBase<XE_LOAD_2D_TRANSPOSE<CopyBits, Height, Width, CachePolicy>, XMode, YMode, ValType, TiledStrides>
 {
-  using Super = Xe2DLoadTraitsBase<XE_LOAD_2D_TRANSPOSE<CopyBits, Height, Width>, XMode, YMode, ValType, TiledStrides>;
+  using Super = Xe2DLoadTraitsBase<XE_LOAD_2D_TRANSPOSE<CopyBits, Height, Width, CachePolicy>, XMode, YMode, ValType, TiledStrides>;
   using Super::Super;
 
   // (dst-thr, dst-val) -> (x, y)
@@ -1082,8 +1082,10 @@ make_block_2d_copy_X(CopyOp             const& op,          // Copy operation
 template<typename T> struct is_xe_block_2d_atom : std::false_type {};
 template<int B, int H, int W, int BW, XeLoadCachePolicy P>
 struct is_xe_block_2d_atom<XE_LOAD_2D<B,H,W,BW,P>> : std::true_type {};
-template<int B, int H, int W> struct is_xe_block_2d_atom<XE_LOAD_2D_TRANSPOSE<B,H,W>> : std::true_type {};
-template<int B, int H, int W, int BW> struct is_xe_block_2d_atom<XE_LOAD_2D_VNNI<B,H,W,BW>> : std::true_type {};
+template<int B, int H, int W, XeLoadCachePolicy P>
+struct is_xe_block_2d_atom<XE_LOAD_2D_TRANSPOSE<B,H,W,P>> : std::true_type {};
+template<int B, int H, int W, int BW, XeLoadCachePolicy P>
+struct is_xe_block_2d_atom<XE_LOAD_2D_VNNI<B,H,W,BW,P>> : std::true_type {};
 template<int B, int H, int W, XeStoreCachePolicy P>
 struct is_xe_block_2d_atom<XE_STORE_2D<B,H,W,P>> : std::true_type {};
 
@@ -2068,10 +2070,10 @@ print(Copy_Atom<Copy_Traits<XE_LOAD_2D<CopyBits, Height, Width, BlockWidth, Cach
 }
 
 template <class XMode, class YMode, typename ValType, typename TiledStrides, typename AtomValType,
-          int CopyBits, int Height, int Width, int BlockWidth>
+          int CopyBits, int Height, int Width, int BlockWidth, XeLoadCachePolicy CachePolicy>
 CUTE_HOST_DEVICE
 void
-print(Copy_Atom<Copy_Traits<XE_LOAD_2D_VNNI<CopyBits, Height, Width, BlockWidth>,
+print(Copy_Atom<Copy_Traits<XE_LOAD_2D_VNNI<CopyBits, Height, Width, BlockWidth, CachePolicy>,
                 XMode, YMode, ValType, TiledStrides>, AtomValType> const& atom)
 {
   print("Copy_Atom (XE_LOAD_2D_VNNI)\n");
@@ -2082,10 +2084,10 @@ print(Copy_Atom<Copy_Traits<XE_LOAD_2D_VNNI<CopyBits, Height, Width, BlockWidth>
 }
 
 template <class XMode, class YMode, typename ValType, typename TiledStrides, typename AtomValType,
-          int CopyBits, int Height, int Width>
+          int CopyBits, int Height, int Width, XeLoadCachePolicy CachePolicy>
 CUTE_HOST_DEVICE
 void
-print(Copy_Atom<Copy_Traits<XE_LOAD_2D_TRANSPOSE<CopyBits, Height, Width>,
+print(Copy_Atom<Copy_Traits<XE_LOAD_2D_TRANSPOSE<CopyBits, Height, Width, CachePolicy>,
                 XMode, YMode, ValType, TiledStrides>, AtomValType> const& atom)
 {
   print("Copy_Atom (XE_LOAD_2D_TRANSPOSE)\n");

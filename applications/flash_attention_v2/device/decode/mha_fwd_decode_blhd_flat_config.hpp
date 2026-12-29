@@ -57,6 +57,8 @@ inline bool fmha_blhd_flat_packed_strides(FmhaFwdArguments const& args, int dim)
 
 inline bool fmha_blhd_flat_decode_common_eligible(
     FmhaFwdArguments const& args, int dim, bool require_paged) {
+  // The flat kernel has no sliding-window variant.
+  if (args.window_left >= 0) return false;
   if (!fmha_blhd_layout(args)) return false;
   if (args.batch < 16) return false;
   if (args.seq_len_qo != 1) return false;
@@ -137,6 +139,11 @@ struct XeFmhaFwdBlhdFlatDecodeConfig {
                                         std::unique_ptr<FmhaFwdOperation>& operation) {
     // fast_exp is not implemented for the flat decode kernel.
     if constexpr (FastExp) return cutlass::Status::kErrorNotSupported;
+    // This launcher does not go through XeFmhaFwdLauncher's window check.
+    if (args.window_left >= 0) {
+      return fmha_reject(args, "BLHD flat decode has no sliding-window variant",
+                         cutlass::Status::kErrorNotSupported);
+    }
     auto op = std::make_unique<blhd_flat::BlhdFlatDecodeOperation<Hkv, G, D, ElementQ, isVarLen, Bf16Mma, KvBf16>>();
     cutlass::Status status = op->initialize(args);
     if (status != cutlass::Status::kSuccess) return status;

@@ -88,6 +88,33 @@ int fmha_varlen_num_partitions(int local_k_blocks, int partition_capacity) {
   return cute::ceil_div(local_k_blocks, blocks);
 }
 
+// First KV block a causal sliding window keeps for a query at KV position first_pos (the first of
+// the rows asked about); window_left < 0 keeps every block.
+CUTLASS_HOST_DEVICE
+int fmha_window_first_block(int window_left, int first_pos, int kv_tile) {
+  return window_left < 0 ? 0 : cute::max(first_pos - window_left, 0) / kv_tile;
+}
+
+// The last query sits on the last KV row. Without new KV rows the last min(q_len, cache_len) cached
+// rows count as the new ones, which puts the queries on the tail of the cache.
+CUTLASS_HOST_DEVICE
+void fmha_window_resplit(int q_len, int& kv_len, int& cache_len) {
+  if (kv_len == 0) {
+    int const moved = cute::min(q_len, cache_len);
+    kv_len = moved;
+    cache_len -= moved;
+  }
+}
+
+// Upper bound of the KV blocks a sliding window keeps for q_len queries, out of kv_blocks: the
+// window_left + q_len keys of the rows start anywhere in a block.
+CUTLASS_HOST_DEVICE
+int fmha_window_max_blocks(int window_left, int q_len, int kv_blocks, int kv_tile) {
+  if (window_left < 0) return kv_blocks;
+  long long const keys_minus_one = static_cast<long long>(window_left) + q_len - 1;
+  long long const blocks = (keys_minus_one + kv_tile - 1) / kv_tile + 1;
+  return blocks < kv_blocks ? static_cast<int>(blocks) : kv_blocks;
+}
 // Split-K saturation core count ladder
 inline int estimate_saturation_cores(int base_units, int kv_blocks) {
   int total = cute::max(1, base_units) * cute::max(1, kv_blocks);
@@ -104,13 +131,14 @@ inline int estimate_saturation_cores(int base_units, int kv_blocks) {
 inline int estimate_saturation_cores_for_shape(
     int batch, int num_heads_kv, int seq_len_qo, int seq_len_kv,
     int seq_len_kv_cache, int kv_tile_size, int num_heads_q,
-    bool allow_small_grid_1k_split = false) {
+    bool allow_small_grid_1k_split = false, int window_left = -1) {
   int base_units = batch * num_heads_kv;
   // For small kv length, we will split workgroup across q rows
   if (seq_len_qo <= 8 && seq_len_kv == seq_len_qo &&
       seq_len_kv_cache > 0 && seq_len_kv_cache <= 1024) {
     // Severely under-occupied 1K-cache decode
-    int kv_blocks = cute::ceil_div(seq_len_kv_cache + seq_len_kv, kv_tile_size);
+    int kv_blocks = fmha_window_max_blocks(
+        window_left, seq_len_qo, cute::ceil_div(seq_len_kv_cache + seq_len_kv, kv_tile_size), kv_tile_size);
     if (seq_len_kv_cache >= 1024 &&
         ((allow_small_grid_1k_split && base_units <= 4 && kv_blocks >= 4) ||
          (kv_tile_size <= 128 && batch * num_heads_q <= 12 &&
@@ -119,7 +147,8 @@ inline int estimate_saturation_cores_for_shape(
     }
     return base_units;
   }
-  int kv_blocks = cute::ceil_div(seq_len_kv_cache + seq_len_kv, kv_tile_size);
+  int kv_blocks = fmha_window_max_blocks(
+      window_left, seq_len_qo, cute::ceil_div(seq_len_kv_cache + seq_len_kv, kv_tile_size), kv_tile_size);
   return estimate_saturation_cores(base_units, kv_blocks);
 }
 

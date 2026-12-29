@@ -245,13 +245,15 @@ jobs:
           mkdir build
           cd build
 
+          # Keep the kernel bodies in the SYCL host pass, so that Coverity can see them.
           cmake .. -G Ninja \
             -DCUTLASS_ENABLE_SYCL=ON \
             -DCUTLASS_SYCL_PROFILING_ENABLED=OFF \
             -DDPCPP_SYCL_TARGET=${{ inputs.sycl_target }} \
             -DCUTLASS_ENABLE_BENCHMARKS=ON \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=icpx
+            -DCMAKE_CXX_COMPILER=icpx \
+            -DCMAKE_CXX_FLAGS="-DCUTLASS_SKIP_KERNEL_BODY=0"
 
       - name: Capture build with Coverity
         shell: bash

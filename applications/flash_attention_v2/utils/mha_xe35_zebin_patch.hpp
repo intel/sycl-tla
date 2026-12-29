@@ -198,7 +198,7 @@ struct Xe35EmvecStep {
 template <size_t Steps>
 inline bool xe35_match_emvec(uint8_t const* text, size_t size, std::vector<size_t> const& offsets,
                              std::array<Xe35EmvecStep, Steps>& steps) {
-  static_assert(Steps == 32 || Steps == 64);
+  static_assert(Steps == 16 || Steps == 32 || Steps == 64);
   constexpr bool fp8 = Steps == 64;
   size_t produced = 0, halves = 0, converted = 0, packed = 0;
   for (size_t pos = 0; pos < offsets.size(); ++pos) {
@@ -410,24 +410,29 @@ inline sycl::kernel const* get_cached_patched_kernel(sycl::queue& q, PatchFn&& p
     return it->second.get();
   }
 
+  auto cache_fail = [&]() -> sycl::kernel const* {
+    cache.emplace(key, nullptr);
+    return nullptr;
+  };
+
   auto const kid = sycl::get_kernel_id<Kernel>();
   auto kb = sycl::get_kernel_bundle<sycl::bundle_state::executable>(ctx, {dev}, {kid});
   auto mods = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(kb);
   if (mods.empty()) {
-    return nullptr;
+    return cache_fail();
   }
   void* ze_mod = static_cast<void*>(mods[0]);
   size_t sz = 0;
   if (l0.get_bin(ze_mod, &sz, nullptr) != 0 || sz < sizeof(Elf64_Ehdr)) {
-    return nullptr;
+    return cache_fail();
   }
   std::vector<uint8_t> bin(sz);
   if (l0.get_bin(ze_mod, &sz, bin.data()) != 0) {
-    return nullptr;
+    return cache_fail();
   }
   char const* kernel_name = kid.get_name();
   if (patch_fn(bin, kernel_name) <= 0) {
-    return nullptr;
+    return cache_fail();
   }
 
   Xe35L0Api::module_desc_t mdesc{
@@ -435,7 +440,7 @@ inline sycl::kernel const* get_cached_patched_kernel(sycl::queue& q, PatchFn&& p
       bin.size(), bin.data(), nullptr, nullptr};
   void* new_mod_raw = nullptr;
   if (l0.mod_create(ze_ctx, ze_dev, &mdesc, &new_mod_raw, nullptr) != 0 || !new_mod_raw) {
-    return nullptr;
+    return cache_fail();
   }
   Xe35L0Api::kernel_desc_t kdesc{
       Xe35L0Api::kZeStructureTypeKernelDesc, nullptr, 0u, kernel_name};
@@ -444,7 +449,7 @@ inline sycl::kernel const* get_cached_patched_kernel(sycl::queue& q, PatchFn&& p
     if (l0.mod_destroy != nullptr) {
       l0.mod_destroy(new_mod_raw);
     }
-    return nullptr;
+    return cache_fail();
   }
 
   using ze_mod_t = sycl::backend_traits<sycl::backend::ext_oneapi_level_zero>::return_type<

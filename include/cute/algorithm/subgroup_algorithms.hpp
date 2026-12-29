@@ -341,6 +341,86 @@ DEFINE_HREDUCE16_FLOAT(max)
 DEFINE_REDUCE64_FLOAT(add)
 DEFINE_REDUCE64_FLOAT(max)
 
+using float2v = intel::vector_t<float, 2>;
+
+namespace detail {
+
+// One level of hreduce16_float_<op>(float2v const (&)[8]): a SIMD16 <op> into row Row of d.
+// Both rows of ab form 32 elements, .x in 0..15 and .y in 16..31; lane m < 8 combines lanes
+// e and e + H of ab.x, lane m >= 8 those of ab.y, with e = (m % 8 / H) 2 H + m % H.
+// Row 0 defines d ("=rw") and must come first; row 1 updates d's other register ("+rw").
+template <class BinaryOp, int H, int Row>
+CUTE_DEVICE void
+hreduce_pair(float2v& d, float2v const& ab) {
+  static_assert(Row == 0 || Row == 1);
+#if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
+#define CUTE_HREDUCE_PAIR(OP, REGION, OFF)                                            \
+  if constexpr (Row == 0)                                                             \
+    asm(OP " (M1_NM,16) %0(0,0)<1> %1(0,0)" REGION " %1(0," OFF ")" REGION : "=rw"(d) \
+        : "rw"(ab));                                                                  \
+  else                                                                                \
+    asm(OP " (M1_NM,16) %0(1,0)<1> %1(0,0)" REGION " %1(0," OFF ")" REGION : "+rw"(d) \
+        : "rw"(ab));
+#define CUTE_HREDUCE_LEVEL(OP)                                                        \
+  if constexpr (H == 8) {                                                             \
+    CUTE_HREDUCE_PAIR(OP, "<16;8,1>", "8")                                            \
+  } else if constexpr (H == 4) {                                                      \
+    CUTE_HREDUCE_PAIR(OP, "<8;4,1>", "4")                                             \
+  } else if constexpr (H == 2) {                                                      \
+    CUTE_HREDUCE_PAIR(OP, "<4;2,1>", "2")                                             \
+  } else if constexpr (H == 1) {                                                      \
+    CUTE_HREDUCE_PAIR(OP, "<2;1,0>", "1")                                             \
+  } else {                                                                            \
+    static_assert(dependent_false<C<H>>, "Unsupported H");                            \
+  }
+  if constexpr (is_same_v<BinaryOp, sycl::plus<void>>) {
+    CUTE_HREDUCE_LEVEL("add")
+  } else if constexpr (is_same_v<BinaryOp, sycl::maximum<void>>) {
+    CUTE_HREDUCE_LEVEL("max")
+  } else {
+    static_assert(dependent_false<BinaryOp>, "Unsupported reduction op");
+  }
+#undef CUTE_HREDUCE_LEVEL
+#undef CUTE_HREDUCE_PAIR
+#else
+  d = float2v{};
+#endif
+}
+
+template <class BinaryOp>
+CUTE_DEVICE float
+hreduce16_pairs(float2v const (&x)[8]) {
+  float2v y[4], z[2], u, r;
+  CUTE_UNROLL
+  for (int j = 0; j < 4; ++j) {
+    hreduce_pair<BinaryOp, 8, 0>(y[j], x[2 * j]);
+    hreduce_pair<BinaryOp, 8, 1>(y[j], x[2 * j + 1]);
+  }
+  CUTE_UNROLL
+  for (int j = 0; j < 2; ++j) {
+    hreduce_pair<BinaryOp, 4, 0>(z[j], y[2 * j]);
+    hreduce_pair<BinaryOp, 4, 1>(z[j], y[2 * j + 1]);
+  }
+  hreduce_pair<BinaryOp, 2, 0>(u, z[0]);
+  hreduce_pair<BinaryOp, 2, 1>(u, z[1]);
+  hreduce_pair<BinaryOp, 1, 0>(r, u);
+  return r[0];
+}
+
+} // namespace detail
+
+// hreduce16_float_add / _max on the 16 values x[n / 2][n % 2], with the same result: lane l
+// gets the subgroup sum / max of value l. Each level reads its operands straight from register
+// regions (15 instructions, no moves), and the 8 pairs need not be adjacent registers.
+CUTE_DEVICE float
+hreduce16_float_add(float2v const (&x)[8]) {
+  return detail::hreduce16_pairs<sycl::plus<void>>(x);
+}
+CUTE_DEVICE float
+hreduce16_float_max(float2v const (&x)[8]) {
+  return detail::hreduce16_pairs<sycl::maximum<void>>(x);
+}
+
 enum class ReduceMode { Full, Vertical, Horizontal };
 template <int Mode = 0, ReduceMode RMode = ReduceMode::Full, bool EnableFast64Rows = true, class BinaryOp,
           class Engine, class FragLayout, class SubgroupTVLayout>

@@ -94,6 +94,71 @@ set(TEST_FAST_EXP_PREFILL
 set(TEST_PAGED_WINDOW_DECODE
   "--batch=1 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=16 --seq_len_kv=1"
   "--seq_len_kv_cache=4097 --page_size=256 --verify=1 --warmup=1 --iterations=1")
+# Causal sliding window (--window_left): non-tile-aligned, zero-width, wider-than-sequence, KV prefix with a
+# ragged last page, one query token (decode) and variable-length batches (GQA-fused and persistent decode).
+set(FMHA_WINDOW_ARGS "--is_causal --verify=1 --warmup=1 --iterations=1")
+set(TEST_WINDOW_PREFILL
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1072 --seq_len_kv=1072 --window_left=200"
+  "${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_ZERO_PREFILL
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1072 --seq_len_kv=1072 --window_left=0"
+  "${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_COVERING_PREFILL
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1072 --seq_len_kv=1072 --window_left=5000"
+  "${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_PAGED_PREFILL
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=256 --seq_len_kv=256 --seq_len_kv_cache=3000"
+  "--page_size=64 --window_left=63 ${FMHA_WINDOW_ARGS}")
+# hdim128 sequences this long take the monolithic kernels, which have no window: the window falls back.
+set(TEST_WINDOW_MONO_FALLBACK_PREFILL
+  "--batch=1 --num_heads_q=8 --num_heads_kv=2 --seq_len_qo=4096 --seq_len_kv=4096 --window_left=1500"
+  "${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_DECODE
+  "--batch=1 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=1 --seq_len_kv_cache=4096"
+  "--page_size=64 --window_left=63 ${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_ZERO_DECODE
+  "--batch=1 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=1 --seq_len_kv_cache=4096"
+  "--page_size=64 --window_left=0 ${FMHA_WINDOW_ARGS}")
+# No new KV rows: the last query sits on the last cached key (window 0 keeps just that key).
+set(TEST_WINDOW_NO_NEW_KV_DECODE
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=0 --seq_len_kv_cache=4097"
+  "--page_size=64 --window_left=63 ${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_ZERO_NO_NEW_KV_DECODE
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=0 --seq_len_kv_cache=4097"
+  "--page_size=64 --window_left=0 ${FMHA_WINDOW_ARGS}")
+# More queries than KV rows: the leading query has no position and outputs zeros.
+# seq_len_qo=4 aborts the BMG/PVC hdim256 decode kernels with or without a window, so keep it at 3.
+set(TEST_WINDOW_SHORT_KV_DECODE
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=3 --seq_len_kv=0 --seq_len_kv_cache=2"
+  "--page_size=64 --window_left=1 ${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_NO_NEW_KV_PREFILL
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=128 --seq_len_kv=0 --seq_len_kv_cache=4097"
+  "--page_size=64 --window_left=63 ${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_VARLEN_PREFILL
+  "--varlen --batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=700 --seq_len_kv=700 --seq_len_kv_cache=2500"
+  "--page_size=64 --window_left=200 ${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_VARLEN_DECODE
+  "--varlen --batch=4 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=1 --seq_len_kv_cache=4096"
+  "--page_size=64 --window_left=63 ${FMHA_WINDOW_ARGS}")
+# Many requests: the GQA-fused decode configurations.
+set(TEST_WINDOW_VARLEN_BATCH_DECODE
+  "--varlen --batch=20 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=1 --seq_len_kv_cache=4096"
+  "--page_size=64 --window_left=300 ${FMHA_WINDOW_ARGS}")
+# Sliding window has been verified for bf16 and fp8 e4m3 at these head dimensions.
+set(FMHA_WINDOW_HEAD_DIMS 64 128 256)
+set(FMHA_WINDOW_FORMATS bf16 fp8_e4m3)
+# Block-scaled, fp4, fp8 e5m2 and mixed Q/KV precision formats: paged decode with a ragged cache length
+# and a window that is not a multiple of the KV tile (their scale loading and tail masking differ).
+set(TEST_WINDOW_RAGGED_DECODE
+  "--batch=2 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=1 --seq_len_kv_cache=4097"
+  "--page_size=256 --window_left=63 ${FMHA_WINDOW_ARGS}")
+set(TEST_WINDOW_RAGGED_VARLEN_DECODE
+  "--varlen --batch=4 --num_heads_q=32 --num_heads_kv=4 --seq_len_qo=1 --seq_len_kv=1 --seq_len_kv_cache=4097"
+  "--page_size=256 --window_left=63 ${FMHA_WINDOW_ARGS}")
+set(FMHA_WINDOW_RAGGED_DECODE_FORMATS
+  mxfp8_e4m3 mxfp8_e5m2 mxfp4_e2m1 fp4_e2m1 fp8_e5m2 qfp16_kvfp8_e4m3_mmafp16
+  qfp16_kvmxfp8_e4m3_mmafp16 qbf16_kvfp8_e4m3_mmabf16 qbf16_kvfp8_e4m3_mmafp8)
+
 set(TEST_VARLEN_DECODE
   "--batch=2 --num_heads_q=8 --num_heads_kv=1 --seq_len_qo=1 --seq_len_kv=1 --seq_len_kv_cache=2048 --verify=1 --warmup=1 --iterations=1 --cache_flush=0 --varlen")
 set(TEST_VARLEN_PAGE_DECODE ${TEST_VARLEN_DECODE} "--page_size=256")
@@ -213,6 +278,22 @@ function(cutlass_fmha_add_target NAME)
   endif()
 endfunction()
 
+# Compiles generated split prepare+run TUs once as an OBJECT library so both the standalone
+# prefill/decode target and the PD-mixed benchmark link the exact same compiled kernels.
+function(cutlass_fmha_add_ops_library NAME)
+  cutlass_add_library(${NAME} OBJECT ${ARGN})
+  set_target_properties(${NAME} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_link_libraries(${NAME} PRIVATE CUTLASS cutlass_tools_util_includes)
+  target_include_directories(${NAME} PRIVATE
+    ${CUTLASS_EXAMPLES_COMMON_SOURCE_DIR}
+    ${CUTLASS_EXAMPLES_UTILS_DIR}
+    ${CUTLASS_APPLICATIONS_DIR})
+  if(CUTLASS_ENABLE_SYCL)
+    add_onemkl_to_target(TARGET ${NAME})
+    add_sycl_to_target(TARGET ${NAME})
+  endif()
+endfunction()
+
 # Every target 06_xe_fmha_fwd_<mode>_hdim<N>[_varlen]_<format> runs one mode, head dimension and
 # data format; the 06_xe_fmha_fwd dispatcher exec()s the target of its command line. All prefill
 # (decode) targets are generated from one source that selects the variable-length mode, the data
@@ -264,6 +345,8 @@ function(cutlass_fmha_generate_sources OUT_VAR TARGET_NAME SOURCE MODE HEAD_DIM 
   if(GEN_RESULT EQUAL 0 AND EXISTS ${GEN_SOURCES_CMAKE})
     include(${GEN_SOURCES_CMAKE})
     set(${OUT_VAR} ${FMHA_GENERATED_SOURCES} PARENT_SCOPE)
+    set(${OUT_VAR}_ENTRY ${FMHA_GENERATED_ENTRY} PARENT_SCOPE)
+    set(${OUT_VAR}_PREPARE_SOURCES ${FMHA_GENERATED_PREPARE_SOURCES} PARENT_SCOPE)
   else()
     message(FATAL_ERROR
       "FMHA source generation failed for ${TARGET_NAME}.\n"
@@ -325,6 +408,21 @@ foreach(HEAD_DIM ${FMHA_FWD_HEAD_DIMS})
     set(VARLEN_PREFILL_TESTS ${FMHA_FWD_VARLEN_PREFILL_TESTS})
     set(VARLEN_DECODE_TESTS ${FMHA_FWD_VARLEN_DECODE_TESTS})
     set(LSE_TESTS ${FMHA_FWD_LSE_TESTS})
+    if(HEAD_DIM IN_LIST FMHA_WINDOW_HEAD_DIMS AND FORMAT IN_LIST FMHA_WINDOW_FORMATS)
+      list(APPEND PREFILL_TESTS TEST_WINDOW_PREFILL TEST_WINDOW_ZERO_PREFILL
+           TEST_WINDOW_COVERING_PREFILL TEST_WINDOW_PAGED_PREFILL TEST_WINDOW_NO_NEW_KV_PREFILL)
+      list(APPEND DECODE_TESTS TEST_WINDOW_DECODE TEST_WINDOW_ZERO_DECODE
+           TEST_WINDOW_NO_NEW_KV_DECODE TEST_WINDOW_ZERO_NO_NEW_KV_DECODE TEST_WINDOW_SHORT_KV_DECODE)
+      list(APPEND VARLEN_PREFILL_TESTS TEST_WINDOW_VARLEN_PREFILL)
+      list(APPEND VARLEN_DECODE_TESTS TEST_WINDOW_VARLEN_DECODE TEST_WINDOW_VARLEN_BATCH_DECODE)
+      if(HEAD_DIM EQUAL 128)
+        list(APPEND PREFILL_TESTS TEST_WINDOW_MONO_FALLBACK_PREFILL)
+      endif()
+    endif()
+    if(HEAD_DIM EQUAL 128 AND FORMAT IN_LIST FMHA_WINDOW_RAGGED_DECODE_FORMATS)
+      list(APPEND DECODE_TESTS TEST_WINDOW_RAGGED_DECODE)
+      list(APPEND VARLEN_DECODE_TESTS TEST_WINDOW_RAGGED_VARLEN_DECODE)
+    endif()
     # BLHD cases that CI runs; the rest need CUTLASS_FMHA_BLHD_FULL_TESTS.
     set(BLHD_CI_TESTS)
     if(HEAD_DIM EQUAL 128 AND FORMAT STREQUAL "fp8_e4m3")
@@ -375,13 +473,32 @@ foreach(HEAD_DIM ${FMHA_FWD_HEAD_DIMS})
         ${FMHA_FWD_DECODE_SOURCE} decode ${HEAD_DIM} ${FORMAT} VARLEN)
     endif()
 
-    cutlass_fmha_add_target(
-      ${PREFILL_TARGET}
-      ${PREFILL_SOURCES}
-      TEST_COMMAND_OPTIONS
-      ${PREFILL_TESTS}
-      ${PREFILL_BLHD_TESTS}
-    )
+    set(_PD_MIXED_SHARE_OPS OFF)
+    if(SYCL_TARGET_INTEL_GPU_CRI AND
+       ((HEAD_DIM EQUAL 128 AND (FORMAT STREQUAL "fp8_e4m3" OR FORMAT STREQUAL "bf16")) OR
+        (HEAD_DIM EQUAL 256 AND FORMAT STREQUAL "bf16")))
+      set(_PD_MIXED_SHARE_OPS ON)
+    endif()
+
+    if(_PD_MIXED_SHARE_OPS)
+      cutlass_fmha_add_ops_library(${PREFILL_TARGET}_ops ${PREFILL_SOURCES_PREPARE_SOURCES})
+      cutlass_fmha_add_target(
+        ${PREFILL_TARGET}
+        ${PREFILL_SOURCES_ENTRY}
+        $<TARGET_OBJECTS:${PREFILL_TARGET}_ops>
+        TEST_COMMAND_OPTIONS
+        ${PREFILL_TESTS}
+        ${PREFILL_BLHD_TESTS}
+      )
+    else()
+      cutlass_fmha_add_target(
+        ${PREFILL_TARGET}
+        ${PREFILL_SOURCES}
+        TEST_COMMAND_OPTIONS
+        ${PREFILL_TESTS}
+        ${PREFILL_BLHD_TESTS}
+      )
+    endif()
 
     if(SYCL_TARGET_INTEL_GPU_CRI AND HEAD_DIM EQUAL 128 AND
        (FORMAT STREQUAL "fp8_e4m3" OR FORMAT STREQUAL "fp8_e5m2"))
@@ -392,13 +509,25 @@ foreach(HEAD_DIM ${FMHA_FWD_HEAD_DIMS})
     endif()
 
     if(DECODE_TARGET)
-      cutlass_fmha_add_target(
-        ${DECODE_TARGET}
-        ${DECODE_SOURCES}
-        TEST_COMMAND_OPTIONS
-        ${DECODE_TESTS}
-        ${DECODE_BLHD_TESTS}
-      )
+      if(_PD_MIXED_SHARE_OPS)
+        cutlass_fmha_add_ops_library(${DECODE_TARGET}_ops ${DECODE_SOURCES_PREPARE_SOURCES})
+        cutlass_fmha_add_target(
+          ${DECODE_TARGET}
+          ${DECODE_SOURCES_ENTRY}
+          $<TARGET_OBJECTS:${DECODE_TARGET}_ops>
+          TEST_COMMAND_OPTIONS
+          ${DECODE_TESTS}
+          ${DECODE_BLHD_TESTS}
+        )
+      else()
+        cutlass_fmha_add_target(
+          ${DECODE_TARGET}
+          ${DECODE_SOURCES}
+          TEST_COMMAND_OPTIONS
+          ${DECODE_TESTS}
+          ${DECODE_BLHD_TESTS}
+        )
+      endif()
     endif()
 
     if(VARLEN_TARGET)
@@ -454,4 +583,57 @@ if(SYCL_TARGET_INTEL_GPU_CRI)
       TEST_COMMAND_OPTIONS ${FMHA_FWD_VARLEN_DECODE_TESTS} ${BLHD_TESTS})
     target_compile_definitions(${TARGET} PRIVATE SHOW_DIFF=1)
   endforeach()
+
+  set(TEST_PD_MIXED_SMOKE
+    "--batch=31 --num_heads_q=16 --num_heads_kv=1 --seq_len_qo=1024 --seq_len_kv=1024"
+    "--seq_len_kv_cache=5120 --page_size=128 --is_causal --layout=NHD --verify=1 --warmup=1 --iterations=3")
+  cutlass_fmha_add_target(
+    06_xe_fmha_fwd_pd_mixed_hdim128_fp8_e4m3
+    06_xe_fmha_fwd_pd_mixed.cpp
+    $<TARGET_OBJECTS:06_xe_fmha_fwd_prefill_hdim128_fp8_e4m3_ops>
+    $<TARGET_OBJECTS:06_xe_fmha_fwd_decode_hdim128_fp8_e4m3_ops>
+    TEST_COMMAND_OPTIONS
+    TEST_PD_MIXED_SMOKE
+  )
+  target_compile_definitions(06_xe_fmha_fwd_pd_mixed_hdim128_fp8_e4m3 PRIVATE
+    FMHA_PD_MIXED_HDIM=128 FMHA_PD_MIXED_BF16=0
+    FMHA_PD_MIXED_PREFILL_PREPARE=fmha_prefill_06_xe_fmha_fwd_prefill_hdim128_fp8_e4m3_prepare_op
+    FMHA_PD_MIXED_DECODE_PREPARE=fmha_decode_06_xe_fmha_fwd_decode_hdim128_fp8_e4m3_prepare_op)
+  target_link_options(06_xe_fmha_fwd_pd_mixed_hdim128_fp8_e4m3 PRIVATE
+    -Xs "-options \"-igc_opts 'VISAOptions=-roundRobinAccSub'\"")
+
+  set(TEST_PD_MIXED_BF16_D128_SMOKE
+    "--batch=127 --num_heads_q=16 --num_heads_kv=2 --seq_len_qo=1024 --seq_len_kv=1024"
+    "--seq_len_kv_cache=5120 --page_size=128 --is_causal --layout=NHD --verify=1 --warmup=1 --iterations=3")
+  cutlass_fmha_add_target(
+    06_xe_fmha_fwd_pd_mixed_hdim128_bf16
+    06_xe_fmha_fwd_pd_mixed.cpp
+    $<TARGET_OBJECTS:06_xe_fmha_fwd_prefill_hdim128_bf16_ops>
+    $<TARGET_OBJECTS:06_xe_fmha_fwd_decode_hdim128_bf16_ops>
+    TEST_COMMAND_OPTIONS
+    TEST_PD_MIXED_BF16_D128_SMOKE
+  )
+  target_compile_definitions(06_xe_fmha_fwd_pd_mixed_hdim128_bf16 PRIVATE
+    FMHA_PD_MIXED_HDIM=128 FMHA_PD_MIXED_BF16=1
+    FMHA_PD_MIXED_PREFILL_PREPARE=fmha_prefill_06_xe_fmha_fwd_prefill_hdim128_bf16_prepare_op
+    FMHA_PD_MIXED_DECODE_PREPARE=fmha_decode_06_xe_fmha_fwd_decode_hdim128_bf16_prepare_op)
+
+  set(TEST_PD_MIXED_BF16_D256_SMOKE
+    "--batch=31 --num_heads_q=8 --num_heads_kv=1 --seq_len_qo=1024 --seq_len_kv=1024"
+    "--seq_len_kv_cache=5120 --page_size=128 --is_causal --layout=NHD --verify=1 --warmup=1 --iterations=3")
+  cutlass_fmha_add_target(
+    06_xe_fmha_fwd_pd_mixed_hdim256_bf16
+    06_xe_fmha_fwd_pd_mixed.cpp
+    $<TARGET_OBJECTS:06_xe_fmha_fwd_prefill_hdim256_bf16_ops>
+    $<TARGET_OBJECTS:06_xe_fmha_fwd_decode_hdim256_bf16_ops>
+    TEST_COMMAND_OPTIONS
+    TEST_PD_MIXED_BF16_D256_SMOKE
+  )
+  target_compile_definitions(06_xe_fmha_fwd_pd_mixed_hdim256_bf16 PRIVATE
+    FMHA_PD_MIXED_HDIM=256 FMHA_PD_MIXED_BF16=1
+    FMHA_PD_MIXED_PREFILL_PREPARE=fmha_prefill_06_xe_fmha_fwd_prefill_hdim256_bf16_prepare_op
+    FMHA_PD_MIXED_DECODE_PREPARE=fmha_decode_06_xe_fmha_fwd_decode_hdim256_bf16_prepare_op)
+  # Isolate per-kernel named_barrier_init counts across 4/8/16/32-SG BF16 d=256 Mono kernels.
+  target_link_options(06_xe_fmha_fwd_pd_mixed_hdim256_bf16 PRIVATE
+    -fsycl-device-code-split=per_kernel)
 endif()

@@ -183,6 +183,20 @@ auto prefill_tile(detail::XeFmhaFwdConfig<Causal, BlockScale, ShapeQK, ShapePV, 
       int(cute::size(SubgroupLayoutQK{})), PipelineStages);
 }
 
+#if INTEL_TARGET_XE35
+template <class MonoTag, int NumSGs>
+auto prefill_tile(detail::XeFmhaFwdMonoConfig<MonoTag, NumSGs>) {
+  using Traits = detail::Xe35MonoTraits<MonoTag>;
+  return std::make_tuple(false, NumSGs * Traits::kQPerSg, Traits::kKvTileSize,
+      Traits::kHeadDim, Traits::kHeadDim, NumSGs, 0);
+}
+
+constexpr auto decode_tile = [](auto config, auto) {
+  auto tile = prefill_tile(config);
+  return std::make_tuple(std::get<1>(tile), std::get<2>(tile), std::get<5>(tile));
+};
+#endif
+
 } // namespace
 
 // Named kernels at namespace scope: a host compiler other than clang
@@ -452,14 +466,27 @@ TEST(XE_FMHA_Fwd_Api, d256_prefill_nhd_gqa_tiles) {
           << " Q=" << args.seq_len_qo << " H=" << args.num_heads_q << "/" << args.num_heads_kv
           << " NHD=" << nhd << " causal=" << args.is_causal);
       bool use_small = false;
+      int mono_rows = 0;
 #if INTEL_TARGET_XE35
+      if constexpr (detail::dtype::is_bf16<Format> && !Format::BlockScale) {
+        if (args.batch == 1) {
+          mono_rows = detail::xe35_bf16_d256_mono_tile_rows(args, num_xe_cores);
+        }
+      }
       int64_t const original_wgs = ((int64_t(args.seq_len_qo) + 511) / 512) *
           args.num_heads_q * args.batch;
       use_small = args.num_heads_q > args.num_heads_kv &&
           original_wgs > num_xe_cores;
+      constexpr bool kBf16Small64 = detail::dtype::is_bf16<Format> && !Format::BlockScale;
+#else
+      constexpr bool kBf16Small64 = false;
 #endif
-      auto expected = std::make_tuple(args.is_causal, 256, 64, 64, 64, 32, 2);
-      if (use_small) {
+      auto expected = kBf16Small64
+          ? std::make_tuple(args.is_causal, 64, 64, 64, 64, 8, 2)
+          : std::make_tuple(args.is_causal, 256, 64, 64, 64, 32, 2);
+      if (mono_rows > 0) {
+        expected = std::make_tuple(false, mono_rows, 32, 256, 256, mono_rows / 16, 0);
+      } else if (use_small) {
         expected = detail::dtype::is_bf16<Format> ?
             std::make_tuple(args.is_causal, 128, 16, 64, 64, 8, 2) :
             std::make_tuple(args.is_causal, 256, 32, 128, 128, 16, 2);
@@ -648,10 +675,7 @@ TEST(XE_FMHA_Fwd_Api, d256_nhd_varlen_measured_packed_tiles) {
 #if !INTEL_TARGET_XE35
   GTEST_SKIP() << "Measured decode tiles target CRI";
 #else
-  auto selected = [](auto config, auto) {
-    auto tile = prefill_tile(config);
-    return std::make_tuple(std::get<1>(tile), std::get<2>(tile), std::get<5>(tile));
-  };
+  auto selected = decode_tile;
   // BHLD shares the NHD tiles; `bhld` overrides them where the NHD tile is a per-head loop,
   // which needs a page table.
   struct TileCase {
@@ -675,7 +699,7 @@ TEST(XE_FMHA_Fwd_Api, d256_nhd_varlen_measured_packed_tiles) {
       TileCase{8, 2048, 64, 256, 16, 128, 16},
       TileCase{8, 2048, 128, 64, 8, 128, 8},
       TileCase{8, 128, 4096, 256, 16, 128, 16},
-      TileCase{8, 64, 4096, 256, 8, 64, 4}}) {
+      TileCase{8, 64, 4096, 256, 16, 128, 16}}) {
     SCOPED_TRACE(testing::Message() << "group=" << c.group << " batch=" << c.batch
         << " length=" << c.length << " page_size=" << c.page_size);
     FmhaFwdArguments args;
@@ -1131,6 +1155,83 @@ TEST(XE_FMHA_Fwd_Api, layout_detection_avoids_int32_stride_overflow) {
 }
 
 #if INTEL_TARGET_XE35
+TEST(XE_FMHA_Fwd_Api, d128_bf16_packed_gqa_decode_tiles) {
+  auto tile = [](int heads_q, int heads_kv, int length, int pitch = 0) {
+    FmhaFwdArguments args;
+    args.batch = 16;
+    args.num_heads_kv = heads_kv;
+    args.num_heads_q = heads_q;
+    args.head_size_qk = args.head_size_vo = 128;
+    args.seq_len_qo = 1;
+    args.seq_len_kv = length;
+    args.stride_q = pitch ? hnd_stride(heads_q, 1, 128) : nhd_stride(heads_q, 1, 128);
+    args.stride_k = args.stride_v = pitch ? hnd_stride(heads_kv, pitch, 128)
+                                          : nhd_stride(heads_kv, length, 128);
+    auto selected = [](auto config, auto schedule) {
+      using Tiles = typename decltype(config)::TileConfiguration;
+      auto output = cute::get<2>(Tiles{});
+      return std::tuple_cat(decode_tile(config, schedule), std::make_tuple(int(cute::get<1>(output))));
+    };
+    return detail::XeFmhaFwdDecodeBase<128>::select<detail::dtype::Bf16>(args, selected);
+  };
+  // (Q rows, KV columns, subgroups, output width). A 1024-row HND pitch is aligned to 256 KiB.
+  EXPECT_EQ(tile(32, 4, 1024), std::make_tuple(8, 64, 4, 128));
+  EXPECT_EQ(tile(32, 4, 1025), std::make_tuple(8, 128, 8, 128));
+  EXPECT_EQ(tile(128, 8, 512, 1024), std::make_tuple(16, 256, 8, 128));
+  EXPECT_EQ(tile(128, 8, 512, 512), std::make_tuple(16, 128, 8, 128));
+  EXPECT_EQ(tile(128, 8, 513, 768), std::make_tuple(16, 128, 16, 128));
+  EXPECT_EQ(tile(128, 8, 513, 1024), std::make_tuple(16, 128, 16, 64));
+}
+
+TEST(XE_FMHA_Fwd_Api, d128_long_kv_decode_tiles) {
+  // (Q rows, KV columns, output width) distinguishes Q-split, V-split and full-width tiles.
+  auto tile = [](auto config, auto) {
+    using Tiles = typename decltype(config)::TileConfiguration;
+    auto output = cute::get<2>(Tiles{});
+    return std::make_tuple(int(cute::get<0>(output)), decltype(config)::kKvTileSize,
+                           int(cute::get<1>(output)));
+  };
+  FmhaFwdArguments args;
+  args.head_size_qk = args.head_size_vo = 128;
+  args.page_size = 512;
+  args.batch = 4;
+  args.num_heads_kv = 4;
+  args.num_heads_q = 32;
+  args.seq_len_kv = 1;
+  args.seq_len_kv_cache = 16384;
+  args.stride_k = args.stride_v = hnd_stride(4, 512, 128);
+  auto fixed = [&](int q_len) {
+    args.seq_len_qo = q_len;
+    args.stride_q = hnd_stride(32, q_len, 128);
+    return detail::XeFmhaFwdDecodeBase<128>::select<detail::dtype::Bf16>(args, tile);
+  };
+  EXPECT_EQ(fixed(1), std::make_tuple(16, 128, 64));
+  EXPECT_EQ(fixed(4), std::make_tuple(16, 128, 128));
+
+  using Select = detail::XeFmhaFwdDecodeVarlen<128>;
+  using Tensor = detail::dtype::Qfp16KvFp8E4M3MmaFp16;
+  using Block = detail::dtype::Qfp16KvMxFp8E4M3MmaFp16;
+  args.seq_len_qo = 1;
+  auto mixed = [&](int batch, int heads, int group, int length) {
+    args.batch = batch;
+    args.num_heads_kv = heads;
+    args.num_heads_q = heads * group;
+    args.seq_len_kv_cache = length - 1;
+    args.stride_q = nhd_stride(args.num_heads_q, 1, 128);
+    args.stride_k = args.stride_v = nhd_stride(heads, 512, 128);
+    return std::make_pair(Select::select<Tensor>(args, tile), Select::select<Block>(args, tile));
+  };
+  auto const vsplit = std::make_tuple(16, 256, 64);
+  auto const full8 = std::make_tuple(8, 256, 128);
+  auto const full16 = std::make_tuple(16, 256, 128);
+  auto const block8 = std::make_tuple(8, 128, 128);
+  EXPECT_EQ(mixed(2, 8, 8, 16385), std::make_pair(vsplit, block8));
+  EXPECT_EQ(mixed(4, 4, 8, 16385), std::make_pair(full8, block8));
+  EXPECT_EQ(mixed(8, 4, 8, 16384), std::make_pair(std::make_tuple(8, 128, 64), block8));
+  EXPECT_EQ(mixed(8, 4, 8, 16385), std::make_pair(vsplit, block8));
+  EXPECT_EQ(mixed(8, 4, 16, 16385), std::make_pair(full16, full16));
+}
+
 TEST(XE_FMHA_Fwd_Api, d128_nhd_decode_selects_expected_kv_tiles) {
   sycl::queue queue{sycl::property::queue::in_order{}};
   auto kv_tile = [](auto config, auto...) { return decltype(config)::kKvTileSize; };

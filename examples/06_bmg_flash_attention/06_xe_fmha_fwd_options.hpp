@@ -52,6 +52,7 @@ struct Options {
   bool help;
   bool error;
   bool is_causal;
+  int window_left = -1;  // Sliding window of a causal run: keys behind each query; -1 is unbounded
   bool fast_exp = false;
   bool varlen = false;
   bool use_paged_kv = true;
@@ -103,6 +104,13 @@ struct Options {
     uniform_decode_lengths = cmd.check_cmd_line_flag("uniform_decode_lengths");
     if (uniform_decode_lengths && !varlen) {
       std::cerr << "Invalid: --uniform_decode_lengths requires --varlen" << std::endl;
+      error = true;
+      return;
+    }
+
+    cmd.get_cmd_line_argument("window_left", window_left, -1);
+    if (window_left >= 0 && !is_causal) {
+      std::cerr << "Invalid: --window_left requires --is_causal" << std::endl;
       error = true;
       return;
     }
@@ -281,6 +289,7 @@ struct Options {
         << "Options:\n\n"
         << "  --help                      If specified, displays this usage statement\n\n"
         << "  --is_causal                 Apply Causal Mask to the output of first Matmul\n"
+        << "  --window_left=<int>         With --is_causal: sliding window, each query sees itself and this many keys before it\n"
         << "  --varlen                    Enable variable sequence length\n"
         << "  --uniform_decode_lengths   With decode --varlen: use the specified cache length for every request\n"
         << "  --cu_seqlens_q=<int,...>    With --varlen: cumulative Q lengths (batch + 1 entries from 0) instead of\n"

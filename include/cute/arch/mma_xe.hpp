@@ -99,11 +99,15 @@ template <int M> struct XE_DPAS_TT<M, dpas_type::TD, dpas_type::TA, dpas_type::T
   using BWideVector = typename Base::BWideVector; \
   using CVector = typename Base::CVector; \
   using DVector = typename Base::DVector; \
-  /* Accumulating DPAS: D = A * B + C */ \
+  /* Accumulating DPAS: D = A * B + C. AVector_ / BVector_ may be any register vector of the */ \
+  /* operand's size, e.g. packed 32-bit words for bfloat16 data. */ \
   template <int BByteOffset = 0, \
-            typename BVector_ = BVector, typename CVector_ = CVector> \
+            typename BVector_ = BVector, typename CVector_ = CVector, \
+            typename AVector_ = AVector> \
   CUTE_DEVICE static void \
-  fma(DVector& d, AVector const& a, BVector_ const& b, CVector_ const& c) { \
+  fma(DVector& d, AVector_ const& a, BVector_ const& b, CVector_ const& c) { \
+    static_assert(sizeof(AVector_) == sizeof(AVector), \
+                  "DPAS A operand must be the size of the packed A vector"); \
     static_assert(BByteOffset % sizeof(BVector) == 0, \
                   "DPAS B operand offset must select a packed B vector"); \
     static_assert(BByteOffset + sizeof(BVector) <= sizeof(BVector_), \
@@ -134,9 +138,11 @@ template <int M> struct XE_DPAS_TT<M, dpas_type::TD, dpas_type::TA, dpas_type::T
     } \
   } \
   /* Null-src0 DPAS: D = A * B (accumulator read elided) */ \
-  template <int BByteOffset = 0, typename BVector_ = BVector> \
+  template <int BByteOffset = 0, typename BVector_ = BVector, typename AVector_ = AVector> \
   CUTE_DEVICE static void \
-  fma(DVector& d, AVector const& a, BVector_ const& b) { \
+  fma(DVector& d, AVector_ const& a, BVector_ const& b) { \
+    static_assert(sizeof(AVector_) == sizeof(AVector), \
+                  "DPAS A operand must be the size of the packed A vector"); \
     static_assert(BByteOffset % sizeof(BVector) == 0, \
                   "DPAS B operand offset must select a packed B vector"); \
     static_assert(BByteOffset + sizeof(BVector) <= sizeof(BVector_), \
@@ -359,14 +365,15 @@ template <int M> struct XE_DPAS_TT<M, dpas_type::TD, dpas_type::TA, dpas_type::T
   using CVector = typename Base::CVector; \
   using DVector = typename Base::DVector; \
   template <int BByteOffset = 0, \
-            typename BVector_ = BVector, typename CVector_ = CVector> \
+            typename BVector_ = BVector, typename CVector_ = CVector, \
+            typename AVector_ = AVector> \
   CUTE_HOST_DEVICE static void \
-  fma(DVector& d, AVector const& a, BVector_ const& b, CVector_ const& c) { \
+  fma(DVector& d, AVector_ const& a, BVector_ const& b, CVector_ const& c) { \
     CUTE_INVALID_CONTROL_PATH("Cannot use Xe DPAS MMA atom on non-Xe hardware"); \
   } \
-  template <int BByteOffset = 0, typename BVector_ = BVector> \
+  template <int BByteOffset = 0, typename BVector_ = BVector, typename AVector_ = AVector> \
   CUTE_HOST_DEVICE static void \
-  fma(DVector& d, AVector const& a, BVector_ const& b) { \
+  fma(DVector& d, AVector_ const& a, BVector_ const& b) { \
     CUTE_INVALID_CONTROL_PATH("Cannot use Xe DPAS MMA atom on non-Xe hardware"); \
   } \
 };

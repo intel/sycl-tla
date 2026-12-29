@@ -154,8 +154,13 @@ struct ReductionTestFMHA {
     StrideO dO;
   };
 
+  struct MainloopParams {
+    int window_left = -1;
+  };
+
   struct Params {
     KernelParams kernel;
+    MainloopParams mainloop;
     ElementPartialO *partial_output_ptr;
     ElementLSE *exp_sums_ptr;
     ElementLSE *max_logits_ptr;

@@ -70,9 +70,8 @@ struct Copy_Traits<XE_1D_LOAD_GLOBAL<S, D>> {
     using ThrID = Layout<_16>;
     // Map from (src-thr,src-val) to bit
     using SrcLayout = Layout<Shape<_16, Int<sizeof_bits<S>::value>>, Stride<_0, _1>>;
-    // Map from (dst-thr,dst-val) to bit
-    using DstLayout = Layout<Shape <_16, Shape<Int<sizeof_bits<D>::value / sizeof_bits<S>::value>, Int<sizeof_bits<S>::value>>>,
-                             Stride<Int<sizeof_bits<S>::value>, Stride<Int<sizeof_bits<S>::value * 16>, _1>>>;
+    // Map from (dst-thr,dst-val) to bit: blocked, work-item t holds the D at element t * N
+    using DstLayout = Layout<Shape<_16, Int<sizeof_bits<D>::value>>, Stride<Int<sizeof_bits<D>::value>, _1>>;
     // Reference map from (thr,val) to bit
     using RefLayout = DstLayout;
 };
@@ -93,9 +92,8 @@ template<class S, class D>
 struct Copy_Traits<XE_1D_STORE_GLOBAL<S, D>> {
     // Logical thread id to thread idx
     using ThrID = Layout<_16>;
-    // Map from (src-thr,src-val) to bit
-    using SrcLayout = Layout<Shape<_16, Shape<Int<sizeof_bits<S>::value / sizeof_bits<D>::value>, Int<sizeof_bits<D>::value>>>,
-                             Stride<Int<sizeof_bits<D>::value>, Stride<Int<sizeof_bits<D>::value * 16>, _1>>>;
+    // Map from (src-thr,src-val) to bit: blocked, work-item t holds the S at element t * N
+    using SrcLayout = Layout<Shape<_16, Int<sizeof_bits<S>::value>>, Stride<Int<sizeof_bits<S>::value>, _1>>;
     // Map from (dst-thr,dst-val) to bit
     using DstLayout = Layout<Shape<_16, Int<sizeof_bits<D>::value>>, Stride<_0, _1>>;
     // Reference map from (thr,val) to bit
@@ -122,6 +120,27 @@ struct Copy_Traits<XE_1D_STSM_BLOCK<S, D>> {
     using SrcLayout = Layout<Shape<intel::_SGSize, Shape<Int<sizeof_bits_v<S> / DBits>, Int<DBits>>>,
                              Stride<Int<DBits>, Stride<Int<DBits * intel::sg_size>, _1>>>;
     // (dst-thr, dst-val) -> bit: every work-item writes from the block base
+    using DstLayout = Layout<Shape<intel::_SGSize, Int<DBits>>, Stride<_0, _1>>;
+    using RefLayout = SrcLayout;
+};
+
+// Same layouts as XE_1D_LDSM_BLOCK / XE_1D_STSM_BLOCK, on global memory.
+template<class S, class D, XeLoadCachePolicy CachePolicy>
+struct Copy_Traits<XE_1D_LOAD_GLOBAL_BLOCK<S, D, CachePolicy>> {
+    static constexpr int SBits = sizeof_bits_v<S>;
+    using ThrID = Layout<intel::_SGSize>;
+    using SrcLayout = Layout<Shape<intel::_SGSize, Int<SBits>>, Stride<_0, _1>>;
+    using DstLayout = Layout<Shape<intel::_SGSize, Shape<Int<sizeof_bits_v<D> / SBits>, Int<SBits>>>,
+                             Stride<Int<SBits>, Stride<Int<SBits * intel::sg_size>, _1>>>;
+    using RefLayout = DstLayout;
+};
+
+template<class S, class D, XeStoreCachePolicy CachePolicy>
+struct Copy_Traits<XE_1D_STORE_GLOBAL_BLOCK<S, D, CachePolicy>> {
+    static constexpr int DBits = sizeof_bits_v<D>;
+    using ThrID = Layout<intel::_SGSize>;
+    using SrcLayout = Layout<Shape<intel::_SGSize, Shape<Int<sizeof_bits_v<S> / DBits>, Int<DBits>>>,
+                             Stride<Int<DBits>, Stride<Int<DBits * intel::sg_size>, _1>>>;
     using DstLayout = Layout<Shape<intel::_SGSize, Int<DBits>>, Stride<_0, _1>>;
     using RefLayout = SrcLayout;
 };

@@ -419,6 +419,8 @@ inline tile_solver::Tile solver_tile_of(TileGeom const &g) {
 //   4. the type's default config (the tile its list marks IS_DEFAULT),
 //   5. the first registered config for the type.
 // Returns -1 when nothing is compiled for the type, or no compiled config has the --group_size.
+// The swizzled (strip) raster order for whichever tile is returned is a caller concern, computed
+// separately by swizzle_order_for() (gemm_launch.hpp) for that tile.
 // `device_of()` returns the device facts (tile_solver::DeviceFacts const &); it is called only when
 // step 2 runs, so a disabled solver or a type it does not cover never queries the device.
 template <class Entry, class NameOf, class GeomOf, class IsDefaultOf, class DeviceOf>

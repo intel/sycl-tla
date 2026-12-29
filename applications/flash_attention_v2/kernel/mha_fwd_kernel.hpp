@@ -787,14 +787,21 @@ public:
 
   CUTLASS_DEVICE
   Shape<int, int, int> get_sequence_length_shape(ProblemShape const& problem_shape, int const& batch) {
+    int q_len = int(problem_shape.seq_len_qo);
+    int kv_len = int(problem_shape.seq_len_kv);
+    int cache_len = int(problem_shape.seq_len_kv_cache);
     if constexpr (is_var_len) {
       auto sequence_lengths = MHA_NAMESPACE::apply_variable_length(
           Shape<VariableLength, VariableLength, VariableLength>{
               problem_shape.seq_len_qo, problem_shape.seq_len_kv, problem_shape.seq_len_kv_cache}, batch);
-          return Shape<int, int, int>{get<0>(sequence_lengths), get<1>(sequence_lengths), get<2>(sequence_lengths)};
-    } else {
-      return Shape<int, int, int>{problem_shape.seq_len_qo, problem_shape.seq_len_kv, problem_shape.seq_len_kv_cache};
+      q_len = get<0>(sequence_lengths);
+      kv_len = get<1>(sequence_lengths);
+      cache_len = get<2>(sequence_lengths);
     }
+    if constexpr (CollectiveMainloop::LocalMask) {
+      fmha_window_resplit(q_len, kv_len, cache_len);
+    }
+    return Shape<int, int, int>{q_len, kv_len, cache_len};
   }
 
   CUTLASS_DEVICE
@@ -881,6 +888,14 @@ public:
       const int seq_len = seq_len_new + seq_len_kv_cache;
       int k_blocks = cute::ceil_div(seq_len, get<1>(TileShapeQK{}));
       int k_blocks_prefetch = cute::ceil_div(seq_len_new_wg + seq_len_kv_cache, get<1>(TileShapeQK{}));
+      // A sliding window starts the KV loop at the first block the tile's first row sees.
+      int blk_k0 = 0;
+      if constexpr (CollectiveMainloop::LocalMask) {
+        int const first_pos = seq_len_kv_cache + full_tile_offset + cute::max(q_tile_start - discard_seq_coord, 0);
+        blk_k0 = cute::min(
+            fmha_window_first_block(params.mainloop.window_left, first_pos, get<1>(TileShapeQK{})),
+            cute::max(k_blocks - 1, 0));
+      }
       int kv_rows = paged_kv_rows(seq_len_kv_cache + seq_len_kv, params.mainloop.page_size);
       int kv_surface_rows = paged_kv_surface_rows(params.mainloop, kv_rows);
       int64_t offset_q = 0, offset_o = 0;
@@ -971,7 +986,7 @@ public:
                slice_2d_wide(K, head_kv, l_coord),
                slice_2d_wide(V, head_kv, l_coord),
                tArA, tA_max, tA_sum,
-               blk_qv, 0, k_blocks, k_blocks, k_blocks_prefetch,
+               blk_qv, blk_k0, k_blocks, k_blocks, k_blocks_prefetch,
                thr_id, seq_len, seq_len_kv_cache, idx_b,
                full_tile_offset, discard_seq_coord,
                q_row_shift, 1, 0,
@@ -1094,6 +1109,15 @@ public:
       int k_blocks = cute::ceil_div(seq_len, get<1>(TileShapeQK{}));
       int k_blocks_prefetch = cute::ceil_div(seq_len_new_wg + seq_len_kv_cache, get<1>(TileShapeQK{}));
       int kv_rows = paged_kv_rows(seq_len_kv_cache + seq_len_kv, params.mainloop.page_size);
+
+      // A sliding window starts the KV loop at the first block the tile's first row sees.
+      int blk_k0 = 0;
+      if constexpr (CollectiveMainloop::LocalMask && !TileScheduler::kGqaFusion) {
+        int const first_pos = seq_len_kv_cache + full_tile_offset + cute::max(q_tile_start - discard_seq_coord, 0);
+        blk_k0 = cute::min(
+            fmha_window_first_block(params.mainloop.window_left, first_pos, get<1>(TileShapeQK{})),
+            cute::max(k_blocks - 1, 0));
+      }
 
       int64_t offset_q = 0, offset_o = 0;
       int64_t offset_k = 0, offset_v = 0;
@@ -1270,8 +1294,20 @@ public:
           fusion_full_tile_offset = seq_len_kv - cute::min(q_len, seq_len_kv);
           fusion_discard          = 0;
           fusion_k_blocks = cute::ceil_div(fusion_seq_len, get<1>(TileShapeQK{}));
+          if constexpr (CollectiveMainloop::LocalMask) {
+            // Queries beyond the new KV rows have no position: they are discarded, as on the other paths.
+            fusion_discard = q_len - cute::min(q_len, seq_len_kv);
+          }
         }
 
+        // Packed rows wrap through the positions, so the window starts at the first position's.
+        int fusion_blk_k0 = 0;
+        if constexpr (CollectiveMainloop::LocalMask) {
+          fusion_blk_k0 = cute::min(
+              fmha_window_first_block(params.mainloop.window_left,
+                                      seq_len_kv_cache + fusion_full_tile_offset, get<1>(TileShapeQK{})),
+              cute::max(fusion_k_blocks - 1, 0));
+        }
         const int idx_b_l = l_coord;
         const int64_t q_group_off = int64_t(head_kv) * g * stride<2>(Q.layout());
         const int64_t o_group_off = int64_t(head_kv) * g * stride<2>(O.layout());
@@ -1312,7 +1348,7 @@ public:
                 slice_2d_wide(K, head_kv, idx_b_l),
                 slice_2d_wide(V, head_kv, idx_b_l),
                 tArA, tA_max, tA_sum,
-                blk_qv, 0, fusion_k_blocks, fusion_k_blocks, fusion_k_blocks,
+                blk_qv, fusion_blk_k0, fusion_k_blocks, fusion_k_blocks, fusion_k_blocks,
                 thr_id,
                 fusion_seq_len, seq_len_kv_cache, idx_b,
                 fusion_full_tile_offset, fusion_discard,
@@ -1401,7 +1437,7 @@ public:
             K_2D,
             V_2D,
             tArA, tA_max, tA_sum,
-            blk_qv, 0, k_blocks, k_blocks, k_blocks_prefetch,
+            blk_qv, blk_k0, k_blocks, k_blocks, k_blocks_prefetch,
             thr_id, seq_len, seq_len_kv_cache, idx_b,
             full_tile_offset, discard_seq_coord,
             q_row_shift, 1, 0,
@@ -1578,9 +1614,14 @@ public:
   // Methods
   //
 
-  static int get_local_k_blocks(ProblemShape const& shape) {
+  // KV blocks of the longest sequence; a sliding window bounds them by its own width.
+  static int get_local_k_blocks(ProblemShape const& shape, int window_left) {
     constexpr int kv_tile_size = int(get<1>(TileShapeQK{}));
-    return cute::ceil_div(int(shape.seq_len_kv_cache) + int(shape.seq_len_kv), kv_tile_size);
+    int blocks = cute::ceil_div(int(shape.seq_len_kv_cache) + int(shape.seq_len_kv), kv_tile_size);
+    if constexpr (CollectiveMainloop::LocalMask) {
+      blocks = fmha_window_max_blocks(window_left, int(shape.seq_len_qo), blocks, kv_tile_size);
+    }
+    return blocks;
   }
 
   static bool has_split_partitions(TileSchedulerParams const& scheduler) {
@@ -1600,7 +1641,7 @@ public:
   }
 
   static Params to_underlying_arguments(Arguments const &args, void *workspace) {
-    int local_k_blocks = get_local_k_blocks(args.kernel.shape);
+    int local_k_blocks = get_local_k_blocks(args.kernel.shape, args.mainloop.window_left);
     auto scheduler = TileScheduler::to_underlying_arguments(
       args.kernel.shape, args.hw_info, TileShapeO{},
       args.saturation_cores_hint, local_k_blocks);
@@ -1657,7 +1698,7 @@ public:
   }
 
   static size_t get_workspace_size(Arguments const &args) {
-    int local_k_blocks = get_local_k_blocks(args.kernel.shape);
+    int local_k_blocks = get_local_k_blocks(args.kernel.shape, args.mainloop.window_left);
     auto scheduler = TileScheduler::to_underlying_arguments(
       args.kernel.shape, args.hw_info, TileShapeO{},
       args.saturation_cores_hint, local_k_blocks);
@@ -1820,10 +1861,21 @@ public:
       MHA_ASSUME(q_len >= 0);
       MHA_ASSUME(kv_len >= 0);
       MHA_ASSUME(cache_len >= 0);
+      if constexpr (CollectiveMainloop::LocalMask) {
+        fmha_window_resplit(q_len, kv_len, cache_len);
+      }
       int local_k_blocks = cute::ceil_div(cache_len + kv_len, kv_tile_size);
+      // A sliding window splits only the blocks from the one its first query row sees.
+      int first_blk = 0;
+      if constexpr (CollectiveMainloop::LocalMask) {
+        first_blk = cute::min(
+            fmha_window_first_block(params.mainloop.window_left, cache_len + kv_len - q_len, kv_tile_size),
+            cute::max(local_k_blocks - 1, 0));
+      }
+      int const window_blocks = local_k_blocks - first_blk;
       int active_partitions = num_partitions;
       if constexpr (is_var_len) {
-        active_partitions = fmha_varlen_num_partitions(local_k_blocks, num_partitions);
+        active_partitions = fmha_varlen_num_partitions(window_blocks, num_partitions);
         if (partition_id >= active_partitions) continue;
       }
 
@@ -1910,8 +1962,9 @@ public:
       FragARow tA_max;
       FragSPartialRow tA_sum_partial;
 
-      int start_blk = (partition_id * local_k_blocks) / active_partitions;
-      int end_blk = ((partition_id + 1) * local_k_blocks) / active_partitions;
+      // A sliding window splits only the blocks from the one its first query row sees.
+      int start_blk = first_blk + (partition_id * window_blocks) / active_partitions;
+      int end_blk = first_blk + ((partition_id + 1) * window_blocks) / active_partitions;
 
       // Main loop
       CollectiveMainloop mainloop(params.mainloop, shared_storage.mainloop);
@@ -1937,6 +1990,7 @@ public:
       };
 
       int split_full_tile_offset = 0;
+      int split_discard = 0;
       int split_row_pos_div = 1;
       int split_row_pos_mod = 0;
       if constexpr (CollectiveMainloop::BlhdGqa && BlockScale && !CollectiveMainloop::F8kvF16mma) {
@@ -1949,6 +2003,9 @@ public:
         }
         split_row_pos_mod = q_rows.pos_mod;
         split_full_tile_offset = kv_len - cute::min(q_len, kv_len);
+        if constexpr (CollectiveMainloop::LocalMask) {
+          split_discard = q_len - cute::min(q_len, kv_len);
+        }
       }
       // Adjacent Q tiles of one KV head stream the same KV blocks.
       bool const kv_shared_across_wgs = total_rows_q > int(get<0>(typename CollectiveMainloop::TileShapeQK{}));
@@ -1963,7 +2020,7 @@ public:
             tArA, tA_max, tA_sum_partial,
             blk_qv, start_blk, end_blk, local_k_blocks, end_blk,
             thr_id, cache_len + kv_len, cache_len, idx_b,
-            split_full_tile_offset, 0, 0, split_row_pos_div, split_row_pos_mod,
+            split_full_tile_offset, split_discard, 0, split_row_pos_div, split_row_pos_mod,
             scale_k, scale_v, scale_q,
             scales.Q(_,_,head_kv,tensor_batch),
             scales.K(_,_,head_kv,tensor_batch),
@@ -1984,7 +2041,7 @@ public:
             tArA, tA_max, tA_sum_partial,
             blk_qv, start_blk, end_blk, local_k_blocks, end_blk,
             thr_id, cache_len + kv_len, cache_len, idx_b,
-            split_full_tile_offset, 0, 0, split_row_pos_div, split_row_pos_mod,
+            split_full_tile_offset, split_discard, 0, split_row_pos_div, split_row_pos_mod,
             scale_k, scale_v, scale_q,
             scales.Q(_,_,head_kv,tensor_batch),
             scales.K(_,_,head_kv,tensor_batch),
@@ -2056,6 +2113,8 @@ public:
     const ElementLSE *max_logits_ptr;
     int num_partitions;
     cutlass::FastDivmod col_tiles;
+    // Sliding window of the FMHA kernel (-1 for none): it bounds the KV blocks that were split.
+    int window_left;
   };
 
   struct SharedStorage {};
@@ -2084,8 +2143,12 @@ public:
     if constexpr (kVarLen) {
       auto [q_len, kv_len, cache_len] = MHA_NAMESPACE::kernel::fmha_sequence_lengths(s, idx_b);
       constexpr int kv_tile = KvTile;
+      int const total_blocks = cute::ceil_div(kv_len + cache_len, kv_tile);
+      int const first_blk = cute::min(
+          MHA_NAMESPACE::kernel::fmha_window_first_block(params.window_left, kv_len + cache_len - q_len, kv_tile),
+          cute::max(total_blocks - 1, 0));
       active_partitions = MHA_NAMESPACE::kernel::fmha_varlen_num_partitions(
-          cute::ceil_div(kv_len + cache_len, kv_tile), num_partitions);
+          total_blocks - first_blk, num_partitions);
     }
 
     auto shape_O = make_shape(int(s.seq_len_qo), s.head_size_vo, s.num_heads_q, s.batch);
@@ -2299,7 +2362,8 @@ public:
       params.exp_sums_ptr,
       params.max_logits_ptr,
       params.num_partitions,
-      cutlass::FastDivmod(int(params.kernel.shape.head_size_vo) / Kernel::kTileCols)
+      cutlass::FastDivmod(int(params.kernel.shape.head_size_vo) / Kernel::kTileCols),
+      params.mainloop.window_left
     };
   }
 

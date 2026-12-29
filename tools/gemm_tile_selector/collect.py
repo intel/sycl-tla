@@ -31,11 +31,20 @@
 
   python3 collect.py configs --shapes <a 00_gemm config file> [...] --out sweep.in
   python3 collect.py configs --random 500 --seed 1 --out random.in
+  python3 collect.py configs --random 200 --dtypes float8 mxfloat8 --m 1-16 --n 4096,8192 --k 1024-8192 --out focus.in
+      --random draws all dtypes and four M bands round-robin; --dtypes, --m, --n and --k focus it.
+      A spec is a comma list of values and LO-HI ranges: M items are the bands (one per shape in
+      turn, with the types: a type with no legal shape in a band, such as a scalar-scale-A type
+      outside M 1..3, skips that band; M is uniform in a band up to 16, log-uniform above), N and K
+      take one item at random per shape, a range log-uniform. N is a
+      multiple of 16 and K of 256 (scalar-scale-A types: M 1..3, N and K multiples of 256 from 1024).
       00_gemm config lines: one unpinned line first (the run reports the device facts from it),
-      then one line per (shape, compiled tile) with --tile=, --iterations=5 --verify=false.
+      then one line per (shape, compiled tile) with --tile=, --iterations=5 --verify=none.
   CUTLASS_GEMM_TILE_SELECTOR_VERBOSE=1 <00_gemm benchmark> --config_file=sweep.in > sweep.log 2>&1
-  python3 collect.py parse --log sweep.log --config sweep.in --out sweep.csv [--run-group NAME]
-      log rows + their config lines (in order) -> the measured CSV
+  python3 collect.py parse --log sweep.log --config sweep.in --out sweep.csv [--run-group NAME ...]
+      log rows + their config lines (in order) -> the measured CSV; the run group of each log is the
+      NAME given for it (one per --log, in order; repeat a NAME to put several logs in one group),
+      else the log's file name (which must then differ between the logs)
       (dtype,M,N,K,tile,us,<device facts>,run_group). A log with an ERROR OCCURRED line is dropped
       whole: after a device fault every later row errors and the process still exits 0.
 
@@ -71,11 +80,11 @@ PREFIX = {
     "mxfloat4ssa": "gemm_mx_scalar_a --A=e2m1:row --B=e2m1:column --C=fp32:row --D=bf16:row --ACC=fp32",
 }
 PREFIX_TO_DTYPE = {v: k for k, v in PREFIX.items()}
-TAIL = "--bm_name=DenseGEMM --iterations=5 --verify=false"
+TAIL = "--bm_name=DenseGEMM --iterations=5 --verify=none"
 INT_MAX = 2**31 - 1
 SG_SIZE = 16
 
-# Random legal shapes: M drawn log-uniform per band, N a multiple of 16, K of 256; the
+# Random legal shapes: M drawn per band (uniform up to 16, else log-uniform), N a multiple of 16, K of 256; the
 # scalar-scale-A types take M 1..3 and N, K multiples of 256 from 1024. FLOP cap per row keeps
 # a sweep short.
 M_BANDS = [(1, 16), (17, 256), (257, 4096), (4097, 65536)]
@@ -120,41 +129,155 @@ def launchable(m, n, tile):
     )
 
 
-def random_shapes(count, seed):
+def parse_spec(text):
+    """'1-16,257-4096,8192' -> [(1, 16), (257, 4096), (8192, 8192)]: a comma list of values and
+    LO-HI ranges (argparse type)."""
+    out = []
+    for item in text.split(","):
+        lo, _, hi = item.partition("-")
+        try:
+            lo, hi = int(lo), int(hi or lo)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"{text!r}: expected values and LO-HI ranges"
+            )
+        if not 1 <= lo <= hi:
+            raise argparse.ArgumentTypeError(f"{item!r}: expected 1 <= LO <= HI")
+        out.append((lo, hi))
+    return out
+
+
+def legal(dtype, m, n, k):
+    """The shapes random_shapes() draws: N a multiple of 16 and K of 256; the scalar-scale-A types
+    take M 1..3 and N, K multiples of 256 from 1024."""
+    if dtype.endswith("ssa"):
+        return 1 <= m <= 3 and n >= 1024 and k >= 1024 and n % 256 == 0 and k % 256 == 0
+    return m >= 1 and n >= 16 and n % 16 == 0 and k >= 256 and k % 256 == 0
+
+
+# Draws in a row of one (type, M band) slot without a new legal shape after which the slot counts
+# as exhausted (see random_shapes()).
+STALL = 2000
+
+
+def random_shapes(count, seed, dtypes=None, m=None, n=None, k=None):
+    """count distinct random legal shapes, the dtypes round-robin. dtypes, m, n, k focus the draw
+    (None = all dtypes, the default bands of M, the default N and K); m, n, k are parse_spec()
+    lists; the types and M bands take their turns together, a (type, band) no shape fits is
+    skipped. Without them the sequence for a seed is fixed: train.py's anchor shapes come from it.
+    """
+    dtypes = dtypes or C.DTYPES
     rng = random.Random(seed)
     logu = lambda lo, hi: math.exp(rng.uniform(math.log(lo), math.log(hi)))
-    out, seen = [], set()
+
+    def choice(spec, unit):
+        """One value of a focus spec: an item at random, a range log-uniform (a multiple of unit);
+        0 when the rounding leaves the range."""
+        lo, hi = spec[rng.randrange(len(spec))]
+        v = lo if lo == hi else unit * max(1, round(logu(lo, hi) / unit))
+        return v if lo <= v <= hi else 0
+
+    def smallest(spec, unit, floor):
+        """The smallest value of a focus spec that choice() can return and legal() accepts (a
+        multiple of unit, at least floor); None when there is none."""
+        found = []
+        for lo, hi in spec:
+            v = lo if lo == hi else unit * max(1, -(-max(lo, floor) // unit))
+            if max(lo, floor) <= v <= hi and v % unit == 0:
+                found.append(v)
+        return min(found, default=None)
+
+    def fillable(dt, band):
+        """Whether any shape of type dt at an M band is legal() and within the FLOP cap: the
+        smallest legal shape of the focus decides, the FLOPs growing with every dimension.
+        """
+        ssa = dt.endswith("ssa")
+        mm = 1 if ssa and m is None else band[0]
+        nn = smallest(n, 256 if ssa else 16, 1024 if ssa else 16) if n else None
+        kk = smallest(k, 256, 1024 if ssa else 256) if k else None
+        nn = nn if n else (1024 if ssa else 16)
+        kk = kk if k else (1024 if ssa else 256)
+        return (
+            (mm <= 3 or not ssa)
+            and nn is not None
+            and kk is not None
+            and 2.0 * mm * nn * kk <= FLOP_CAP.get(dt, FLOP_CAP_DEFAULT)
+        )
+
+    # The (type, M band) slots in turn, bands outermost. A slot no shape can fill is left out, so
+    # a rejected draw never decides whose turn it is. With every slot fillable (the default draw)
+    # this is the dtype round-robin over the bands.
+    bands = m or M_BANDS
+    slots = [
+        (dt, b) for b in range(len(bands)) for dt in dtypes if fillable(dt, bands[b])
+    ]
+    if not slots:
+        sys.exit(
+            "no type has a legal shape at any M band of the focus: widen --m / --n / --k "
+            "(N is a multiple of 16 and K of 256; scalar-scale-A types: M 1..3, N and K "
+            "multiples of 256 from 1024)"
+        )
+    unused = [dt for dt in dtypes if not any(dt == s[0] for s in slots)]
+    if unused:
+        print(f"no legal shape in the focus for {unused}: left out", file=sys.stderr)
+    # A slot whose distinct legal shapes are all drawn yields nothing new however often it is
+    # retried: after STALL draws in a row without a new shape it is taken as exhausted and left
+    # out, and the others go on. The draw fails only when no slot is left. The stream of a slot
+    # that is not exhausted is not changed by this.
+    out, seen, stalled = [], set(), 0
     while len(out) < count:
-        dt = C.DTYPES[len(out) % len(C.DTYPES)]
-        if dt.endswith("ssa"):
-            m = rng.randint(1, 3)
-            n = 256 * max(4, round(logu(1024, 65536) / 256))
-            k = 256 * max(4, round(logu(1024, 32768) / 256))
+        if stalled >= STALL:
+            slots.pop(len(out) % len(slots))
+            stalled = 0
+        if not slots:
+            sys.exit(
+                f"could not draw {count} distinct legal shapes (got {len(out)}): widen --m / --n / "
+                "--k or draw fewer (N is a multiple of 16 and K of 256; scalar-scale-A types: M "
+                "1..3, N and K multiples of 256 from 1024)"
+            )
+        dt, band = slots[len(out) % len(slots)]
+        ssa = dt.endswith("ssa")
+        if ssa and m is None:
+            mm = rng.randint(1, 3)
         else:
-            lo, hi = M_BANDS[(len(out) // len(C.DTYPES)) % len(M_BANDS)]
-            m = (
+            lo, hi = bands[band]
+            mm = (
                 rng.randint(lo, hi)
                 if hi <= 16
                 else min(max(round(logu(lo, hi)), lo), hi)
             )
-            n = (
+        if n:
+            nn = choice(n, 256 if ssa else 16)
+        elif ssa:
+            nn = 256 * max(4, round(logu(1024, 65536) / 256))
+        else:
+            nn = (
                 16 * rng.randint(1, 8)
                 if rng.random() < 0.15
                 else 16 * max(1, round(logu(128, 65536) / 16))
             )
-            k = 256 * max(1, round(logu(256, 32768) / 256))
-        if (dt, m, n, k) in seen or 2.0 * m * n * k > FLOP_CAP.get(
-            dt, FLOP_CAP_DEFAULT
+        if k:
+            kk = choice(k, 256)
+        elif ssa:
+            kk = 256 * max(4, round(logu(1024, 32768) / 256))
+        else:
+            kk = 256 * max(1, round(logu(256, 32768) / 256))
+        if (
+            (dt, mm, nn, kk) in seen
+            or not legal(dt, mm, nn, kk)
+            or 2.0 * mm * nn * kk > FLOP_CAP.get(dt, FLOP_CAP_DEFAULT)
         ):
+            stalled += 1
             continue
-        seen.add((dt, m, n, k))
-        out.append({"dtype": dt, "M": m, "N": n, "K": k})
+        stalled = 0
+        seen.add((dt, mm, nn, kk))
+        out.append({"dtype": dt, "M": mm, "N": nn, "K": kk})
     return out
 
 
 def cmd_configs(a):
     if a.random:
-        shapes = random_shapes(a.random, a.seed)
+        shapes = random_shapes(a.random, a.seed, a.dtypes, a.m, a.n, a.k)
     else:
         shapes = []
         for p in a.shapes:
@@ -248,9 +371,28 @@ def parse_log(path):
     return rows, errors, devices
 
 
+def run_groups(logs, names):
+    """The run group of each log: the given names, one per log, else the logs' file names. Rows of
+    two run groups are never ranked together, so a name that could mean two things is refused.
+    """
+    if names is None:
+        names = [os.path.splitext(os.path.basename(p))[0] for p in logs]
+        if len(set(names)) != len(names):
+            sys.exit(
+                "two logs have the same file name, so the same run group: give --run-group, one "
+                "name per --log"
+            )
+    elif len(names) != len(logs):
+        sys.exit(
+            f"--run-group: {len(names)} names for {len(logs)} logs; give one name per --log, in "
+            "order (repeat a name to put several logs in one run group)"
+        )
+    return names
+
+
 def cmd_parse(a):
     out = []
-    for log, cfg in zip(a.log, a.config):
+    for log, cfg, group in zip(a.log, a.config, a.run_group):
         rows, errors, devices = parse_log(log)
         if errors:
             print(f"DROPPED {log}: {errors} ERROR OCCURRED lines", file=sys.stderr)
@@ -289,7 +431,7 @@ def cmd_parse(a):
                     r,
                     tile=pin,
                     **facts,
-                    run_group=a.run_group or os.path.splitext(os.path.basename(log))[0],
+                    run_group=group,
                 )
             )
             kept += 1
@@ -313,6 +455,16 @@ def main():
     )
     g.add_argument("--random", type=int, help="this many random legal shapes")
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument(
+        "--dtypes", nargs="+", choices=C.DTYPES, help="--random: only these types"
+    )
+    for name in "mnk":
+        p.add_argument(
+            f"--{name}",
+            type=parse_spec,
+            metavar="SPEC",
+            help=f"--random: {name.upper()} from a comma list of values and LO-HI ranges",
+        )
     p.add_argument("--out", required=True)
     p.add_argument(
         "--solver-tool",
@@ -323,11 +475,23 @@ def main():
     p.add_argument(
         "--config", nargs="+", required=True, help="the config of each log, same order"
     )
-    p.add_argument("--run-group", help="default: the log's file name")
+    p.add_argument(
+        "--run-group",
+        nargs="+",
+        metavar="NAME",
+        help="the run group of each log, one NAME per --log in order (a repeated NAME puts "
+        "logs in one group); default: each log's file name",
+    )
     p.add_argument("--out", required=True)
     a = ap.parse_args()
+    if a.cmd == "configs" and not a.random and any((a.dtypes, a.m, a.n, a.k)):
+        ap.error(
+            "--dtypes, --m, --n and --k focus --random; --shapes takes the shapes as given"
+        )
     if a.cmd == "parse" and len(a.log) != len(a.config):
         sys.exit("one --config per --log")
+    if a.cmd == "parse":
+        a.run_group = run_groups(a.log, a.run_group)
     {"configs": cmd_configs, "parse": cmd_parse}[a.cmd](a)
 
 

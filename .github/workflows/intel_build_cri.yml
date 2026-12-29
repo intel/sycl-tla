@@ -17,7 +17,10 @@ concurrency:
 jobs:
   build-cri:
     name: Build 00_bmg_gemm for CRI (intel_gpu_cri, compile only)
-    runs-on: bmg
+    # Compile-only, so no GPU is needed. Run on a GitHub-hosted runner to keep the single
+    # self-hosted BMG runner free for jobs that execute on the GPU. Pinned to 26.04 to match the
+    # BMG runner's OS, so the intel-graphics PPA installs the same ocloc build.
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     permissions:
       contents: read
@@ -27,10 +30,8 @@ jobs:
         uses: actions/checkout@a5ac7e51b41094c92402da3b24376905380afc29 # v4.1.6
 
       # Same installation as the BMG job in intel_test_reusable.yml; this workflow only builds.
-      # Driver installation is skipped for now: the BMG runner already has the drivers and ocloc.
-      # To enable it later, remove the `if: false` line below.
+      # Needed on the hosted runner for ocloc (AOT device code generation for intel_gpu_cri).
       - name: Install Intel graphics drivers
-        if: false
         uses: ./.github/actions/install-intel-graphics
         with:
           GPU: BMG

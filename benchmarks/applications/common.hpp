@@ -203,11 +203,11 @@ struct BenchmarkOptions {
 // otherwise fall back to the ITERATIONS macro. Keeps apps whose options lack the
 // field compiling unchanged.
 template <typename T>
-static auto bench_iterations(T const &o, int) -> decltype(o.iterations) {
+inline auto bench_iterations(T const &o, int) -> decltype(o.iterations) {
   return o.iterations;
 }
 template <typename T>
-static int bench_iterations(T const &, long) { return ITERATIONS; }
+inline int bench_iterations(T const &, long) { return ITERATIONS; }
 
 template <typename BenchOptions>
 auto benchmark_main(int argc, const char **argv) -> int {

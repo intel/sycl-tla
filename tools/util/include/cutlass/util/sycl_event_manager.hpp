@@ -153,6 +153,38 @@ public:
     return time_event * 1e-6f;
   }
 
+  float getEventSpanTimeMs(SyclEvent const& begin, SyclEvent const& end) const {
+    if (begin.getIndex() < 0 || begin.getIndex() >= end.getIndex() ||
+        static_cast<size_t>(end.getIndex()) > events.size()) {
+      throw std::runtime_error("Index out of bounds");
+    }
+
+    double time_span = 0.0;
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+    uint64_t min_start = events[begin.getIndex()].template get_profiling_info<
+            sycl::info::event_profiling::command_start>();
+    uint64_t max_end = events[begin.getIndex()].template get_profiling_info<
+            sycl::info::event_profiling::command_end>();
+    for (int i = begin.getIndex() + 1; i < end.getIndex(); ++i) {
+      uint64_t const start_time = events[i].template get_profiling_info<
+              sycl::info::event_profiling::command_start>();
+      uint64_t const end_time = events[i].template get_profiling_info<
+              sycl::info::event_profiling::command_end>();
+      if (start_time < min_start) {
+        min_start = start_time;
+      }
+      if (end_time > max_end) {
+        max_end = end_time;
+      }
+    }
+    time_span = (max_end >= min_start) ? static_cast<double>(max_end - min_start) : 0.0;
+#else
+    CUTLASS_ASSERT(false && "Profiling information can not be collected. "
+                            "Use CUTLASS_SYCL_PROFILING_ENABLED.");
+#endif
+    return static_cast<float>(time_span * 1e-6);
+  }
+
   void wait(SyclEvent const& begin, SyclEvent const& end) {
     if (begin.getIndex() < 0 || begin.getIndex() > end.getIndex() || end.getIndex() > events.size()) {
       throw std::runtime_error("Index out of bounds");

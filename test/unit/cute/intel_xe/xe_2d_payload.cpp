@@ -55,6 +55,10 @@ using namespace cutlass;
 using namespace compat::experimental;
 using namespace cute::intel;
 
+// Kernel names need external linkage: g++ as host compiler rejects them in an anonymous namespace.
+template <class... Ts>
+class Block2DKernelName;
+
 namespace {
 
 constexpr int kSg = 16;
@@ -77,9 +81,6 @@ struct AlignedBuffer {
   cutlass::host_vector<T> host;
   cutlass::device_vector<T> dev;
 };
-
-template <class... Ts>
-class Block2DKernelName;
 
 auto one_subgroup() {
   return launch_policy{compat::dim3(1), compat::dim3(kSg),

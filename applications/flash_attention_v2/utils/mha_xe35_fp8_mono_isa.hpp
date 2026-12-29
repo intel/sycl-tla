@@ -77,6 +77,7 @@
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
+#include <cute/tensor.hpp>
 #include <cute/util/xe_2d_payload.hpp>
 #include "utils/mha_xe35_mono_common.hpp"
 #include "utils/mha_xe35_zebin_patch.hpp"
@@ -86,61 +87,32 @@
 
 namespace MHA_NAMESPACE::device {
 
-struct Xe35Fp8MonoParams {
-  uint8_t const* q;
-  uint8_t const* k;
-  uint8_t const* v;
-  uint16_t* o;
-  float const* descale_q;
-  float const* descale_k;
-  float const* descale_v;
-  int const* page_table;
-  int batch;
-  int num_heads_q;
-  int num_heads_kv;
-  int seq_len_qo;
-  int seq_len_kv_total;
-  int seq_len_kv_cache;
-  int kv_rows_surface;
-  int pitch_q;
-  int pitch_k;
-  int pitch_v;
-  int pitch_o_bytes;
-  int64_t stride_q_head;
-  int64_t stride_q_batch;
-  int64_t stride_k_head;
-  int64_t stride_k_batch;
-  int64_t stride_v_head;
-  int64_t stride_v_batch;
-  int64_t stride_o_head;
-  int64_t stride_o_batch;
-  int page_size;
-  int max_pages_per_seq;
-  float softmax_scale_log2;
-  int is_causal;
-};
-
 // Xe35 FP8 vISA composition (32 queries x 64 keys, head dimension 128).
 // DESC and LBL distinguish the two subgroup counts. KV selects page addressing;
 // EXP selects the probability producer. Neither policy changes the C++ kernel ABI.
 
-// BIG is a 487-GRF arena (64 bytes/GRF). Alias offsets count bytes, not GRFs.
-// The two O halves stay live across tiles. QH/QS are load/DPAS views of the same resident Q.
-// String fields carry the original vISA column padding.
+// BIG is a 165-GRF shared scratch arena (S/P/H/VS/RBUF/STG), while O0_F (128 GRFs),
+// O1_F (128 GRFs), Q0_BUF (32 GRFs), and Q1_BUF (32 GRFs) are independent non-overlapping
+// allocations (485 GRFs total). Splitting them lets vISA pack around any caller/payload
+// registers without requiring a single 487-GRF contiguous hole.
 #define CUTLASS_FP8_LAYOUT_REG(N,T,E,ATTR) ".decl " N " v_type=G type=" T " num_elts=" E " " ATTR "\n"
 #define CUTLASS_FP8_LAYOUT_ALIAS(N,T,E,BASE,B) CUTLASS_FP8_LAYOUT_REG(N,T,E,"alias=<" #BASE "," #B ">")
 #define CUTLASS_FP8_LAYOUT_BIG(N,T,E,B) CUTLASS_FP8_LAYOUT_ALIAS(N,T,E,BIG,B)
 #define CUTLASS_FP8_LAYOUT_PRED(N,E) ".decl " N " v_type=P  num_elts=" #E "\n"
+#define CUTLASS_FP8_LAYOUT_FOUR_BASE(N,PAD,T,E,BASE,I,J,K,L,A,B,C,D) \
+    CUTLASS_FP8_LAYOUT_ALIAS(N #I PAD,T,E,BASE,A) CUTLASS_FP8_LAYOUT_ALIAS(N #J PAD,T,E,BASE,B) \
+    CUTLASS_FP8_LAYOUT_ALIAS(N #K PAD,T,E,BASE,C) CUTLASS_FP8_LAYOUT_ALIAS(N #L PAD,T,E,BASE,D)
 #define CUTLASS_FP8_LAYOUT_FOUR(N,PAD,T,E,I,J,K,L,A,B,C,D) \
-    CUTLASS_FP8_LAYOUT_BIG(N #I PAD,T,E,A) CUTLASS_FP8_LAYOUT_BIG(N #J PAD,T,E,B) \
-    CUTLASS_FP8_LAYOUT_BIG(N #K PAD,T,E,C) CUTLASS_FP8_LAYOUT_BIG(N #L PAD,T,E,D)
+    CUTLASS_FP8_LAYOUT_FOUR_BASE(N,PAD,T,E,BIG,I,J,K,L,A,B,C,D)
 #define CUTLASS_FP8_LAYOUT_F128(N,...) CUTLASS_FP8_LAYOUT_FOUR(N,"","F","128",__VA_ARGS__)
+#define CUTLASS_FP8_LAYOUT_F128_BASE(N,BASE,...) CUTLASS_FP8_LAYOUT_FOUR_BASE(N,"","F","128",BASE,__VA_ARGS__)
 // The four A temporaries borrow RBUF (A00) or spent score slots (A01/A10/A11A/B)
 // while converting scores. Later K/V loads and the P pack reclaim those slots.
 #define CUTLASS_FP8_LAYOUT_A(N,PAD,...) CUTLASS_FP8_LAYOUT_FOUR(N,PAD,"F","32",0,1,2,3,__VA_ARGS__)
-#define CUTLASS_FP8_LAYOUT_Q(N,A,B,C,D) \
-    CUTLASS_FP8_LAYOUT_BIG(N "H0","UD","256",A) CUTLASS_FP8_LAYOUT_BIG(N "H1","UD","256",C) \
-    CUTLASS_FP8_LAYOUT_FOUR(N "S","","UD","128",0,1,2,3,A,B,C,D)
+#define CUTLASS_FP8_LAYOUT_Q(N) \
+    CUTLASS_FP8_LAYOUT_REG(#N "_BUF","UD","512","align=wordx32") \
+    CUTLASS_FP8_LAYOUT_ALIAS(#N "H0","UD","256",N##_BUF,0) CUTLASS_FP8_LAYOUT_ALIAS(#N "H1","UD","256",N##_BUF,1024) \
+    CUTLASS_FP8_LAYOUT_FOUR_BASE(#N "S","","UD","128",N##_BUF,0,1,2,3,0,512,1024,1536)
 // Once their QK scores are consumed, S registers become probability pack/SLM/PV views.
 // ST is the SLM store view; C is the reload view and S slices are DPAS sources.
 #define CUTLASS_FP8_LAYOUT_P(N,A,B,C,D,E,F,G,H) \
@@ -165,42 +137,41 @@ struct Xe35Fp8MonoParams {
 #define CUTLASS_FP8_LAYOUT_H4(H,...) CUTLASS_FP8_LAYOUT_FOUR("H" #H "_","","HF","64",__VA_ARGS__)
 #define CUTLASS_FP8_LAYOUT_H_FAST()
 #define CUTLASS_FP8_LAYOUT_H_NATIVE() \
-    CUTLASS_FP8_LAYOUT_H4(0, 0, 1, 2, 3, 20608,20736,20864,20992) \
-    CUTLASS_FP8_LAYOUT_H4(0, 4, 5, 6, 7, 21120,21248,21376,21504) \
-    CUTLASS_FP8_LAYOUT_H4(0, 8, 9,10,11, 21632,21760,21888,22016) \
-    CUTLASS_FP8_LAYOUT_H4(0,12,13,14,15, 22144,22272,22400,22528) \
-    CUTLASS_FP8_LAYOUT_H4(0,16,17,18,19, 22656,22784,22912,23040) \
-    CUTLASS_FP8_LAYOUT_H4(0,20,21,22,23, 23168,23296,23424,23552) \
-    CUTLASS_FP8_LAYOUT_H4(0,24,25,26,27, 23680,23808,23936,24064) \
-    CUTLASS_FP8_LAYOUT_H4(0,28,29,30,31, 24192,24320,24448,24576) \
-    CUTLASS_FP8_LAYOUT_H4(1, 0, 1, 2, 3, 24832,24960,25088,25216) \
-    CUTLASS_FP8_LAYOUT_H4(1, 4, 5, 6, 7, 25344,25472,25600,25728) \
-    CUTLASS_FP8_LAYOUT_H4(1, 8, 9,10,11, 25856,25984,26112,26240) \
-    CUTLASS_FP8_LAYOUT_H4(1,12,13,14,15, 26368,26496,26624,26752) \
-    CUTLASS_FP8_LAYOUT_H4(1,16,17,18,19, 26880,27008,27136,27264) \
-    CUTLASS_FP8_LAYOUT_H4(1,20,21,22,23, 27392,27520,27648,27776) \
-    CUTLASS_FP8_LAYOUT_H4(1,24,25,26,27, 27904,28032,28160,28288) \
-    CUTLASS_FP8_LAYOUT_H4(1,28,29,30,31, 28416,28544,28672,28800) \
-    CUTLASS_FP8_LAYOUT_BIG("P0_H ","HF8","1024",20608) CUTLASS_FP8_LAYOUT_BIG("P1_H ","HF8","1024",21632)
+    CUTLASS_FP8_LAYOUT_H4(0, 0, 1, 2, 3,    0,  128,  256,  384) \
+    CUTLASS_FP8_LAYOUT_H4(0, 4, 5, 6, 7,  512,  640,  768,  896) \
+    CUTLASS_FP8_LAYOUT_H4(0, 8, 9,10,11, 1024, 1152, 1280, 1408) \
+    CUTLASS_FP8_LAYOUT_H4(0,12,13,14,15, 1536, 1664, 1792, 1920) \
+    CUTLASS_FP8_LAYOUT_H4(0,16,17,18,19, 2048, 2176, 2304, 2432) \
+    CUTLASS_FP8_LAYOUT_H4(0,20,21,22,23, 2560, 2688, 2816, 2944) \
+    CUTLASS_FP8_LAYOUT_H4(0,24,25,26,27, 3072, 3200, 3328, 3456) \
+    CUTLASS_FP8_LAYOUT_H4(0,28,29,30,31, 3584, 3712, 3840, 3968) \
+    CUTLASS_FP8_LAYOUT_H4(1, 0, 1, 2, 3, 4224, 4352, 4480, 4608) \
+    CUTLASS_FP8_LAYOUT_H4(1, 4, 5, 6, 7, 4736, 4864, 4992, 5120) \
+    CUTLASS_FP8_LAYOUT_H4(1, 8, 9,10,11, 5248, 5376, 5504, 5632) \
+    CUTLASS_FP8_LAYOUT_H4(1,12,13,14,15, 5760, 5888, 6016, 6144) \
+    CUTLASS_FP8_LAYOUT_H4(1,16,17,18,19, 6272, 6400, 6528, 6656) \
+    CUTLASS_FP8_LAYOUT_H4(1,20,21,22,23, 6784, 6912, 7040, 7168) \
+    CUTLASS_FP8_LAYOUT_H4(1,24,25,26,27, 7296, 7424, 7552, 7680) \
+    CUTLASS_FP8_LAYOUT_H4(1,28,29,30,31, 7808, 7936, 8064, 8192) \
+    CUTLASS_FP8_LAYOUT_BIG("P0_H ","HF8","1024",0) CUTLASS_FP8_LAYOUT_BIG("P1_H ","HF8","1024",1024)
 // FAST borrows the end of P1 before packing it; NATIVE reuses half 0's max scratch in RBUF.
 #define CUTLASS_FP8_LAYOUT_MAX(H,A,B) CUTLASS_FP8_LAYOUT_BIG("RM_SC" #H,"F","16",A) CUTLASS_FP8_LAYOUT_BIG("V_MN" #H " ","F","16",B)
-#define CUTLASS_FP8_LAYOUT_MAX1_FAST()   CUTLASS_FP8_LAYOUT_MAX(1,22528,22592)
-#define CUTLASS_FP8_LAYOUT_MAX1_NATIVE() CUTLASS_FP8_LAYOUT_MAX(1,30144,30208)
+#define CUTLASS_FP8_LAYOUT_MAX1_FAST()   CUTLASS_FP8_LAYOUT_MAX(1,1920,1984)
+#define CUTLASS_FP8_LAYOUT_MAX1_NATIVE() CUTLASS_FP8_LAYOUT_MAX(1,9536,9600)
 
-// R_DP0/1 hold denominator partials in consumed score slots; R_DP0B/1B fit in the
-// one-GRF gaps before and after the resident Q tile without touching Q or O.
+// R_DP0/1 hold the second-half denominator partials in consumed score slots; first halves
+// accumulate directly into R_DEN0/1 after rescale.
 #define CUTLASS_FP8_LAYOUT_STATE(KV) \
-    CUTLASS_FP8_LAYOUT_REG("BIG   ","UD","7792","align=wordx32") \
+    CUTLASS_FP8_LAYOUT_REG("BIG   ","UD","2640","align=wordx32") \
     CUTLASS_FP8_LAYOUT_ALIAS("V_SA  ","UD","32 ",%5,0) CUTLASS_FP8_LAYOUT_ALIAS("V_LA  ","UD","16 ",%6,0) \
     CUTLASS_FP8_LAYOUT_ALIAS("HOT   ","UD","16 ",%7,0) CUTLASS_FP8_LAYOUT_ALIAS("HOT_D ","D ","16 ",%7,0) \
     CUTLASS_FP8_LAYOUT_ALIAS("HOT_F ","F ","16 ",%7,0) CUTLASS_FP8_LAYOUT_ALIAS("HOT_Q ","UQ","8  ",%7,0) \
     CUTLASS_FP8_LAYOUT_PT_##KV() \
     CUTLASS_FP8_LAYOUT_REG("V_M0  ","F ","16 ","align=GRF") CUTLASS_FP8_LAYOUT_REG("V_M1  ","F ","16 ","align=GRF") \
     CUTLASS_FP8_LAYOUT_REG("R_DEN0","F ","16 ","align=GRF") CUTLASS_FP8_LAYOUT_REG("R_DEN1","F ","16 ","align=GRF") \
-    CUTLASS_FP8_LAYOUT_BIG("R_DP0 ","F ","16 ",22656) CUTLASS_FP8_LAYOUT_BIG("R_DP1 ","F ","16 ",26816) \
+    CUTLASS_FP8_LAYOUT_BIG("R_DP0 ","F ","16 ",2048) CUTLASS_FP8_LAYOUT_BIG("R_DP1 ","F ","16 ",6208) \
     CUTLASS_FP8_LAYOUT_REG("R_ONES","UD","16 ","align=GRF") \
-    CUTLASS_FP8_LAYOUT_BIG("R_DP0B","F ","16 ",16384) CUTLASS_FP8_LAYOUT_BIG("R_DP1B","F ","16 ",20544) \
-    CUTLASS_FP8_LAYOUT_BIG("V_BV  ","F ","32 ",28992) CUTLASS_FP8_LAYOUT_REG("VTA   ","F ","32 ","align=wordx32") \
+    CUTLASS_FP8_LAYOUT_BIG("V_BV  ","F ","32 ",8384) CUTLASS_FP8_LAYOUT_REG("VTA   ","F ","32 ","align=wordx32") \
     CUTLASS_FP8_LAYOUT_ALIAS("VTA_Q ","UQ","16 ",VTA,0) CUTLASS_FP8_LAYOUT_ALIAS("VTA_D ","D ","32 ",VTA,0) \
     CUTLASS_FP8_LAYOUT_REG("VTB   ","F ","32 ","align=wordx32") CUTLASS_FP8_LAYOUT_REG("VT0   ","F ","16 ","align=GRF") \
     CUTLASS_FP8_LAYOUT_ALIAS("VT0_D ","D ","16 ",VT0,0) CUTLASS_FP8_LAYOUT_ALIAS("VT0_UD","UD","16 ",VT0,0) \
@@ -208,39 +179,40 @@ struct Xe35Fp8MonoParams {
     CUTLASS_FP8_LAYOUT_PRED("P_NEXT",1) CUTLASS_FP8_LAYOUT_PRED("P_EXIT",1) CUTLASS_FP8_LAYOUT_PRED("P_RS  ",16) \
     CUTLASS_FP8_LAYOUT_PRED("P_ZERO",16) CUTLASS_FP8_LAYOUT_PRED("P_LP  ",1) CUTLASS_FP8_LAYOUT_PRED("TPM   ",16)
 #define CUTLASS_FP8_LAYOUT_OQS() \
-    CUTLASS_FP8_LAYOUT_BIG("O0_F","F","2048",0) CUTLASS_FP8_LAYOUT_BIG("O1_F","F","2048",8192) \
-    CUTLASS_FP8_LAYOUT_F128("O0_", 0, 1, 2, 3,     0,  512, 1024, 1536) \
-    CUTLASS_FP8_LAYOUT_F128("O0_", 4, 5, 6, 7,  2048, 2560, 3072, 3584) \
-    CUTLASS_FP8_LAYOUT_F128("O0_", 8, 9,10,11,  4096, 4608, 5120, 5632) \
-    CUTLASS_FP8_LAYOUT_F128("O0_",12,13,14,15,  6144, 6656, 7168, 7680) \
-    CUTLASS_FP8_LAYOUT_F128("O1_", 0, 1, 2, 3,  8192, 8704, 9216, 9728) \
-    CUTLASS_FP8_LAYOUT_F128("O1_", 4, 5, 6, 7, 10240,10752,11264,11776) \
-    CUTLASS_FP8_LAYOUT_F128("O1_", 8, 9,10,11, 12288,12800,13312,13824) \
-    CUTLASS_FP8_LAYOUT_F128("O1_",12,13,14,15, 14336,14848,15360,15872) \
-    CUTLASS_FP8_LAYOUT_Q("Q0",16448,16960,17472,17984) CUTLASS_FP8_LAYOUT_Q("Q1",18496,19008,19520,20032) \
-    CUTLASS_FP8_LAYOUT_BIG("S0_F","F","1024",20608) CUTLASS_FP8_LAYOUT_BIG("S1_F","F","1024",24832) \
-    CUTLASS_FP8_LAYOUT_F128("S0_0_",0,1,2,3, 20608,21120,21632,22144) \
-    CUTLASS_FP8_LAYOUT_F128("S0_1_",0,1,2,3, 22656,23168,23680,24192) \
-    CUTLASS_FP8_LAYOUT_F128("S1_0_",0,1,2,3, 24832,25344,25856,26368) \
-    CUTLASS_FP8_LAYOUT_F128("S1_1_",0,1,2,3, 26880,27392,27904,28416)
+    CUTLASS_FP8_LAYOUT_REG("O0_F","F","2048","align=wordx32") CUTLASS_FP8_LAYOUT_REG("O1_F","F","2048","align=wordx32") \
+    CUTLASS_FP8_LAYOUT_F128_BASE("O0_",O0_F, 0, 1, 2, 3,    0,  512, 1024, 1536) \
+    CUTLASS_FP8_LAYOUT_F128_BASE("O0_",O0_F, 4, 5, 6, 7, 2048, 2560, 3072, 3584) \
+    CUTLASS_FP8_LAYOUT_F128_BASE("O0_",O0_F, 8, 9,10,11, 4096, 4608, 5120, 5632) \
+    CUTLASS_FP8_LAYOUT_F128_BASE("O0_",O0_F,12,13,14,15, 6144, 6656, 7168, 7680) \
+    CUTLASS_FP8_LAYOUT_F128_BASE("O1_",O1_F, 0, 1, 2, 3,    0,  512, 1024, 1536) \
+    CUTLASS_FP8_LAYOUT_F128_BASE("O1_",O1_F, 4, 5, 6, 7, 2048, 2560, 3072, 3584) \
+    CUTLASS_FP8_LAYOUT_F128_BASE("O1_",O1_F, 8, 9,10,11, 4096, 4608, 5120, 5632) \
+    CUTLASS_FP8_LAYOUT_F128_BASE("O1_",O1_F,12,13,14,15, 6144, 6656, 7168, 7680) \
+    CUTLASS_FP8_LAYOUT_Q(Q0) CUTLASS_FP8_LAYOUT_Q(Q1) \
+    CUTLASS_FP8_LAYOUT_BIG("S0_F","F","1024",0) CUTLASS_FP8_LAYOUT_BIG("S1_F","F","1024",4224) \
+    CUTLASS_FP8_LAYOUT_F128("S0_0_",0,1,2,3,    0,  512, 1024, 1536) \
+    CUTLASS_FP8_LAYOUT_F128("S0_1_",0,1,2,3, 2048, 2560, 3072, 3584) \
+    CUTLASS_FP8_LAYOUT_F128("S1_0_",0,1,2,3, 4224, 4736, 5248, 5760) \
+    CUTLASS_FP8_LAYOUT_F128("S1_1_",0,1,2,3, 6272, 6784, 7296, 7808)
 #define CUTLASS_FP8_DECLARE(KV,EXP) \
     CUTLASS_FP8_LAYOUT_STATE(KV) CUTLASS_FP8_LAYOUT_OQS() CUTLASS_FP8_LAYOUT_H_##EXP() \
-    CUTLASS_FP8_LAYOUT_P("P0",20608,20736,20864,20992,21120,21248,21376,21504) \
-    CUTLASS_FP8_LAYOUT_P("P1",21632,21760,21888,22016,22144,22272,22400,22528) \
-    CUTLASS_FP8_LAYOUT_KVBUF("VS0", 22720,22976,23232,23488,23744,24000,24256,24512) \
-    CUTLASS_FP8_LAYOUT_KVBUF("VS1", 24768,25024,25280,25536,25792,26048,26304,26560) \
-    CUTLASS_FP8_LAYOUT_KVBUF("VS2", 27072,27328,27584,27840,28096,28352,28608,28864) \
-    CUTLASS_FP8_LAYOUT_KVBUF("RBUF",29120,29376,29632,29888,30144,30400,30656,30912) \
-    CUTLASS_FP8_LAYOUT_A("A00_"," ",29120,29248,29376,29504) \
-    CUTLASS_FP8_LAYOUT_A("A01_"," ",21632,21760,21888,22016) \
-    CUTLASS_FP8_LAYOUT_A("A10_"," ",22144,22272,22400,22528) \
-    CUTLASS_FP8_LAYOUT_A("A11A_","",24832,24960,25088,25216) \
-    CUTLASS_FP8_LAYOUT_A("A11B_","",26880,27008,27136,27264) \
-    CUTLASS_FP8_LAYOUT_MAX(0,30144,30208) CUTLASS_FP8_LAYOUT_MAX1_##EXP() \
-    CUTLASS_FP8_LAYOUT_STAGE(0,20608) CUTLASS_FP8_LAYOUT_STAGE(1,21120) CUTLASS_FP8_LAYOUT_STAGE(2,21632) CUTLASS_FP8_LAYOUT_STAGE(3,22144) \
-    CUTLASS_FP8_LAYOUT_STAGE(4,22656) CUTLASS_FP8_LAYOUT_STAGE(5,23168) CUTLASS_FP8_LAYOUT_STAGE(6,23680) CUTLASS_FP8_LAYOUT_STAGE(7,24192) \
+    CUTLASS_FP8_LAYOUT_P("P0",   0,  128,  256,  384,  512,  640,  768,  896) \
+    CUTLASS_FP8_LAYOUT_P("P1",1024, 1152, 1280, 1408, 1536, 1664, 1792, 1920) \
+    CUTLASS_FP8_LAYOUT_KVBUF("VS0", 2112, 2368, 2624, 2880, 3136, 3392, 3648, 3904) \
+    CUTLASS_FP8_LAYOUT_KVBUF("VS1", 4160, 4416, 4672, 4928, 5184, 5440, 5696, 5952) \
+    CUTLASS_FP8_LAYOUT_KVBUF("VS2", 6464, 6720, 6976, 7232, 7488, 7744, 8000, 8256) \
+    CUTLASS_FP8_LAYOUT_KVBUF("RBUF",8512, 8768, 9024, 9280, 9536, 9792,10048,10304) \
+    CUTLASS_FP8_LAYOUT_A("A00_"," ",8512, 8640, 8768, 8896) \
+    CUTLASS_FP8_LAYOUT_A("A01_"," ",1024, 1152, 1280, 1408) \
+    CUTLASS_FP8_LAYOUT_A("A10_"," ",1536, 1664, 1792, 1920) \
+    CUTLASS_FP8_LAYOUT_A("A11A_","",4224, 4352, 4480, 4608) \
+    CUTLASS_FP8_LAYOUT_A("A11B_","",6272, 6400, 6528, 6656) \
+    CUTLASS_FP8_LAYOUT_MAX(0,9536,9600) CUTLASS_FP8_LAYOUT_MAX1_##EXP() \
+    CUTLASS_FP8_LAYOUT_STAGE(0,0) CUTLASS_FP8_LAYOUT_STAGE(1,512) CUTLASS_FP8_LAYOUT_STAGE(2,1024) CUTLASS_FP8_LAYOUT_STAGE(3,1536) \
+    CUTLASS_FP8_LAYOUT_STAGE(4,2048) CUTLASS_FP8_LAYOUT_STAGE(5,2560) CUTLASS_FP8_LAYOUT_STAGE(6,3072) CUTLASS_FP8_LAYOUT_STAGE(7,3584) \
     CUTLASS_FP8_LAYOUT_ALIAS("PLK_Q ","UQ","8 ",%0,0) CUTLASS_FP8_LAYOUT_ALIAS("PLK_UD","UD","16",%0,0) \
-    CUTLASS_FP8_LAYOUT_ALIAS("PLK_Y ","D ","1 ",%0,24) CUTLASS_FP8_LAYOUT_ALIAS("PLV_Y ","D ","1 ",%1,24) \
+    CUTLASS_FP8_LAYOUT_ALIAS("PLK_Y ","D ","1 ",%0,24) CUTLASS_FP8_LAYOUT_ALIAS("PLV_H ","D ","1 ",%1,12) \
+    CUTLASS_FP8_LAYOUT_ALIAS("PLV_Y ","D ","1 ",%1,24) \
     CUTLASS_FP8_LAYOUT_ALIAS("PFK_Y ","D ","1 ",%2,24) CUTLASS_FP8_LAYOUT_ALIAS("PFV_Y ","D ","1 ",%3,24)
 
 // Rowmax uses two SIMD32 chains. The hot loop already has the low half in VT0;
@@ -317,8 +289,8 @@ struct Xe35Fp8MonoParams {
 #define CUTLASS_FP8_SM_STORE_1L CUTLASS_FP8_SM_STORE(1,0,1024) CUTLASS_FP8_SM_STORE(1,2,1152)  CUTLASS_FP8_SM_STORE(1,4,1280)  CUTLASS_FP8_SM_STORE(1,6,1408)
 #define CUTLASS_FP8_SM_STORE_1H CUTLASS_FP8_SM_STORE(1,8,1536) CUTLASS_FP8_SM_STORE(1,10,1664) CUTLASS_FP8_SM_STORE(1,12,1792) CUTLASS_FP8_SM_STORE(1,14,1920)
 #define CUTLASS_FP8_SM_ROWSUM(q) \
-  "dpas.hf8.hf8.8.1 (M1, 16) R_DP" #q ".0  %%null.0 P" #q "_C0.0 R_ONES(0,0)\n" \
-  "dpas.hf8.hf8.8.1 (M1, 16) R_DP" #q "B.0 %%null.0 P" #q "_C1.0 R_ONES(0,0)\n"
+  "dpas.hf8.hf8.8.1 (M1, 16) R_DEN" #q ".0 R_DEN" #q ".0 P" #q "_C0.0 R_ONES(0,0)\n" \
+  "dpas.hf8.hf8.8.1 (M1, 16) R_DP" #q ".0  %%null.0 P" #q "_C1.0 R_ONES(0,0)\n"
 #define CUTLASS_FP8_SM_LOAD_P0 \
   "lsc_load.slm (M1_NM, 16) P0_C0:d32x8 flat[V_LA+0]:a32\n" \
   "lsc_load.slm (M1_NM, 16) P0_C1:d32x8 flat[V_LA+512]:a32\n"
@@ -562,21 +534,26 @@ struct Xe35Fp8MonoParams {
     "mov (M1_NM, 1) PFK_Y(0,0)<1> VT0_D(0,0)<0;1,0>\n" \
     "mov (M1_NM, 1) PFV_Y(0,0)<1> VT0_D(0,0)<0;1,0>\n"
 #define CUTLASS_FP8_ADVANCE_Y(Y) "add (M1_NM, 1) " #Y "(0,0)<1> " #Y "(0,0)<0;1,0> 64:d\n"
-#define CUTLASS_FP8_PREFETCH_KV(DESC) \
+#define CUTLASS_FP8_PREFETCH_KV_1(DESC) \
     "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[%2+(0,0)]\n" \
     "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[%3+(0,0)]\n"
-#define CUTLASS_FP8_PREFETCH_CONTIG(DESC) CUTLASS_FP8_PREFETCH_KV(DESC) CUTLASS_FP8_ADVANCE_Y(PFK_Y) CUTLASS_FP8_ADVANCE_Y(PFV_Y)
-#define CUTLASS_FP8_PREFETCH_PRIME_CONTIG(DESC, LBL, TILE) CUTLASS_FP8_PREFETCH_CONTIG(DESC)
-#define CUTLASS_FP8_PREFETCH_PRIME_PAGED(DESC, LBL, TILE) \
+#define CUTLASS_FP8_PREFETCH_KV_2(DESC) \
+    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[%2+(0,0)]\n" \
+    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[%2+(64,0)]\n" \
+    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[%3+(0,0)]\n" \
+    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[%3+(64,0)]\n"
+#define CUTLASS_FP8_PREFETCH_CONTIG(DESC, PF_N) CUTLASS_FP8_PREFETCH_KV_##PF_N(DESC) CUTLASS_FP8_ADVANCE_Y(PFK_Y) CUTLASS_FP8_ADVANCE_Y(PFV_Y)
+#define CUTLASS_FP8_PREFETCH_PRIME_CONTIG(DESC, PF_N, LBL, TILE) CUTLASS_FP8_PREFETCH_CONTIG(DESC, PF_N)
+#define CUTLASS_FP8_PREFETCH_PRIME_PAGED(DESC, PF_N, LBL, TILE) \
     "mov (M1_NM, 1) VTA_D(0,2)<1> " #TILE ":d\n" \
-    CUTLASS_FP8_PAGE_BASE(LBL, TILE) CUTLASS_FP8_PAGE_OFFSET() CUTLASS_FP8_SET_PREFETCH_ROW() CUTLASS_FP8_PREFETCH_KV(DESC)
-#define CUTLASS_FP8_PREFETCH_NEXT_CONTIG(DESC, LBL) CUTLASS_FP8_PREFETCH_CONTIG(DESC)
-#define CUTLASS_FP8_PREFETCH_NEXT_PAGED(DESC, LBL) \
+    CUTLASS_FP8_PAGE_BASE(LBL, TILE) CUTLASS_FP8_PAGE_OFFSET() CUTLASS_FP8_SET_PREFETCH_ROW() CUTLASS_FP8_PREFETCH_KV_##PF_N(DESC)
+#define CUTLASS_FP8_PREFETCH_NEXT_CONTIG(DESC, PF_N, LBL) CUTLASS_FP8_PREFETCH_CONTIG(DESC, PF_N)
+#define CUTLASS_FP8_PREFETCH_NEXT_PAGED(DESC, PF_N, LBL) \
     "add (M1_NM, 1) VTA_D(0,2)<1> HOT_D(0,10)<0;1,0> 4:d\n" \
     CUTLASS_FP8_WITHIN_PAGE(LBL, L_PFS) CUTLASS_FP8_PAGE_BASE(LBL, 4) CUTLASS_FP8_SET_PREFETCH_ROW() \
     "jmp (M1_NM, 1) L_PFE" LBL "\n" \
     "L_PFS" LBL ":\n" CUTLASS_FP8_ADVANCE_Y(PFK_Y) CUTLASS_FP8_ADVANCE_Y(PFV_Y) \
-    "L_PFE" LBL ":\n" CUTLASS_FP8_PREFETCH_KV(DESC)
+    "L_PFE" LBL ":\n" CUTLASS_FP8_PREFETCH_KV_##PF_N(DESC)
 #define CUTLASS_FP8_NEXT_K_CONTIG(LBL) ""
 #define CUTLASS_FP8_NEXT_K_PAGED(LBL) \
     "(!P_NEXT) jmp (M1_NM, 1) L_PKN" LBL "\n" \
@@ -586,7 +563,11 @@ struct Xe35Fp8MonoParams {
 #define CUTLASS_FP8_TAIL_K_CONTIG(LBL) ""
 #define CUTLASS_FP8_TAIL_K_PAGED(LBL) \
     "add (M1_NM, 1) VTA_D(0,2)<1> HOT_D(0,0)<0;1,0> HOT_D(0,10)<0;1,0>\n" \
-    CUTLASS_FP8_PAGE_BASE(LBL, 6) CUTLASS_FP8_PAGE_OFFSET() CUTLASS_FP8_SET_KV_ROW()
+    CUTLASS_FP8_PAGE_BASE(LBL, 6) \
+    "cmp.eq (M1_NM, 1) P_LP VTA_D(0,3)<0;1,0> PT_D(0,5)<0;1,0>\n" \
+    "add (M1_NM, 1) VTA_D(0,4)<1> VT0_D(0,0)<0;1,0> PT_D(0,7)<0;1,0>\n" \
+    "(P_LP) sel (M1_NM, 1) PLV_H(0,0)<1> VTA_D(0,4)<0;1,0> PT_D(0,8)<0;1,0>\n" \
+    CUTLASS_FP8_PAGE_OFFSET() CUTLASS_FP8_SET_KV_ROW()
 
 // QK: two 16-query halves by four score stripes. The first K slice starts at null;
 // all later slices accumulate into that stripe. RBUF and VS0 trade K/V lifetimes.
@@ -663,8 +644,6 @@ struct Xe35Fp8MonoParams {
 #define CUTLASS_FP8_PV_GEMM(LOAD_P, ADVANCE_V, LOAD_K) \
     CUTLASS_FP8_PV_LOW(0, LOAD_P) ADVANCE_V CUTLASS_FP8_PV_LOW(1, "") LOAD_K \
     CUTLASS_FP8_PV_HIGH(0) CUTLASS_FP8_PV_HIGH(1) "fence_sw\n" \
-    "add (M1_NM, 16) R_DP0(0,0)<1> R_DP0(0,0)<1;1,0> R_DP0B(0,0)<1;1,0>\n" \
-    "add (M1_NM, 16) R_DP1(0,0)<1> R_DP1(0,0)<1;1,0> R_DP1B(0,0)<1;1,0>\n" \
     "add (M1_NM, 16) R_DEN0(0,0)<1> R_DEN0(0,0)<1;1,0> R_DP0(0,0)<1;1,0>\n" \
     "add (M1_NM, 16) R_DEN1(0,0)<1> R_DEN1(0,0)<1;1,0> R_DP1(0,0)<1;1,0>\n"
 #define CUTLASS_FP8_PV_LOAD_P0 "lsc_load.slm (M1_NM, 16) P1_C0:d32x8 flat[V_LA+1024]:a32\n"
@@ -674,7 +653,7 @@ struct Xe35Fp8MonoParams {
 
 // HOT_D[0,2] count full and masked tiles, [3] is the logical tail key, [10,11]
 // are the iteration and last full tile. Early rowmax fills the last QK load latency.
-#define CUTLASS_FP8_HOT_LOOP(KV, EXP, DESC, LBL) \
+#define CUTLASS_FP8_HOT_LOOP(KV, EXP, DESC, PF_N, LBL) \
     "cmp.le (M1_NM, 1) P_LP HOT_D(0,0)<0;1,0> 0:d\n" \
     "(P_LP) jmp (M1_NM, 1) L_AFTER_LOOP1" LBL "\n" \
     "mov (M1_NM, 1) HOT_D(0,10)<1> 0:d\n" \
@@ -685,7 +664,7 @@ struct Xe35Fp8MonoParams {
     "cmp.lt (M1_NM, 1) P_NEXT HOT_D(0,10)<0;1,0> HOT_D(0,11)<0;1,0>\n" \
     "cmp.ge (M1_NM, 1) P_EXIT HOT_D(0,10)<0;1,0> HOT_D(0,11)<0;1,0>\n" \
     CUTLASS_FP8_SOFTMAX_HOT(EXP, LBL) CUTLASS_FP8_BEFORE_PREFETCH_##EXP \
-    CUTLASS_FP8_PREFETCH_NEXT_##KV(DESC, LBL) \
+    CUTLASS_FP8_PREFETCH_NEXT_##KV(DESC, PF_N, LBL) \
     "fence_sw\n" CUTLASS_FP8_PV_LOAD_P0 "fence_sw\n" \
     CUTLASS_FP8_PV_GEMM("fence_sw\n" CUTLASS_FP8_PV_LOAD_P1 "fence_sw\n", \
                 "fence_sw\n" CUTLASS_FP8_ADVANCE_Y(PLV_Y) "fence_sw\n", \
@@ -713,17 +692,99 @@ struct Xe35Fp8MonoParams {
     "jmp (M1_NM, 1) L_EPILOG" LBL "\n" \
     CUTLASS_FP8_OUT_RS_BOTH("T", LBL, EXP, CUTLASS_FP8_INIT_TAIL_##EXP)
 
-#define CUTLASS_FMHA_XE35_FP8_MONO_VISA(KV, EXP, DESC, LBL) \
+#define CUTLASS_FMHA_XE35_FP8_MONO_VISA(KV, EXP, DESC, PF_N, LBL) \
     "{\n" CUTLASS_FP8_DECLARE(KV, EXP) CUTLASS_FP8_PROLOGUE() \
-    CUTLASS_FP8_PREFETCH_PRIME_##KV(DESC, LBL, 0) CUTLASS_FP8_PREFETCH_PRIME_##KV(DESC, LBL, 1) \
-    CUTLASS_FP8_PREFETCH_PRIME_##KV(DESC, LBL, 2) CUTLASS_FP8_PREFETCH_PRIME_##KV(DESC, LBL, 3) \
-    CUTLASS_FP8_HOT_LOOP(KV, EXP, DESC, LBL) \
+    CUTLASS_FP8_PREFETCH_PRIME_##KV(DESC, PF_N, LBL, 0) CUTLASS_FP8_PREFETCH_PRIME_##KV(DESC, PF_N, LBL, 1) \
+    CUTLASS_FP8_PREFETCH_PRIME_##KV(DESC, PF_N, LBL, 2) CUTLASS_FP8_PREFETCH_PRIME_##KV(DESC, PF_N, LBL, 3) \
+    CUTLASS_FP8_HOT_LOOP(KV, EXP, DESC, PF_N, LBL) \
     CUTLASS_FP8_TAIL_LOOP(KV, EXP, LBL) \
     "L_EPILOG" LBL ":\n" CUTLASS_FP8_EPILOGUE() "}\n"
 
+namespace detail {
+
+// Executes one 32Q x 128D subgroup tile of the Xe35 FP8 E4M3 monolithic vISA prefill body.
+// Operands %0..%7 are marked read-write (+rw) because the vISA mutates payload coordinates
+// and HOT scratch lanes; this keeps loop-carried callers (e.g. persistent PD-mixed kernels)
+// free from LICM reuse of mutated registers across tiles.
+template <int NumSGs, bool PagedKV, bool FastExp>
+inline __attribute__((always_inline)) void xe35_fp8_mono_run_tile(
+    Xe35Fp8MonoParams const& p,
+    Xe35MonoSubgroupWork const& w,
+    uint32_t slm_base_offset) {
+#if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
+  static_assert(NumSGs == 4 || NumSGs == 8 || NumSGs == 16 || NumSGs == 32,
+                "xe35_fp8_mono_run_tile supports NumSGs in {4, 8, 16, 32}");
+  using u32x2 = uint32_t __attribute__((ext_vector_type(2)));
+  auto const ptrs = xe35_mono_resolve_ptrs<128, PagedKV>(p, w);
+
+  float sc = p.softmax_scale_log2;
+  if (p.descale_q != nullptr) sc *= *p.descale_q;
+  if (p.descale_k != nullptr) sc *= *p.descale_k;
+  float const sv = (p.descale_v != nullptr) ? *p.descale_v : 1.0f;
+
+  uint32_t const slm_base = slm_base_offset + uint32_t(w.sg_id * 2048);
+  uint32_t const sa0 = slm_base + ((w.lane >> 1) << 2) + ((w.lane & 1) << 5);
+  u32x2 sa_pair = {sa0, sa0 + 64u};
+  uint32_t la = slm_base + ((w.lane >> 3) << 5) + ((w.lane & 7) << 6);
+
+  constexpr int pfH = 64 / (NumSGs / 2);
+  int const pf_col = (w.sg_id & 1) * 64;
+  int const pf_row = (w.sg_id >> 1) * pfH;
+
+  int init_kv_y = 0;
+  uint32_t pt_in = 0u;
+  if constexpr (PagedKV) {
+    auto const pk = xe35_mono_pack_paged_kv<6>(p, w, pf_row);
+    init_kv_y = pk.init_kv_y;
+    pt_in = pk.pt_in;
+  }
+
+  cute::intel::Block2D pl_k, pl_v, pl_pfk, pl_pfv, pl_q;
+  pl_k.init(ptrs.k, 128, ptrs.kv_rows_surf, p.pitch_k_bytes, 32, 32, 2);
+  pl_k.set_xy(0, init_kv_y);
+  pl_v.init(ptrs.v, 128, ptrs.kv_rows_surf, p.pitch_v_bytes, 16, 32, 4);
+  pl_v.set_xy(0, init_kv_y);
+  pl_pfk.init(ptrs.k, 128, ptrs.kv_rows_surf, p.pitch_k_bytes, 64, pfH, 1);
+  pl_pfk.set_xy(pf_col, init_kv_y + pf_row);
+  pl_pfv.init(ptrs.v, 128, ptrs.kv_rows_surf, p.pitch_v_bytes, 64, pfH, 1);
+  pl_pfv.set_xy(pf_col, init_kv_y + pf_row);
+  pl_q.init(ptrs.q, 128, w.seq_len_qo, p.pitch_q_bytes, 16, 16, 1);
+  pl_q.set_xy(0, w.q0);
+
+  uint32_t hot_in = xe35_mono_pack_hot<true>(w, p, ptrs.o, sc, sv);
+
+  // All SG counts use the same operand ABI; only paged KV binds %8 (the page table).
+#define CUTLASS_FP8_PT_ARG_CONTIG
+#define CUTLASS_FP8_PT_ARG_PAGED , "rw"(pt_in)
+#define CUTLASS_FP8_ASM(KV, EXP, DESC, LBL) \
+  asm volatile(CUTLASS_FMHA_XE35_FP8_MONO_VISA(KV, EXP, DESC, 1, LBL) \
+      :: "rw.u"(pl_k.payload), "rw.u"(pl_v.payload), "rw.u"(pl_pfk.payload), "rw.u"(pl_pfv.payload), \
+         "rw.u"(pl_q.payload), "rw"(sa_pair), "rw"(la), "rw"(hot_in) CUTLASS_FP8_PT_ARG_##KV \
+      : "memory")
+#define CUTLASS_FP8_SG_ALL(COND, KV, EXP, TAG) \
+  if constexpr (NumSGs == 4 && COND) { CUTLASS_FP8_ASM(KV, EXP, "d8.64x32nn", "_m4_" TAG); } \
+  else if constexpr (NumSGs == 8 && COND) { CUTLASS_FP8_ASM(KV, EXP, "d8.64x16nn", "_m8_" TAG); } \
+  else if constexpr (NumSGs == 16 && COND) { CUTLASS_FP8_ASM(KV, EXP, "d8.64x8nn", "_m16_" TAG); } \
+  else if constexpr (NumSGs == 32 && COND) { CUTLASS_FP8_ASM(KV, EXP, "d8.64x4nn", "_m32_" TAG); }
+  CUTLASS_FP8_SG_ALL(!PagedKV &&  FastExp, CONTIG, FAST,   "c_f")
+  else CUTLASS_FP8_SG_ALL(PagedKV &&  FastExp, PAGED, FAST,   "p_f")
+  else CUTLASS_FP8_SG_ALL(!PagedKV && !FastExp, CONTIG, NATIVE, "c_e")
+  else CUTLASS_FP8_SG_ALL(PagedKV && !FastExp, PAGED, NATIVE, "p_e")
+#undef CUTLASS_FP8_SG_ALL
+#undef CUTLASS_FP8_ASM
+#undef CUTLASS_FP8_PT_ARG_PAGED
+#undef CUTLASS_FP8_PT_ARG_CONTIG
+#else
+  (void)p; (void)w; (void)slm_base_offset;
+#endif
+}
+
+} // namespace detail
+
 template <int NumSGs, bool PagedKV, bool FastExp>
 struct Xe35Fp8MonoKernel {
-  static_assert(NumSGs == 16 || NumSGs == 32, "Xe35Fp8MonoKernel supports NumSGs == 16 or 32");
+  static_assert(NumSGs == 4 || NumSGs == 8 || NumSGs == 16 || NumSGs == 32,
+                "Xe35Fp8MonoKernel supports NumSGs in {4, 8, 16, 32}");
   Xe35Fp8MonoParams p;
   sycl::local_accessor<uint8_t, 1> slm;
 
@@ -735,73 +796,13 @@ struct Xe35Fp8MonoKernel {
 
   void operator()(sycl::nd_item<3> item) const {
 #if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
-    using u32x2 = uint32_t __attribute__((ext_vector_type(2)));
     auto const w = detail::xe35_mono_compute_work<NumSGs, 64>(item, p);
     if (!w.valid) {
       return;
     }
-
-    uint8_t const* Qh = p.q + int64_t(w.b) * p.stride_q_batch + int64_t(w.hq)  * p.stride_q_head;
-    uint8_t const* Kh = p.k + int64_t(w.b) * p.stride_k_batch + int64_t(w.hkv) * p.stride_k_head;
-    uint8_t const* Vh = p.v + int64_t(w.b) * p.stride_v_batch + int64_t(w.hkv) * p.stride_v_head;
-    uint16_t*      Oh = p.o + int64_t(w.b) * p.stride_o_batch + int64_t(w.hq)  * p.stride_o_head;
-
-    float sc = p.softmax_scale_log2;
-    if (p.descale_q != nullptr) sc *= *p.descale_q;
-    if (p.descale_k != nullptr) sc *= *p.descale_k;
-    float const sv = (p.descale_v != nullptr) ? *p.descale_v : 1.0f;
-
-    uint32_t const slm_base =
-        uint32_t(reinterpret_cast<uintptr_t>(slm.get_multi_ptr<sycl::access::decorated::no>().get()))
-        + uint32_t(w.sg_id * 2048);
-    uint32_t const sa0 = slm_base + ((w.lane >> 1) << 2) + ((w.lane & 1) << 5);
-    u32x2 const sa_pair = {sa0, sa0 + 64u};
-    uint32_t const la = slm_base + ((w.lane >> 3) << 5) + ((w.lane & 7) << 6);
-
-    constexpr int pfH = 64 / (NumSGs / 2);
-    int const pf_col = (w.sg_id & 1) * 64;
-    int const pf_row = (w.sg_id >> 1) * pfH;
-
-    int init_kv_y = 0;
-    uint32_t pt_in = 0u;
-    if constexpr (PagedKV) {
-      auto const pk = detail::xe35_mono_pack_paged_kv<6>(p, w, pf_row);
-      init_kv_y = pk.init_kv_y;
-      pt_in = pk.pt_in;
-    }
-
-    cute::intel::Block2D pl_k, pl_v, pl_pfk, pl_pfv, pl_q;
-    pl_k.init(Kh, 128, p.kv_rows_surface, p.pitch_k, 32, 32, 2);
-    pl_k.set_xy(0, init_kv_y);
-    pl_v.init(Vh, 128, p.kv_rows_surface, p.pitch_v, 16, 32, 4);
-    pl_v.set_xy(0, init_kv_y);
-    pl_pfk.init(Kh, 128, p.kv_rows_surface, p.pitch_k, 64, pfH, 1);
-    pl_pfk.set_xy(pf_col, init_kv_y + pf_row);
-    pl_pfv.init(Vh, 128, p.kv_rows_surface, p.pitch_v, 64, pfH, 1);
-    pl_pfv.set_xy(pf_col, init_kv_y + pf_row);
-    pl_q.init(Qh, 128, p.seq_len_qo, p.pitch_q, 16, 16, 1);
-    pl_q.set_xy(0, w.q0);
-
-    uint32_t const hot_in = detail::xe35_mono_pack_hot<true>(w, p, Oh, sc, sv);
-
-    // Both SG counts use the same operand ABI; only paged KV binds %8 (the page table).
-#define CUTLASS_FP8_PT_ARG_CONTIG
-#define CUTLASS_FP8_PT_ARG_PAGED , "rw"(pt_in)
-#define CUTLASS_FP8_ASM(KV, EXP, DESC, LBL) \
-    asm volatile(CUTLASS_FMHA_XE35_FP8_MONO_VISA(KV, EXP, DESC, LBL) \
-        :: "rw.u"(pl_k.payload), "rw.u"(pl_v.payload), "rw.u"(pl_pfk.payload), "rw.u"(pl_pfv.payload), \
-           "rw.u"(pl_q.payload), "rw"(sa_pair), "rw"(la), "rw"(hot_in) CUTLASS_FP8_PT_ARG_##KV)
-#define CUTLASS_FP8_SG_PAIR(COND, KV, EXP, TAG) \
-    if constexpr (NumSGs == 16 && COND) { CUTLASS_FP8_ASM(KV, EXP, "d8.64x8nn", "_m16_" TAG); } \
-    else if constexpr (NumSGs == 32 && COND) { CUTLASS_FP8_ASM(KV, EXP, "d8.64x4nn", "_m32_" TAG); }
-    CUTLASS_FP8_SG_PAIR(!PagedKV &&  FastExp, CONTIG, FAST,   "c_f")
-    else CUTLASS_FP8_SG_PAIR(PagedKV &&  FastExp, PAGED, FAST,   "p_f")
-    else CUTLASS_FP8_SG_PAIR(!PagedKV && !FastExp, CONTIG, NATIVE, "c_e")
-    else CUTLASS_FP8_SG_PAIR(PagedKV && !FastExp, PAGED, NATIVE, "p_e")
-#undef CUTLASS_FP8_SG_PAIR
-#undef CUTLASS_FP8_ASM
-#undef CUTLASS_FP8_PT_ARG_PAGED
-#undef CUTLASS_FP8_PT_ARG_CONTIG
+    uint32_t const slm_off = uint32_t(reinterpret_cast<uintptr_t>(
+        slm.get_multi_ptr<sycl::access::decorated::yes>().get()));
+    detail::xe35_fp8_mono_run_tile<NumSGs, PagedKV, FastExp>(p, w, slm_off);
 #else
     (void)item;
 #endif
@@ -838,7 +839,8 @@ struct Xe35Fp8MonoKernel {
 #undef CUTLASS_FP8_PREFETCH_PRIME_PAGED
 #undef CUTLASS_FP8_PREFETCH_PRIME_CONTIG
 #undef CUTLASS_FP8_PREFETCH_CONTIG
-#undef CUTLASS_FP8_PREFETCH_KV
+#undef CUTLASS_FP8_PREFETCH_KV_2
+#undef CUTLASS_FP8_PREFETCH_KV_1
 #undef CUTLASS_FP8_ADVANCE_Y
 #undef CUTLASS_FP8_SET_PREFETCH_ROW
 #undef CUTLASS_FP8_SET_KV_ROW
@@ -947,8 +949,10 @@ struct Xe35Fp8MonoKernel {
 #undef CUTLASS_FP8_LAYOUT_P
 #undef CUTLASS_FP8_LAYOUT_Q
 #undef CUTLASS_FP8_LAYOUT_A
+#undef CUTLASS_FP8_LAYOUT_F128_BASE
 #undef CUTLASS_FP8_LAYOUT_F128
 #undef CUTLASS_FP8_LAYOUT_FOUR
+#undef CUTLASS_FP8_LAYOUT_FOUR_BASE
 #undef CUTLASS_FP8_LAYOUT_PRED
 #undef CUTLASS_FP8_LAYOUT_BIG
 #undef CUTLASS_FP8_LAYOUT_ALIAS

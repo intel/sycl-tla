@@ -5,7 +5,9 @@
 - State: `implemented` (the solver is in `applications/gemm`); this revision records the rules-header layout and the
   DRAM segment-law term.
 - Code owners: the `/applications/gemm/` entry of `.github/CODEOWNERS`.
-- Scope: tile selection in `applications/gemm` only. No kernel changes.
+- Scope: tile selection in `applications/gemm`, plus the work-group raster order (section 6), which needed one small,
+  additive change to the Xe kernel (`include/cutlass/gemm/kernel/xe_gemm.hpp`): a `TileSwizzleMode` argument and the
+  grid-index remap it selects. No other kernel change.
 - Since the learned selector ([gemm_tile_selector_learned.md](gemm_tile_selector_learned.md)): this solver is
   `CostModelTileSolver` behind the `TileSolver` interface (`applications/gemm/runner/gemm_tile_solve.hpp`). The default
   hybrid runs the learned model's pick unless it predicts this solver's pick within 1 % of its own, and routes to this
@@ -40,16 +42,24 @@ Goals:
 
 Non-goals:
 
-- Changing a kernel.
+- Changing a kernel's compute path. The raster-order remap (section 6) touches only how a work-group's grid index maps
+  to its output tile, never the mainloop or epilogue.
 - Picking among tiles the binary doesn't carry.
-- Split-K, stream-K, swizzle or raster order.
-- Batched shapes: the model is single-batch.
+- Split-K or stream-K.
+- Batched shapes: a batched problem is modelled as a single GEMM of its M x N x K.
+
+The model also picks the work-groups' raster order (section 6): a strip order along M or N for a tile whose
+row-by-row launch is DRAM-bound and whose A and B reads are a real share of D, on a device class whose
+balance allows it (`Balance::swizzle_raster`).
 
 ## 4. API and semantics
 
 Order of resolution in `gemm_launch()` for a call with no tile:
 
-1. An explicit tile (`--tile`, `GemmLaunchOptions::tile`) is used as given and never second-guessed.
+1. An explicit tile (`--tile`, `GemmLaunchOptions::tile`) is used as given and never second-guessed. Its raster order
+   is a separate choice (section 6): `GemmLaunchOptions::log2_swizzle` defaults to "let the launcher resolve it",
+   which still queries the solver for the order alone, or a caller can force a specific order (including the plain
+   one, `log2_swizzle = 0`) regardless of which tile runs.
 2. Otherwise the solver picks the tile. If its pick is not compiled into the binary, the compiled tile the model ranks
    next runs instead.
 3. A lone `--group_size` narrows the solver to the tiles of that block-scaling group size.
@@ -127,6 +137,48 @@ The DRAM rate is a coefficient (`kDramLinesPerDpasPerXeCore`, DRAM lines per DPA
 SYCL reports no usable DRAM rate, and timing one on the device is excluded by goal 3. Like every coefficient it is a
 round value near the least-regret fit, not a hardware specification; the picks barely move across the rates of the
 memory configurations scored (the class table scales them per device class). The cache size is a device fact by API query.
+
+### 6.1 Work-group raster order
+
+The row-by-row order (the grid's own launch order) re-reads whichever operand the grid is long in: a grid long in N
+re-reads A once per column of work-groups that doesn't share a wave, a grid long in M re-reads B the same way. A
+strip order instead walks the work-groups in strips of `1 << s` tiles of one dimension across the other
+(`Selection::log2_swizzle`: `s > 0` strips of M tiles across N, `s < 0` strips of N tiles down M), which shortens
+those re-read runs at the cost of a shorter run of D a wave stores contiguously.
+
+`predict_tile_cost_swizzled()` (`gemm_tile_solver.hpp`) only tries an order for a tile when every one of these holds,
+each a model condition, not a shape match:
+
+- the device class's `Balance::swizzle_raster` is set (a class opts in through its row of `kBalances`, when its DRAM
+  rate is far enough below its compute rate that re-reads are worth shortening);
+- the type's `DtypeRules::swizzle_validated` is set — only a type whose swizzled order has measured
+  `--verify=device` and perf-sweep evidence on real hardware; every other type always gets the row-by-row order,
+  regardless of `swizzle_raster`;
+- the row-by-row launch's predicted DRAM share of its own cost is at least `kSwizzleMinDramShare` (it has to be
+  DRAM-bound before an order can help it at all);
+- A and B's one-time read bytes are at least `kSwizzleMinReadShareOfD` of D's write bytes (with D far larger than A
+  and B there is little to save).
+
+Among the eligible orders (`s` in `[1, kMaxLog2Swizzle]`, both directions, and only a strip shorter than the side of the
+grid it is cut from: a strip as long as the whole side turns the walk into one column or row of the grid, whose cost
+the model does not follow, so it is never tried) the solver takes the lowest predicted
+cost, then only keeps it over the row-by-row order if it beats it by at least `kSwizzleMinGain`. That margin is
+large on purpose: the model does not account for a strip order moving work-groups between XeCores or shortening the
+runs of D a wave stores, so the margin has to cover that blind spot, not just break a tie between two orders the
+model scores accurately.
+
+`select_tile()` ranks the tile on the row-by-row cost first, exactly as it always did, and only replaces that pick
+with a tile whose swizzled cost is lower when: the candidate tile's own grid is at least two tiles wide in both M
+and N (a one-tile-wide grid has no order at all), the model found an order eligible for it, that order is not 0
+(order 0 winning would only mean the row-by-row-order branch of the swizzled-cost formula and the plain
+`predict_tile_cost()` formula disagree on this tile, not a real order gain), and its margin over the row-by-row pick
+is still `kSwizzleMinGain` once it is also allowed to change tile. So an order can refine which tile wins, but a
+model error in the order terms can never be the only reason the tile changes.
+
+`gemm_launch.hpp`'s `swizzle_order_for()` resolves the order for whichever tile a caller already has (by name or
+pinned), and `resolved_log2_swizzle()` only calls it when the caller left
+`GemmLaunchOptions::log2_swizzle` at its default (`kLog2SwizzleAuto`) and the tile solver is not off; a batched
+call resolves the order of a single GEMM of its M x N x K, and the kernel remaps every batch slice with it.
 
 ## 7. Alternatives
 

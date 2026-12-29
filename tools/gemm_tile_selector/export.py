@@ -252,7 +252,7 @@ def main():
     p = sp.add_parser("headers")
     p.add_argument("model")
     p.add_argument("--out-dir", required=True)
-    p.add_argument("--min-rows", type=int, default=20)
+    p.add_argument("--min-rows", type=int, default=C.DEFAULT_MIN_ROWS)
     p = sp.add_parser("golden")
     p.add_argument("model")
     p.add_argument(

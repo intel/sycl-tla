@@ -38,8 +38,11 @@ squared log error plus a listwise softmax ranking loss over the tiles of each gr
 one run group, one shape; groups of fewer than 3 tiles are dropped). --seeds teacher nets are
 distilled into one student net on the training rows plus --aug unmeasured shapes near them.
 
-Hold-out is by (dtype, N, K) layer: a `heldout` column (1 = never fitted) if the CSV has one,
-else --holdout percent of the layers by a hash of the layer. Deterministic on CPU.
+Hold-out is by layer and device, (device, dtype, N, K): a `heldout` column (1 = never fitted) if
+the CSV has one, else --holdout percent of the layers by a hash of the layer (the same layers on
+every device). The hold-out is per device: a layer held out on one device but trained on another
+makes the first device's score optimistic, and the shipped model was held out per device.
+Deterministic on CPU.
 
 --finetune starts from a trained model instead (default: the weights in this tree) and trains
 that one net on the new CSVs only, keeping its input standardisation. To keep what it learned
@@ -80,7 +83,7 @@ def parse_args():
         "--holdout",
         type=float,
         default=20.0,
-        help="percent of (dtype, N, K) layers held out when the data has no heldout column",
+        help="percent of (dtype, N, K) layers held out (on every device) when the data has no heldout column",
     )
     ap.add_argument("--hidden", type=int, default=64)
     ap.add_argument("--student-hidden", type=int, default=64)
@@ -176,31 +179,33 @@ def group_weight(run_groups, weights):
 
 
 def layer_held_out(d, percent):
+    """A hash of the layer alone: the same layers on every device, and a device added to the data
+    later does not move the split of the others."""
     key = (d.dtype + "," + d.N.astype(str) + "," + d.K.astype(str)).values
     return np.array([zlib.crc32(k.encode()) % 10000 < percent * 100 for k in key])
 
 
 def explicit_held_out(d):
-    """The data's own heldout column, which must name whole (dtype, N, K) layers: a row without a
-    flag (a CSV without the column) or a layer with both values is refused."""
+    """The data's own heldout column. It is by (device, dtype, N, K), so one device can hold a
+    layer out while another trains on it; the rows of one such key must agree, and a row without
+    a flag (a CSV without the column) is refused."""
     if d.heldout.isna().any():
         sys.exit("some rows have no heldout flag: give every CSV the column, or none")
-    key = d.dtype + "," + d.N.astype(str) + "," + d.K.astype(str)
-    mixed = d.groupby(key).heldout.nunique()
+    mixed = d.groupby(C.holdout_keys(d)).heldout.nunique()
     mixed = mixed[mixed > 1]
     if len(mixed):
-        sys.exit(f"heldout differs within a (dtype, N, K) layer: {', '.join(mixed.index[:5])}")
+        sys.exit(
+            f"heldout differs within a (device, dtype, N, K) layer: {', '.join(mixed.index[:5])}"
+        )
     return (d.heldout == 1).values
 
 
 def training_rows(args):
-    """-> (training rows with a group id, held-out layers)."""
+    """-> (training rows with a group id, held-out keys: C.holdout_keys of the held-out rows)."""
     d = C.read_measured(args.data)
     d = d[d.us > 0].reset_index(drop=True)
     held = explicit_held_out(d) if "heldout" in d else layer_held_out(d, args.holdout)
-    held_layers = sorted(
-        set(map(tuple, d.loc[held, ["dtype", "N", "K"]].astype(str).values))
-    )
+    held_keys = sorted(set(C.holdout_keys(d)[held]))
     d = d[~held].reset_index(drop=True)
     d["gid"] = d.groupby(C.GROUP, sort=True).ngroup()
     d = d[d.groupby("gid").gid.transform("size") >= 3].reset_index(
@@ -209,7 +214,7 @@ def training_rows(args):
     d["gid"] = d.groupby(C.GROUP, sort=True).ngroup()
     if not len(d):
         sys.exit("no training rows left")
-    return d, held_layers
+    return d, held_keys
 
 
 def standardisation(X, names):
@@ -401,9 +406,9 @@ def main():
         "weighted": bool(weights),
     }
     tools = C.Tools(features_tool=args.features_tool, solver_tool=args.solver_tool)
-    d, held_layers = training_rows(args)
+    d, held_keys = training_rows(args)
     print(
-        f"training rows {len(d)}, groups {d.gid.nunique()}, held-out layers {len(held_layers)}",
+        f"training rows {len(d)}, groups {d.gid.nunique()}, held-out layers (per device) {len(held_keys)}",
         flush=True,
     )
     names = C.feature_names(tools)
@@ -456,7 +461,7 @@ def main():
         probe_log=pred_log[:2000],
         n_rows=len(d),
         n_groups=d.gid.nunique(),
-        heldout_layers=np.array([",".join(t) for t in held_layers]),
+        heldout_layers=np.array(held_keys),
         tile_dtype=np.array([k[0] for k in counts.index]),
         tile_name=np.array([k[1] for k in counts.index]),
         tile_rows=counts.values,

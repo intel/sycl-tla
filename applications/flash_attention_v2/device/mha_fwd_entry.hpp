@@ -75,6 +75,27 @@ struct XeFmhaFwdSchedule {
   static constexpr bool DecodeVarLen = DecodeVarLen_;
 };
 
+// Defining MHA_FWD_DISABLE_SLIDING_WINDOW leaves the windowed kernels uninstantiated (window_left >= 0
+// is then rejected at launch); targets that never use a window build faster.
+#ifdef MHA_FWD_DISABLE_SLIDING_WINDOW
+inline constexpr bool kSlidingWindowEnabled = false;
+#else
+inline constexpr bool kSlidingWindowEnabled = true;
+#endif
+
+// True for the XeFmhaFwdConfig of a causal kernel, which has a sliding-window variant.
+template <class Config, class = void>
+inline constexpr bool kHasLocalVariant = false;
+template <class Config>
+inline constexpr bool kHasLocalVariant<Config, std::void_t<typename Config::WithLocal>> = Config::kCausal;
+
+// One query token sees all its keys, so decode selectors run a non-causal kernel for it; the causal
+// windowed kernel of the same configuration serves a window.
+template <class Config, class = void>
+inline constexpr bool kHasCausalLocalVariant = false;
+template <class Config>
+inline constexpr bool kHasCausalLocalVariant<Config, std::void_t<typename Config::WithCausalLocal>> = true;
+
 // KV tile size of the selected configuration; the default page size is a multiple of it.
 template <class Select>
 int fmha_fwd_kv_tile_size(Select&& select) {
@@ -157,17 +178,32 @@ cutlass::Status fmha_fwd_make_operation(Config, FmhaFwdArguments const& args,
 template <bool isVarLen, bool PagedKVOnly = false, bool FastExp = false, class Select>
 cutlass::Status fmha_fwd_prepare(FmhaFwdArguments const& args, Select&& select,
                                  std::unique_ptr<FmhaFwdOperation>& operation) {
+  // A sliding window runs the windowed variant of a causal configuration.
+  auto make = [&](auto config, auto... schedule) {
+    using Config = decltype(config);
+    if constexpr (kSlidingWindowEnabled && kHasLocalVariant<Config>) {
+      if (args.window_left >= 0) {
+        return fmha_fwd_make_operation<isVarLen, PagedKVOnly, FastExp>(
+            typename Config::WithLocal{}, args, operation, schedule...);
+      }
+    } else if constexpr (kSlidingWindowEnabled && kHasCausalLocalVariant<Config>) {
+      if (args.window_left >= 0 && args.is_causal && args.seq_len_qo == 1) {
+        return fmha_fwd_make_operation<isVarLen, PagedKVOnly, FastExp>(
+            typename Config::WithCausalLocal{}, args, operation, schedule...);
+      }
+    }
+    return fmha_fwd_make_operation<isVarLen, PagedKVOnly, FastExp>(config, args, operation, schedule...);
+  };
   return select([&](auto config, auto... schedule) {
     if constexpr (isVarLen && sizeof...(schedule) == 0) {
       if constexpr (decltype(config)::Traits::kGqaFusion) {
         if (fmha_blhd_layout(args)) {
           using Scheduler = MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<>;
-          return fmha_fwd_make_operation<isVarLen, PagedKVOnly, FastExp>(
-              config, args, operation, XeFmhaFwdSchedule<Scheduler, -1, true>{});
+          return make(config, XeFmhaFwdSchedule<Scheduler, -1, true>{});
         }
       }
     }
-    return fmha_fwd_make_operation<isVarLen, PagedKVOnly, FastExp>(config, args, operation, schedule...);
+    return make(config, schedule...);
   });
 }
 

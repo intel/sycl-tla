@@ -26,7 +26,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-# Host-only smoke test of the training pipeline (tests/test_smoke.py); needs a Python with the
+# Host-only tests of the training pipeline (tests/test_smoke.py, tests/test_tools.py); need a Python with the
 # packages of requirements.txt, so it is added only when they import.
 if (CUTLASS_ENABLE_TESTS)
   execute_process(
@@ -36,6 +36,8 @@ if (CUTLASS_ENABLE_TESTS)
   if (GEMM_TILE_SELECTOR_PYTHON_OK EQUAL 0)
     add_test(NAME test_gemm_tile_selector_training
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_smoke.py)
+    add_test(NAME test_gemm_tile_selector_tools
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tools.py)
   else()
     message(STATUS "gemm_tile_selector: numpy / pandas / torch not importable, training smoke test not added")
   endif()

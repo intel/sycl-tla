@@ -263,6 +263,7 @@ void print_usage(char const* argv0) {
       << "  --kv_dtype=<type>          Key/value format for mixed KV targets\n"
       << "  --mma_dtype=<type>         MMA operand format for bf16 Q + fp8_e4m3 K/V (bf16, fp8_e4m3)\n"
       << "  --is_causal[=<bool>]       Apply causal masking\n"
+      << "  --window_left=<int>        With --is_causal: sliding window of that many keys before each query\n"
       << "  --varlen[=<bool>]          Use variable-length prefill or single-token decode\n"
       << "  --scheduler=<value>        Scheduler: Individual or Persistent\n"
       << "  --batch=<int>              Batch size\n"

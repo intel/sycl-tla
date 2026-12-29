@@ -70,4 +70,15 @@ if(SYCL_TARGET_INTEL_GPU_CRI)
     test_unit_flash_attention
     test_unit_flash_attention_fast_exp_xe
   )
+
+  # Single-kernel Prefill + Decode (PD-mixed) attention unit tests.
+  add_subdirectory(pd_mixed)
+  add_dependencies(
+    cutlass_test_unit_flash_attention
+    cutlass_test_unit_flash_attention_pd_mixed_xe
+  )
+  add_dependencies(
+    test_unit_flash_attention
+    test_unit_flash_attention_pd_mixed_xe
+  )
 endif()
