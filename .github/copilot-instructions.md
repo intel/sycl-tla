@@ -15,7 +15,7 @@ something or fail.
   always 1. After it, the value is 35 for Xe3p and 20 for every other Intel target.
 - `defined(__SYCL_TARGET_INTEL_GPU_CRI__)` is true for every target, because the compiler defines the
   macro as 0 elsewhere. Test the value instead.
-- `long` is 32 bits on Windows. Addresses and byte offsets need a 64-bit type.
+- `long` is 32 bits on Windows. Addresses, byte offsets and CuTe strides need a 64-bit type (`int64_t`).
 - A kernel change that needs more registers (wider tile, more accumulators) needs a check for spills.
 - A performance claim needs before and after numbers in the pull request description.
 - New names: types `CamelCase`, functions and variables `snake_case`, macros `CUTLASS_` / `CUTE_`.
@@ -69,8 +69,11 @@ These also affect ahead-of-time compilation, so export them before building.
 | All examples | `ninja -C build -j 1 test_examples` |
 | Python interface | `CUTLASS_USE_SYCL=1 python test/python/cutlass/gemm/gemm_bf16_pvc.py` (needs a GPU and `dpctl`) |
 
-Install the Python package first with `pip install -e .` from the repository root; it brings the
-dependencies in `pyproject.toml`.
+Install the Python package first with `pip install -e .` from the repository root; it needs Python 3.8 or
+newer and brings the dependencies in `pyproject.toml`.
+
+A new or changed kernel needs a test against a reference result, covering each element type it supports
+(bf16, fp16, fp8) and each epilogue fusion it supports.
 
 Read the log as well as the exit code: an example prints `Disposition: Passed` when its check passed.
 

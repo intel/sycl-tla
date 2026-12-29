@@ -73,7 +73,9 @@ $ ninja -j8 test_unit             # everything
 [  PASSED  ] ... tests.
 ```
 No tests should fail. Building everything takes long and needs a lot of memory; use a lower `-j` if the
-compiler is killed.
+compiler is killed. The test targets mirror the layout of the template library, so a narrow target such as
+`test_unit_gemm_device` builds much faster than `test_unit`. Tests check the GPU at runtime and skip the
+cases whose features it lacks.
 
 ## Building for Multiple Architectures
 
