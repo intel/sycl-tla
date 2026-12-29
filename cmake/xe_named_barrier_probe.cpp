@@ -32,24 +32,18 @@
 // Smallest kernel that uses an Intel GPU named barrier. DetectXeNamedBarrier.cmake compiles it ahead
 // of time to find out whether the graphics compiler (IGC) accepts named barriers. It is never run.
 // With XE_PROBE_BASELINE it has no named barrier, which tells whether AOT compilation works at all.
+// The baseline includes the same headers, so that an error in them is not blamed on named barriers.
 #include <sycl/sycl.hpp>
-
-#if defined(__SYCL_DEVICE_ONLY__) && defined(__SPIR__) && !defined(XE_PROBE_BASELINE)
-extern SYCL_EXTERNAL void named_barrier_init(int id);
-#endif
+#include <cute/config.hpp>
+#include <cute/arch/xe_named_barrier.hpp>
 
 int main() {
   sycl::queue q;
   q.parallel_for<class XeNamedBarrierProbe>(
       sycl::nd_range<1>{32, 32}, [=](sycl::nd_item<1>) [[sycl::reqd_sub_group_size(16)]] {
-#if defined(__SYCL_DEVICE_ONLY__) && defined(__SPIR__) && !defined(XE_PROBE_BASELINE)
-        named_barrier_init(1);
-        unsigned char id = 1;
-        unsigned char num_subgroups = 2;
-        asm volatile(
-            "nbarrier.signal %0(0,0)<0;1,0> %1(0,0)<0;1,0>\n"
-            "nbarrier.wait %0(0,0)<0;1,0>\n"
-            :: "rw"(id), "rw"(num_subgroups) : "memory");
+#if !defined(XE_PROBE_BASELINE)
+        cute::named_barrier_init<1>();
+        cute::named_barrier_arrive_and_wait(1, 32);
 #endif
       }).wait();
 }

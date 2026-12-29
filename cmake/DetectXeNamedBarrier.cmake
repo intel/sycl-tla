@@ -39,19 +39,25 @@
 include_guard()
 
 # Compiles and links the probe for each AOT target. ${RESULT} is the first target that fails, or empty.
+# The compiler output of that target is written to ${LOG_FILE}.
 # One target at a time: the message can name it, and -Xspirv-translator is ambiguous for several.
-function(cutlass_xe_named_barrier_probe RESULT)
+function(cutlass_xe_named_barrier_probe RESULT LOG_FILE)
   set(_failed "")
+  file(REMOVE "${LOG_FILE}")
   foreach(_target IN LISTS SYCL_TARGETS)
     # try_compile keeps an earlier cached result, so remove it.
     unset(_xe_probe_ok CACHE)
     try_compile(_xe_probe_ok
       "${CMAKE_CURRENT_BINARY_DIR}/xe_named_barrier_probe"
       "${CMAKE_CURRENT_SOURCE_DIR}/cmake/xe_named_barrier_probe.cpp"
-      COMPILE_DEFINITIONS -fsycl -fsycl-targets=${_target} ${ARGN}
-      LINK_OPTIONS -fsycl -fsycl-targets=${_target} ${DPCPP_LINK_ONLY_FLAGS})
+      CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${CMAKE_CURRENT_SOURCE_DIR}/include"
+      COMPILE_DEFINITIONS -fsycl -fsycl-targets=${_target}
+        -DCUTLASS_ENABLE_SYCL -DSYCL_INTEL_TARGET ${ARGN}
+      LINK_OPTIONS -fsycl -fsycl-targets=${_target} ${DPCPP_LINK_ONLY_FLAGS}
+      OUTPUT_VARIABLE _output)
     if(NOT _xe_probe_ok)
       set(_failed "${_target}")
+      file(WRITE "${LOG_FILE}" "${_output}")
       break()
     endif()
   endforeach()
@@ -66,20 +72,23 @@ if(_named_barrier_mode STREQUAL "AUTO")
     set(CUTLASS_SYCL_NAMED_BARRIER_ENABLED OFF)
     set(_named_barrier_reason "spir64: the driver that compiles the kernels is not known yet")
   else()
-    cutlass_xe_named_barrier_probe(_named_barrier_failed)
+    set(_named_barrier_log "${CMAKE_CURRENT_BINARY_DIR}/xe_named_barrier_probe.log")
+    set(_baseline_log "${CMAKE_CURRENT_BINARY_DIR}/xe_named_barrier_probe_baseline.log")
+    file(REMOVE "${_baseline_log}")
+    cutlass_xe_named_barrier_probe(_named_barrier_failed "${_named_barrier_log}")
     if(NOT _named_barrier_failed)
       set(CUTLASS_SYCL_NAMED_BARRIER_ENABLED ON)
       set(_named_barrier_reason "accepted by the graphics compiler for ${SYCL_TARGETS_STR}")
     else()
       set(CUTLASS_SYCL_NAMED_BARRIER_ENABLED OFF)
-      cutlass_xe_named_barrier_probe(_baseline_failed -DXE_PROBE_BASELINE)
+      cutlass_xe_named_barrier_probe(_baseline_failed "${_baseline_log}" -DXE_PROBE_BASELINE)
       if(NOT _baseline_failed)
-        set(_named_barrier_reason "the graphics compiler fails on them for ${_named_barrier_failed}; they need IGC 2.36.0 or newer")
+        set(_named_barrier_reason "the graphics compiler fails on them for ${_named_barrier_failed}; they need IGC 2.36.0 or newer; compiler output: ${_named_barrier_log}")
       else()
         set(_named_barrier_reason "unknown")
         message(WARNING
           "A minimal SYCL kernel does not compile for ${_baseline_failed}. Check that ocloc and the "
-          "Intel graphics compiler are installed and support this target.")
+          "Intel graphics compiler are installed and support this target. Compiler output: ${_baseline_log}")
       endif()
     endif()
   endif()
