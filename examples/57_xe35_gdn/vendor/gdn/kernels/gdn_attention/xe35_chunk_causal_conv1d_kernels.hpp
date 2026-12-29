@@ -32,7 +32,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
-#include "xe35_grf_request.hpp"
+#include <cute/arch/xe_util.hpp>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -329,7 +329,7 @@ template <int GrfSize = kConvGrfSize>
 inline auto make_conv_kernel_props() {
   namespace syclex = sycl::ext::oneapi::experimental;
   return syclex::properties{syclex::sub_group_size<sub_group_size>,
-                            xe35_grf::request<GrfSize>()};
+                            cute::xe_grf_request<GrfSize>()};
 }
 
 }  // namespace gdn::detail

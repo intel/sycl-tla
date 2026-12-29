@@ -89,9 +89,10 @@ the git history of this directory.
   rejects the fused norm at width 8 and nothing can launch those two instances. If that
   dispatch is ever reached with the fused norm, it throws `std::logic_error` instead of
   leaving q/k/v unwritten.
-- `xe35_grf_request.hpp` (new) and every header that sets a kernel's GRF size: the size is
-  requested through `xe35_grf::request<N>()`, which gives `maximum_registers<512>` for 512 and
-  `grf_size<N>` otherwise, because DPC++ drops `grf_size<512>` in ahead-of-time builds.
+- Every header that sets a kernel's GRF size: the size is requested through
+  `cute::xe_grf_request<N>()` (`cute/arch/xe_util.hpp`), which gives `maximum_registers<512>`
+  for 512 and `grf_size<N>` otherwise, because DPC++ drops `grf_size<512>` in ahead-of-time
+  builds.
 
 A change to CuTe / CUTLASS that breaks these kernels is fixed here, in the copy, and
 listed above.

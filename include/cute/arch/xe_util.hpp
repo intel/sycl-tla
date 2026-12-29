@@ -34,6 +34,8 @@
 #include <cute/tensor.hpp>
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/experimental/maximum_registers_properties.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -48,6 +50,7 @@
 //
 // Contents:
 //   * is_cri_sku1: host query for the CRI SKU1 card (device id 0x674c).
+//   * xe_grf_request<N>: the kernel property that requests N GRF per thread.
 //   * XeVnniPack / xe_vnni_pack: the Xe3 (CRI) VNNI pack (host and device), below.
 //
 // ---------------------------------------------------------------------------------------
@@ -96,6 +99,18 @@ inline bool is_cri_sku1(const sycl::queue& queue) {
   const sycl::device dev = queue.get_device();
   return dev.has(sycl::aspect::ext_intel_device_id) &&
          dev.get_info<sycl::ext::intel::info::device::device_id>() == 0x674c;
+}
+
+// The kernel property that requests GrfSize GRF per thread. DPC++ lowers grf_size<N> only
+// for 128 and 256 and drops grf_size<512> without a diagnostic; maximum_registers<512>
+// reaches IGC. 512 GRF exists on Xe3p (CRI) only: guard the request on other targets.
+template <int GrfSize>
+constexpr auto xe_grf_request() {
+  namespace intelex = sycl::ext::intel::experimental;
+  if constexpr (GrfSize == 512)
+    return intelex::maximum_registers<512>;
+  else
+    return intelex::grf_size<GrfSize>;
 }
 
 template <int Bits, int AtomGroup = 1>

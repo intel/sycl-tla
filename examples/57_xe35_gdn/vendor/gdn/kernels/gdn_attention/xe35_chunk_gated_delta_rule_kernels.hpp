@@ -34,7 +34,7 @@
 
 #include <sycl/sycl.hpp>
 #include <cute/util/compat.hpp>
-#include "xe35_grf_request.hpp"
+#include <cute/arch/xe_util.hpp>
 #include <cute/tensor.hpp>
 #include "cutlass/kernel_hardware_info.h"
 #include "cutlass/platform/platform.h"
@@ -4073,9 +4073,9 @@ void kernel_launcher(
   syclex::properties kernel_props{
       syclex::sub_group_size<cute::detail::subgroup_size>,
 #if defined(XPU_ENABLED_XE3P)
-      xe35_grf::request<512>()
+      cute::xe_grf_request<512>()
 #else
-      xe35_grf::request<256>()
+      cute::xe_grf_request<256>()
 #endif
   };
 
