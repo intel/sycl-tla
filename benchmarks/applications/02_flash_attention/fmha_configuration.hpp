@@ -314,7 +314,8 @@ template<FMHAMode Mode,
          class ElementScale, bool Causal, bool VarLen, bool Persistent, bool BlockScale,
          int WgTileQ, int QKTileN, int PVTileN,
          int SgTileQ, int SgTileK,
-         int QKTileK, int HeadDim, bool GqaFusion = false, int DisableGqaKVPrefetch = -1>
+         int QKTileK, int HeadDim, bool GqaFusion = false, int DisableGqaKVPrefetch = -1,
+         int PipelineStages = PipelineStagesConfig<Mode>::value>
 struct FMHAConfigGenWithTileShape{
   static constexpr int PVTileK = QKTileN;
   using ShapeQK = Shape<Int<WgTileQ>, Int<QKTileN>, Int<QKTileK>>;
@@ -348,7 +349,7 @@ struct FMHAConfigGenWithTileShape{
     ElementQ, ElementK, ElementV, ElementO, LayoutQ, LayoutK, LayoutV, LayoutO, ElementScale,
     ShapeQK, ShapePV, ShapeOutput,
     SubgroupLayoutQK, void,
-    Causal, VarLen, Persistent, BlockScale, PipelineStagesConfig<Mode>::value, GqaFusion,
+    Causal, VarLen, Persistent, BlockScale, PipelineStages, GqaFusion,
     DisableGqaKVPrefetch>;
 };
 

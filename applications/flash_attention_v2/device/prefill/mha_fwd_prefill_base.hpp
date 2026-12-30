@@ -211,7 +211,11 @@ inline int causal_prefill_tile_rows(bool fp8, FmhaFwdArguments const& args, int 
 
 template <>
 struct XeFmhaFwdPrefillBase<128> {
+#if defined(CUTLASS_FMHA_INTEL_BMG) && !INTEL_TARGET_XE35
+  using Formats = dtype::BaseDtypes::Append<dtype::Fp16>;
+#else
   using Formats = dtype::BaseDtypes;
+#endif
 
   // Calls `visit(Config{})` with the tile configuration selected for `args`.
   template <class D, class Visitor>
@@ -248,6 +252,26 @@ struct XeFmhaFwdPrefillBase<128> {
 #endif
 
     constexpr int PipelineStages = 2;
+
+#if defined(CUTLASS_FMHA_INTEL_BMG) && !INTEL_TARGET_XE35
+    if constexpr (dtype::is_fp16<D>) {
+      // BMG fp16, tuned at Wan 2.2 shapes (40 heads, 8192 to 75600 tokens). 8 Q rows per subgroup:
+      // with 16 rows the kernel spills registers and was slower in testing.
+      using ShapeQKBmg = Shape<_128, _32, _32>;
+      using ShapePVBmg = Shape<_128, _32, _32>;
+      using ShapeOutBmg = Shape<_128, _128>;
+      using SubgroupLayoutBmg = Layout<Shape<_16, _1, _1>>;
+      using FMHABmgNonCausal = XeFmhaFwdConfig<false, false, ShapeQKBmg, ShapePVBmg, ShapeOutBmg, SubgroupLayoutBmg,
+          void, 1, ElementQ, ElementK, ElementV, float, /*kGqaFusion=*/false, /*ElementO=*/cute::half_t>;
+      // Causal keeps the common BMG tile; only the output element type differs from bf16.
+      using FMHABmgCausal = XeFmhaFwdConfig<true, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+          void, PipelineStages, ElementQ, ElementK, ElementV, float, /*kGqaFusion=*/false, /*ElementO=*/cute::half_t>;
+      if (args.is_causal) {
+        return visit(FMHABmgCausal{});
+      }
+      return visit(FMHABmgNonCausal{});
+    } else {
+#endif
 
 #if INTEL_TARGET_XE35
     using FMHACausal    = XeFmhaFwdConfig<true, false, ShapeQK_Causal, ShapePV_Causal, ShapeOut_Causal, SubgroupLayoutQK_Causal, void, PipelineStages, ElementQ, ElementK, ElementV>;
@@ -352,6 +376,9 @@ struct XeFmhaFwdPrefillBase<128> {
       return visit(FMHACausal{});
     } else {
       return visit(FMHANonCausal{});
+    }
+#endif
+#if defined(CUTLASS_FMHA_INTEL_BMG) && !INTEL_TARGET_XE35
     }
 #endif
   }

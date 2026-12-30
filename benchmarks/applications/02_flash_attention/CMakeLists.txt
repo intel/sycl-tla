@@ -43,6 +43,11 @@ cutlass_benchmark_add_suite(cutlass_benchmarks_flash_attention)
 # Pass these configuration files for the CI
 set(DECODE_TEST_COMMAND_OPTIONS CONFIG_FILE_BMG_DECODE_BF16 CONFIG_FILE_CRI_DECODE_FP8 CONFIG_FILE_CRI_DECODE_FP8KV_FP16MMA)
 set(PREFILL_TEST_COMMAND_OPTIONS CONFIG_FILE_BMG_PREFILL_BF16 CONFIG_FILE_CRI_PREFILL_FP8 CONFIG_FILE_CRI_PREFILL_FP8KV_FP16MMA)
+# Model shapes whose kernels exist only in BMG builds.
+if(SYCL_TARGET_INTEL_GPU_BMG_ONLY)
+  set(CONFIG_FILE_BMG_PREFILL_WAN22 --config_file=${CUTLASS_DIR}/benchmarks/config_files/02_flash_attention/bmg/prefill/wan22_fp16.in)
+  list(APPEND PREFILL_TEST_COMMAND_OPTIONS CONFIG_FILE_BMG_PREFILL_WAN22)
+endif()
 
 # Create the decode subsuite under flash_attention
 cutlass_benchmark_add_suite(cutlass_benchmarks_flash_attention_decode

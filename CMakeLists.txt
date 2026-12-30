@@ -188,6 +188,15 @@ if (CUTLASS_ENABLE_SYCL)
        ("pvc" IN_LIST DPCPP_SYCL_TARGET_LIST))
       set(SYCL_TARGET_INTEL_GPU_PVC ON)
     endif()
+
+    # BMG and PVC share the bare SYCL_INTEL_TARGET definition. Defined only in builds for BMG alone,
+    # for tiles tuned on BMG that must not change PVC or CRI code.
+    set(_cutlass_non_bmg_targets ${DPCPP_SYCL_TARGET_LIST})
+    list(FILTER _cutlass_non_bmg_targets EXCLUDE REGEX "^(intel_gpu_bmg_g[0-9]+|bmg)$")
+    if(NOT _cutlass_non_bmg_targets)
+      set(SYCL_TARGET_INTEL_GPU_BMG_ONLY ON)
+      add_compile_definitions(CUTLASS_FMHA_INTEL_BMG)
+    endif()
   endif()
 
   if(SYCL_INTEL_TARGET)

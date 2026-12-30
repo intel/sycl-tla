@@ -1,0 +1,7 @@
+# Wan 2.2 14B attention: 40 heads x head size 128, batch 1, fp16.
+# Self-attention: 832x480 and 1280x720, 81 frames. Cross-attention: 512 text tokens.
+# The output check is off for self-attention: the reference is too slow and too large at these lengths.
+BmgFMHAPrefill_FP16_FP16_FP16_FP16_RCR_WgQ128K32V32_SgQ8K32_HDimQK32V128_NonCausal_FixedLen --bm_name=attention_prefill_fp16_wan22 --batch=1 --num_heads_q=40 --num_heads_kv=40 --seq_len_qo=32760 --seq_len_kv=32760 --head_size_qk=128 --head_size_vo=128 --warmup=1 --iterations=5 --verify=0
+BmgFMHAPrefill_FP16_FP16_FP16_FP16_RCR_WgQ128K32V32_SgQ8K32_HDimQK32V128_NonCausal_FixedLen --bm_name=attention_prefill_fp16_wan22 --batch=1 --num_heads_q=40 --num_heads_kv=40 --seq_len_qo=75600 --seq_len_kv=75600 --head_size_qk=128 --head_size_vo=128 --warmup=1 --iterations=5 --verify=0
+BmgFMHAPrefill_FP16_FP16_FP16_FP16_RCR_WgQ128K32V32_SgQ8K32_HDimQK32V128_NonCausal_FixedLen --bm_name=attention_prefill_fp16_wan22 --batch=1 --num_heads_q=40 --num_heads_kv=40 --seq_len_qo=32760 --seq_len_kv=512 --head_size_qk=128 --head_size_vo=128 --warmup=1 --iterations=5
+BmgFMHAPrefill_FP16_FP16_FP16_FP16_RCR_WgQ128K32V32_SgQ8K32_HDimQK32V128_NonCausal_FixedLen --bm_name=attention_prefill_fp16_wan22 --batch=1 --num_heads_q=40 --num_heads_kv=40 --seq_len_qo=75600 --seq_len_kv=512 --head_size_qk=128 --head_size_vo=128 --warmup=1 --iterations=5

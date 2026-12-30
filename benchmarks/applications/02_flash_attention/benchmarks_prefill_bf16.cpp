@@ -86,8 +86,24 @@ CUTLASS_CREATE_FMHA_BENCHMARK(CriFMHAPrefill_BF16_BF16_BF16_BF16_RCR_WgQ32K64V64
 CUTLASS_CREATE_FMHA_BENCHMARK(BmgFMHAPrefill_BF16_BF16_BF16_BF16_RCR_WgQ128K64V32_SgQ8K64_HDimQK32V64_NonCausal_FixedLen);
 CUTLASS_CREATE_FMHA_BENCHMARK(BmgFMHAPrefill_BF16_BF16_BF16_BF16_RCR_WgQ128K64V32_SgQ8K64_HDimQK32V64_Causal_VarLen);
 
+#if defined(CUTLASS_FMHA_INTEL_BMG)
+// fp16, head size 128: the tile XeFmhaFwdPrefillBase<128> selects on BMG (1 pipeline stage).
+using BmgFMHAPrefill_FP16_FP16_FP16_FP16_RCR_WgQ128K32V32_SgQ8K32_HDimQK32V128_NonCausal_FixedLen = FMHAConfigGenWithTileShape</*Mode*/FMHAMode::Prefill,
+  /*ElementQ*/ cutlass::half_t, /*ElementK*/ cutlass::half_t, /*ElementV*/ cutlass::half_t, /*ElementO*/ cutlass::half_t,
+  /*LayoutQ*/ cutlass::layout::RowMajor, /*LayoutK*/ cutlass::layout::ColumnMajor, /*LayoutV*/ cutlass::layout::RowMajor, /*LayoutO*/ cutlass::layout::RowMajor,
+  /*ElementScale*/ float, /*Causal*/ false, /*VarLen*/ false, /*Persistent*/ false, /*UseScale*/ false, /*WgTileQ*/ 128, /*WgTileK*/ 32, /*WgTileV*/ 32,
+  /*SgTileQ*/ 8, /*SgTileK*/ 32, /*HeadDimQK*/ 32, /*HeadDimV*/ 128, /*GqaFusion*/ false, /*DisableGqaKVPrefetch*/ -1,
+  /*PipelineStages*/ 1
+>::type;
+
+CUTLASS_CREATE_FMHA_BENCHMARK(BmgFMHAPrefill_FP16_FP16_FP16_FP16_RCR_WgQ128K32V32_SgQ8K32_HDimQK32V128_NonCausal_FixedLen);
+#endif
 
 void register_flash_attention_prefill_benchmarks_bf16() {
+#if defined(CUTLASS_FMHA_INTEL_BMG)
+  CUTLASS_FMHA_BENCHMARK(BmgFMHAPrefill_FP16_FP16_FP16_FP16_RCR_WgQ128K32V32_SgQ8K32_HDimQK32V128_NonCausal_FixedLen);
+#endif
+
   CUTLASS_FMHA_BENCHMARK(BmgFMHAPrefill_BF16_BF16_BF16_BF16_RCR_h64_NonCausal_FixedLen);
 
   CUTLASS_FMHA_BENCHMARK(CriFMHAPrefill_BF16_BF16_BF16_BF16_RCR_WgQ512K64V64_SgQ16K64_HDimQK64V128_NonCausal_FixedLen);

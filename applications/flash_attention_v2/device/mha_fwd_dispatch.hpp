@@ -62,6 +62,7 @@ namespace dtype {
 
 enum class Kind {
   Bf16,
+  Fp16,
   Fp8,
   Fp4,
   MxFp8,
@@ -89,6 +90,10 @@ struct Format {
 // `name` is the data format selected by (dtype_q, dtype_kv, mma_dtype), see fmha_dtype_name().
 struct Bf16 : Format<Kind::Bf16, cutlass::bfloat16_t, cutlass::bfloat16_t, cutlass::bfloat16_t, float, false> {
   static constexpr char const* name = "bf16";
+};
+// Listed for BMG-only builds, head dimension 128 (see XeFmhaFwdPrefillBase<128>).
+struct Fp16 : Format<Kind::Fp16, cutlass::half_t, cutlass::half_t, cutlass::half_t, float, false> {
+  static constexpr char const* name = "fp16";
 };
 struct Fp8E5M2 : Format<Kind::Fp8, cutlass::float_e5m2_t, cutlass::float_e5m2_t, cutlass::float_e5m2_t, float, false> {
   static constexpr char const* name = "fp8_e5m2";
@@ -165,6 +170,7 @@ struct List {
 };
 
 template <class F> inline constexpr bool is_bf16 = F::kind == Kind::Bf16;
+template <class F> inline constexpr bool is_fp16 = F::kind == Kind::Fp16;
 template <class F> inline constexpr bool is_fp8 = F::kind == Kind::Fp8;
 template <class F> inline constexpr bool is_mxfp8 = F::kind == Kind::MxFp8;
 template <class F> inline constexpr bool is_mx = F::kind == Kind::MxFp8 || F::kind == Kind::MxFp4;
