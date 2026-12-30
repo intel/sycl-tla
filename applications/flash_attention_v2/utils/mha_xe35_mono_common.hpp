@@ -45,6 +45,33 @@
 #include <algorithm>
 #include <cstdint>
 
+#define MHA_XE35_PRIVATE_GRF(name, input) \
+  ".decl " #name "_IN v_type=G type=UD num_elts=16 alias=<" #input ",0>\n" \
+  ".decl " #name " v_type=G type=UD num_elts=16 align=wordx32\n"
+
+#define MHA_XE35_DECLARE_INPUTS(hot) \
+  MHA_XE35_PRIVATE_GRF(PLK_UD, %0) \
+  MHA_XE35_PRIVATE_GRF(PLV_UD, %1) \
+  MHA_XE35_PRIVATE_GRF(PFK_UD, %2) \
+  MHA_XE35_PRIVATE_GRF(PFV_UD, %3) \
+  MHA_XE35_PRIVATE_GRF(HOT, hot) \
+  ".decl HOT_D v_type=G type=D num_elts=16 alias=<HOT,0>\n" \
+  ".decl HOT_F v_type=G type=F num_elts=16 alias=<HOT,0>\n" \
+  ".decl HOT_Q v_type=G type=UQ num_elts=8 alias=<HOT,0>\n" \
+  ".decl PLK_Q v_type=G type=UQ num_elts=8 alias=<PLK_UD,0>\n" \
+  ".decl PLK_Y v_type=G type=D num_elts=1 alias=<PLK_UD,24>\n" \
+  ".decl PLV_H v_type=G type=D num_elts=1 alias=<PLV_UD,12>\n" \
+  ".decl PLV_Y v_type=G type=D num_elts=1 alias=<PLV_UD,24>\n" \
+  ".decl PFK_Y v_type=G type=D num_elts=1 alias=<PFK_UD,24>\n" \
+  ".decl PFV_Y v_type=G type=D num_elts=1 alias=<PFV_UD,24>\n"
+
+#define MHA_XE35_COPY_INPUTS() \
+  "mov (M1_NM, 16) PLK_UD(0,0)<1> PLK_UD_IN(0,0)<1;1,0>\n" \
+  "mov (M1_NM, 16) PLV_UD(0,0)<1> PLV_UD_IN(0,0)<1;1,0>\n" \
+  "mov (M1_NM, 16) PFK_UD(0,0)<1> PFK_UD_IN(0,0)<1;1,0>\n" \
+  "mov (M1_NM, 16) PFV_UD(0,0)<1> PFV_UD_IN(0,0)<1;1,0>\n" \
+  "mov (M1_NM, 16) HOT(0,0)<1> HOT_IN(0,0)<1;1,0>\n"
+
 namespace MHA_NAMESPACE::device {
 
 // Shared host-to-device parameter block for all Xe3p monolithic vISA prefill kernels.

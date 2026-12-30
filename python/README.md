@@ -86,7 +86,7 @@ Before installing the SYCL*TLA Python interface, ensure you have the following:
 
 **System Requirements:**
 * Intel GPU (Intel Arc, Intel Data Center GPU Max series, or compatible Intel Xe architecture)
-* Intel GPU drivers (latest recommended)
+* Intel GPU drivers (see the [recommended graphics driver](../README.md#recommended-graphics-driver))
 * Intel oneAPI DPC++ compiler
 * Python 3.12 (recommended)
 

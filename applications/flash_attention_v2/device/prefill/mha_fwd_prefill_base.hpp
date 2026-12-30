@@ -116,9 +116,9 @@ struct XeFmhaFwdPrefillBase<72> {
     constexpr int PipelineStages = 2;
 
     // XeFmhaFwdConfig's default strides, copies and store policy, then AlignedHeadWindow.
-    using StrideQKO = Stride<int, _1, int, int>;
-    using StrideV = Stride<_1, int, int, int>;
-    using StrideScale = Stride<_1, int, int, int>;
+    using StrideQKO = FmhaStrideQKO;
+    using StrideV = FmhaStrideV;
+    using StrideScale = FmhaStrideV;
     using FMHACausal = XeFmhaFwdConfig<true, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void,
         PipelineStages, ElementQ, ElementK, ElementV, float, /*kGqaFusion=*/false, cutlass::bfloat16_t,
         /*MMAOperation=*/void, StrideQKO, StrideQKO, StrideV, StrideQKO, StrideScale, StrideScale, StrideScale,
@@ -297,10 +297,10 @@ struct XeFmhaFwdPrefillBase<128> {
     // Adaptive smaller Q tile to ensure >=2 waves: if too few WGs with BLK_Q=256,
     // use BLK_Q=128 for more waves and finer scheduling granularity.
     const int num_xe_cores = query_sm_count(*args.queue);
-    int num_q_tiles_256 = (args.seq_len_qo + 255) / 256;
-    int total_wgs_256 = num_q_tiles_256 * args.num_heads_q * args.batch;
+    int64_t const num_q_tiles_256 = (int64_t(args.seq_len_qo) + 255) / 256;
+    int64_t const total_wgs_256 = num_q_tiles_256 * args.num_heads_q * args.batch;
     // These magic numbers are from an empirical fit based on observed performance data.
-    bool use_small = (args.seq_len_kv_cache + args.seq_len_kv - 576) * args.num_heads_q <= 11840 ||
+    bool use_small = (int64_t(args.seq_len_kv_cache) + args.seq_len_kv - 576) * args.num_heads_q <= 11840 ||
                      total_wgs_256 < 2 * num_xe_cores;
 
     if (args.is_causal) {
