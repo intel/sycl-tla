@@ -147,6 +147,7 @@ struct FmhaFwdExampleRunner {
 
   // Whether the selected kernel packs the GQA group into its Q rows (sets the scaleQ layout).
   bool packs_gqa_q = false;
+  bool use_fast_exp = false;
 
   using ElementScale = typename Traits::ElementScale;
 
@@ -983,13 +984,15 @@ struct FmhaFwdExampleRunner {
                                          block_kernel_O.get());
 
     // vLLM-style check |out - ref| <= atol * s_v + rtol * |ref|. atol bounds near-zero outputs: FP4 keeps
-    // its old 0.5 * 0.5 floor; an 8-bit MMA rounds P to 3 mantissa bits (vLLM FP8 atol 0.02-0.06);
+    // its old 0.5 * 0.5 floor; E4M3 rounds P to 3 mantissa bits and E5M2 to 2;
     // 16-bit MMA paths use the vLLM bf16 level (0.015, scaled by the U[-1,1] V std 1/sqrt(3)).
     // The P rounding error scales with the per-tensor V descale s_v, so atol is in descaled units.
     float const output_scale =
         (PerTensorScale || (F8kvF16mma && !BlockScale)) ? static_cast<float>(scale_v) : 1.0f;
     float const rtol = FP4Input ? 0.5f : 0.05f;
-    float const atol = output_scale * (FP4Input ? 0.25f : (sizeof_bits_v<ElementMma> <= 8 ? 0.04f : 0.01f));
+    constexpr float fp8_base_atol = cute::is_same_v<ElementMma, cutlass::float_e5m2_t> ? 0.06f : 0.04f;
+    float const fp8_atol = fp8_base_atol + (use_fast_exp ? 0.02f : 0.0f);
+    float const atol = output_scale * (FP4Input ? 0.25f : (sizeof_bits_v<ElementMma> <= 8 ? fp8_atol : 0.01f));
     std::vector<float> ref(count_O), out(count_O);
     compat::memcpy<float>(ref.data(), block_ref_O.get(), count_O);
     compat::memcpy<float>(out.data(), block_kernel_O.get(), count_O);
@@ -1394,6 +1397,11 @@ struct FmhaFwdExampleRunner {
 
     auto select_args = [&](auto&& visit) { return select(args, visit); };
     packs_gqa_q = cutlass::mha::device::detail::fmha_fwd_packs_gqa_q(select_args);
+    if constexpr (EnableFastExp) {
+      use_fast_exp = args.fast_exp && select_args([](auto config, auto...) {
+        return decltype(config)::kFullFp8Qkv;
+      });
+    }
     int kv_tile_size = cutlass::mha::device::detail::fmha_fwd_kv_tile_size(select_args);
     if constexpr (!DecodeVarLen) {
       if (options.check_kv_dequant) {
