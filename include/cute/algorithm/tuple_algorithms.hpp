@@ -72,7 +72,7 @@ CUTE_HOST_DEVICE constexpr
 auto
 apply(T&& t, F&& f, seq<I...>)
 {
-  return f(get<I>(static_cast<T&&>(t))...);
+  return f(detail::at<I>(static_cast<T&&>(t))...);
 }
 
 } // end namespace detail
@@ -97,7 +97,7 @@ CUTE_HOST_DEVICE constexpr
 auto
 tapply(T&& t, F&& f, G&& g, seq<I...>)
 {
-  return g(f(get<I>(static_cast<T&&>(t)))...);
+  return g(f(detail::at<I>(static_cast<T&&>(t)))...);
 }
 
 template <class T0, class T1, class F, class G, int... I>
@@ -105,8 +105,8 @@ CUTE_HOST_DEVICE constexpr
 auto
 tapply(T0&& t0, T1&& t1, F&& f, G&& g, seq<I...>)
 {
-  return g(f(get<I>(static_cast<T0&&>(t0)),
-             get<I>(static_cast<T1&&>(t1)))...);
+  return g(f(detail::at<I>(static_cast<T0&&>(t0)),
+             detail::at<I>(static_cast<T1&&>(t1)))...);
 }
 
 template <class T0, class T1, class T2, class F, class G, int... I>
@@ -114,9 +114,9 @@ CUTE_HOST_DEVICE constexpr
 auto
 tapply(T0&& t0, T1&& t1, T2&& t2, F&& f, G&& g, seq<I...>)
 {
-  return g(f(get<I>(static_cast<T0&&>(t0)),
-             get<I>(static_cast<T1&&>(t1)),
-             get<I>(static_cast<T2&&>(t2)))...);
+  return g(f(detail::at<I>(static_cast<T0&&>(t0)),
+             detail::at<I>(static_cast<T1&&>(t1)),
+             detail::at<I>(static_cast<T2&&>(t2)))...);
 }
 
 } // end namespace detail
@@ -394,7 +394,7 @@ CUTE_HOST_DEVICE constexpr
 auto
 fold(T&& t, V const& v, F&& f, seq<Is...>)
 {
-  return (FoldAdaptor<F,V>{f,v} | ... | get<Is>(static_cast<T&&>(t))).val_;
+  return (FoldAdaptor<F,V>{f,v} | ... | detail::at<Is>(static_cast<T&&>(t))).val_;
 }
 
 } // end namespace detail
@@ -419,7 +419,7 @@ auto
 fold_first(T&& t, F&& f)
 {
   if constexpr (is_tuple<remove_cvref_t<T>>::value) {
-    return detail::fold(static_cast<T&&>(t), get<0>(t), f, make_range<1,tuple_size<remove_cvref_t<T>>::value>{});
+    return detail::fold(static_cast<T&&>(t), detail::at<0>(t), f, make_range<1,tuple_size<remove_cvref_t<T>>::value>{});
   } else {
     return t;
   }
@@ -438,7 +438,7 @@ decltype(auto)
 front(T&& t)
 {
   if constexpr (is_tuple<remove_cvref_t<T>>::value) {
-    return front(get<0>(static_cast<T&&>(t)));
+    return front(detail::at<0>(static_cast<T&&>(t)));
   } else {
     return static_cast<T&&>(t);
   }
@@ -457,10 +457,10 @@ back(T&& t)
 
     // MSVC needs a bit of extra help here deducing return types.
     // We help it by peeling off the nonrecursive case a level "early."
-    if constexpr (! is_tuple<remove_cvref_t<decltype(get<N - 1>(static_cast<T&&>(t)))>>::value) {
-      return get<N - 1>(static_cast<T&&>(t));
+    if constexpr (! is_tuple<remove_cvref_t<decltype(detail::at<N - 1>(static_cast<T&&>(t)))>>::value) {
+      return detail::at<N - 1>(static_cast<T&&>(t));
     } else {
-      return back(get<N - 1>(static_cast<T&&>(t)));
+      return back(detail::at<N - 1>(static_cast<T&&>(t)));
     }
   } else {
     return static_cast<T&&>(t);
@@ -497,7 +497,7 @@ CUTE_HOST_DEVICE constexpr
 auto
 select(T const& t)
 {
-  return cute::make_tuple(get<I>(t)...);
+  return cute::make_tuple(detail::at<I>(t)...);
 }
 
 // Wrap non-tuples into rank-1 tuples or forward
@@ -523,7 +523,7 @@ unwrap(T const& t)
 {
   if constexpr (is_tuple<T>::value) {
     if constexpr (tuple_size<T>::value == 1) {
-      return unwrap(get<0>(t));
+      return unwrap(detail::at<0>(t));
     } else {
       return t;
     }
@@ -598,7 +598,7 @@ unflatten_impl(FlatTuple const& flat_tuple, TargetProfile const& target_profile)
       return cute::make_tuple(append(result, sub_result), sub_tuple);
     });
   } else {
-    return cute::make_tuple(get<0>(flat_tuple), take<1, decltype(rank(flat_tuple))::value>(flat_tuple));
+    return cute::make_tuple(detail::at<0>(flat_tuple), take<1, decltype(rank(flat_tuple))::value>(flat_tuple));
   }
 
   CUTE_GCC_UNREACHABLE;
@@ -633,7 +633,7 @@ CUTE_HOST_DEVICE constexpr
 auto
 construct(T const& t, X const& x, seq<I...>, seq<J...>, seq<K...>)
 {
-  return cute::make_tuple(get<I>(t)..., (void(J),x)..., get<K>(t)...);
+  return cute::make_tuple(detail::at<I>(t)..., (void(J),x)..., detail::at<K>(t)...);
 }
 
 } // end namespace detail
@@ -868,7 +868,7 @@ auto
 iscan(T const& t, V const& v, F&& f, seq<I,Is...>)
 {
   // Apply the function to v and the element at I
-  auto v_next = f(v, get<I>(t));
+  auto v_next = f(v, detail::at<I>(t));
   // Replace I with v_next
   auto t_next = replace<I>(t, v_next);
 
@@ -915,7 +915,7 @@ escan(T const& t, V const& v, F&& f, seq<I,Is...>)
     return replace<I>(t, v);
   } else {
     // Apply the function to v and the element at I
-    auto v_next = f(v, get<I>(t));
+    auto v_next = f(v, detail::at<I>(t));
     // Replace I with v
     auto t_next = replace<I>(t, v);
 
@@ -958,7 +958,7 @@ CUTE_HOST_DEVICE constexpr
 auto
 zip_(Ts const&... ts)
 {
-  return cute::make_tuple(get<J>(ts)...);
+  return cute::make_tuple(detail::at<J>(ts)...);
 }
 
 template <class T, int... Is, int... Js>
@@ -967,7 +967,7 @@ auto
 zip(T const& t, seq<Is...>, seq<Js...>)
 {
   static_assert(conjunction<bool_constant<tuple_size<tuple_element_t<0,T>>::value == tuple_size<tuple_element_t<Is,T>>::value>...>::value, "Mismatched Ranks");
-  return cute::make_tuple(zip_<Js>(get<Is>(t)...)...);
+  return cute::make_tuple(zip_<Js>(detail::at<Is>(t)...)...);
 }
 
 } // end namespace detail
@@ -1014,11 +1014,11 @@ auto
 zip2_by(T const& t, TG const& guide, seq<Is...>, seq<Js...>)
 {
   // zip2_by produces the modes like ((A,a),(B,b),...)
-  auto split = cute::make_tuple(zip2_by(get<Is>(t), get<Is>(guide))...);
+  auto split = cute::make_tuple(zip2_by(detail::at<Is>(t), detail::at<Is>(guide))...);
 
   // Rearrange and append missing modes from t to make ((A,B,...),(a,b,...,x,y))
-  return cute::make_tuple(cute::make_tuple(get<0>(get<Is>(split))...),
-                          cute::make_tuple(get<1>(get<Is>(split))..., get<Js>(t)...));
+  return cute::make_tuple(cute::make_tuple(detail::at<0>(detail::at<Is>(split))...),
+                          cute::make_tuple(detail::at<1>(detail::at<Is>(split))..., detail::at<Js>(t)...));
 }
 
 } // end namespace detail
