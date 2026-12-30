@@ -207,6 +207,15 @@ if (CUTLASS_ENABLE_SYCL)
         -Wno-unused-function
         -Wno-unknown-pragmas
       )
+      if(WIN32)
+        add_compile_options(
+          # Look names up where a template is defined, as on Linux. By default icx, like MSVC, does it
+          # at the end of the file, where a later `using namespace` can make them ambiguous.
+          /Zc:twoPhase
+          # CMake passes -TP twice for .cu files.
+          -Wno-overriding-option
+        )
+      endif()
       if(CUTLASS_SYCL_WERROR)
         add_compile_options(-Werror)
         # The driver also checks its options when linking.
