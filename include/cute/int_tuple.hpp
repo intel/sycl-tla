@@ -42,9 +42,9 @@
  */
 
 namespace cute {
-// Implementation of get<0>(Integral).
+// Implementation of detail::at<0>(Integral).
 //   Even though is_tuple<Integral> is false and tuple_size<Integral> doesn't compile,
-//   CuTe defines rank(Integral) as 1, so it's useful for get<0>(Integral) to return its input
+//   CuTe defines rank(Integral) as 1, so it's useful for detail::at<0>(Integral) to return its input
 template <size_t I, class T, __CUTE_REQUIRES(cute::is_integral<cute::remove_cvref_t<T>>::value)>
 CUTE_HOST_DEVICE constexpr
 decltype(auto)
@@ -54,13 +54,13 @@ get(T&& t) noexcept
   return static_cast<T&&>(t);
 }
 
-// Custom recursive get for anything that implements get<I>(.) (for a single integer I).
+// Custom recursive get for anything that implements detail::at<I>(.) (for a single integer I).
 template <size_t I0, size_t I1, size_t... Is, class T>
 CUTE_HOST_DEVICE constexpr
 decltype(auto)
 get(T&& t) noexcept
 {
-  return get<I1, Is...>(get<I0>(static_cast<T&&>(t)));
+  return get<I1, Is...>(detail::at<I0>(static_cast<T&&>(t)));
 }
 }
 
@@ -119,7 +119,7 @@ auto
 shape(IntTuple const& s)
 {
   if constexpr (is_tuple<IntTuple>::value) {
-    return shape<Is...>(get<I>(s));
+    return shape<Is...>(detail::at<I>(s));
   } else {
     return get<I,Is...>(shape(s));
   }
@@ -243,7 +243,7 @@ struct Product
 // Callable product function object
 CUTE_INLINE_CONSTANT Product product;
 
-// Return a rank(t) tuple @a result such that get<i>(@a result) = product(get<i>(@a t))
+// Return a rank(t) tuple @a result such that detail::at<i>(@a result) = product(detail::at<i>(@a t))
 template <class Tuple>
 CUTE_HOST_DEVICE constexpr
 auto
@@ -334,7 +334,7 @@ ceil_div(IntTupleA const& a, IntTupleB const& b)
     } else {                                     // tuple int
       auto [result, rest] = fold(a, cute::make_tuple(cute::make_tuple(), b),
         [] (auto const& init, auto const& ai) {
-          return cute::make_tuple(append(get<0>(init), ceil_div(ai, get<1>(init))), ceil_div(get<1>(init), ai));
+          return cute::make_tuple(append(detail::at<0>(init), ceil_div(ai, detail::at<1>(init))), ceil_div(detail::at<1>(init), ai));
         });
       return result;
     }
@@ -393,7 +393,7 @@ shape_div(IntTupleA const& a, IntTupleB const& b)
     } else {                                     // tuple int
       auto [result, rest] = fold(a, cute::make_tuple(cute::make_tuple(), b),
         [] (auto const& init, auto const& ai) {
-          return cute::make_tuple(append(get<0>(init), shape_div(ai, get<1>(init))), shape_div(get<1>(init), ai));
+          return cute::make_tuple(append(detail::at<0>(init), shape_div(ai, detail::at<1>(init))), shape_div(detail::at<1>(init), ai));
         });
       return result;
     }
@@ -672,7 +672,7 @@ fill_int_tuple_from(Tuple& result, TupleV const& vals)
       return fill_int_tuple_from(r, init);
     } else {                                                             // Assign and consume arg
       static_assert(tuple_size<remove_cvref_t<decltype(init)>>::value > 0, "Not enough values to fill with!");
-      r = get<0>(init);
+      r = detail::at<0>(init);
       return remove<0>(init);
     }
 
@@ -710,7 +710,7 @@ to_array(IntTuple const& t)
   auto flat_t = flatten_to_tuple(t);
   constexpr int N = tuple_size<decltype(flat_t)>::value;
   cute::array<T,N> result;
-  for_each(make_seq<N>{}, [&] (auto i) { result[i] = get<i>(flat_t); });
+  for_each(make_seq<N>{}, [&] (auto i) { result[i] = detail::at<i>(flat_t); });
   return result;
 }
 
@@ -762,7 +762,7 @@ lex_less_impl(TupleA const& a, TupleB const& b)
   } else if constexpr (I == tuple_size<TupleA>::value) {
     return cute::true_type{};     // Terminal: TupleA is exhausted, TupleB is not exhausted
   } else {
-    return lex_less(get<I>(a), get<I>(b)) || (get<I>(a) == get<I>(b) && lex_less_impl<I+1>(a,b));
+    return lex_less(detail::at<I>(a), detail::at<I>(b)) || (detail::at<I>(a) == detail::at<I>(b) && lex_less_impl<I+1>(a,b));
   }
 
   CUTE_GCC_UNREACHABLE;
@@ -796,7 +796,7 @@ elem_less_impl(TupleA const& a, TupleB const& b)
   } else if constexpr (I == tuple_size<TupleB>::value) {
     return cute::false_type{};    // Terminal: TupleA is not exhausted, TupleB is exhausted
   } else {
-    return elem_less(get<I>(a), get<I>(b)) && elem_less_impl<I+1>(a,b);
+    return elem_less(detail::at<I>(a), detail::at<I>(b)) && elem_less_impl<I+1>(a,b);
   }
 
   CUTE_GCC_UNREACHABLE;
