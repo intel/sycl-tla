@@ -44,15 +44,16 @@
                    any overflow/spread fallback from Loop 1.
       - Epilogue : Normalize O by 1 / R_DEN (0 for empty rows), convert to BF16, block2D store.
 
-    Register map (split blocks, 482 GRFs total + 11 GRFs softmax/tmp + 6-7 GRFs payloads = 0 B spill):
-      - O_0..3_BUF  : 4 x 64 GRFs = 256 GRFs  (FP32 output accumulators, 32Q x 128D)
-      - Q_BLK0..3   : 4 x 32 GRFs = 128 GRFs  (BF16/FP16 resident Q tile, 32Q x 128D)
-      - BIG         : 1568 UD     =  98 GRFs  (shared scratch arena, mod-16 bank-conflict-free):
-          * S_0..3_0..1 : BIG[   0 .. 4096)  64 GRFs  (FP32 QK^T scores, 32Q x 32K)
-          * P_0..3_0..1 : BIG[  64 .. 2112)  32 GRFs  (16-bit softmax P, aliases S + 1 GRF)
-          * VB1 / RS_*  : BIG[2176 .. 4224)  32 GRFs  (V ping-pong buf 1; reused by 3-acc XMX rowsum)
-          * KB0..1 / VB0: BIG[4224 .. 6272)  32 GRFs  (K ping-pong buffers; reused by V buf 0)
-          * STG_BF0..3  : BIG[   0 .. 2048)  32 GRFs  (epilogue BF16 store staging, aliases S)
+    Register map (split GRFx2-aligned blocks, 486 GRFs + 8 GRFs tmp + 6-7 GRFs payloads = 0 B spill, 0-BC QK/PV):
+      - O_0..3_BUF  : 4 x 64 GRFs = 256 GRFs  (FP32 output accumulators, 32Q x 128D, align=GRFx2, %4 == (B+2)%4)
+      - Q_BLK0..3   : 4 x 32 GRFs = 128 GRFs  (BF16/FP16 resident Q tile, 32Q x 128D, align=GRFx2, even)
+      - BIG         : 1632 UD     = 102 GRFs  (align=GRFx2 at even base B; 102%4 == 2 places O at (B+2)%4):
+          * P_0..3_0..1 : BIG[   0 .. 2048)  32 GRFs  (16-bit softmax P, %4 == B%4; disjoint from O)
+          * S_0..3_0..1 : BIG[  64 .. 4160)  64 GRFs  (FP32 QK^T scores, odd %16 in {B+1, B+9}; P writes strictly behind S)
+          * VB1 / RS_*  : BIG[2240 .. 4288)  32 GRFs  (V ping-pong buf 1 / 3-acc XMX rowsum, odd %16 in {B+3, B+11})
+          * KB0..1 / VB0: BIG[4288 .. 6336)  32 GRFs  (K ping-pong / V buf 0, odd %16 in {B+3, B+11})
+          * V_M0..1/DEN0: BIG[6336 .. 6528)   3 GRFs  (packs mod-4 tail with 0 wasted GRFs)
+          * STG_BF0..3  : BIG[   0 .. 2048)  32 GRFs  (epilogue BF16 store staging, aliases P)
 
     Inline asm operand bindings:
       %0 = pl_k.payload    %1 = pl_v.payload    %2 = pl_pfk.payload   %3 = pl_pfv.payload
@@ -60,12 +61,10 @@
       %6 = pt_in (PagedKV only; see PT ABI in mha_xe35_mono_common.hpp)
 
     Hex literal reference used in vISA:
-      0xF149F2CA:f = -1.0e30f    (uninitialized row-max sentinel)
-      0xE0A8652B:f = -9.7073e19f (uninitialized sentinel comparison threshold)
       0x60AD78EC:f =  1.0e20f    (Loop 1 denominator overflow guard threshold)
       0x42000000:f =  32.0f      (Tile 0 global-max headroom bias)
       0x42C00000:f =  96.0f      (Tile 0 max-spread fallback threshold)
-      0xFF800000:f = -inf        (causal / K-remainder mask fill)
+      0xFF800000:f = -inf        (uninitialized V_M sentinel & causal / K-remainder mask fill)
       0x3F803F80:ud = {1.0bf16, 1.0bf16} (XMX rowsum B operand)
       0x0000070F:ud = Block2D store descriptor (width-1=15, height-1=7, count-1=0 -> 16x8 d32)
 */
@@ -97,7 +96,7 @@ namespace MHA_NAMESPACE::device {
 // =================================================================================================
 
 #define CUTLASS_BF16_DECL_Q_BLK(B, K0, K1) \
-      ".decl Q_BLK" #B " v_type=G type=UD num_elts=512 align=wordx32\n" \
+      ".decl Q_BLK" #B " v_type=G type=UD num_elts=512 align=GRFx2\n" \
       ".decl Q_0_" #K0 "   v_type=G type=UD num_elts=64 alias=<Q_BLK" #B ",0>\n" \
       ".decl Q_0_" #K1 " v_type=G type=UD num_elts=64 alias=<Q_BLK" #B ",1024>\n" \
       ".decl Q_1_" #K0 "   v_type=G type=UD num_elts=64 alias=<Q_BLK" #B ",256>\n" \
@@ -123,15 +122,12 @@ namespace MHA_NAMESPACE::device {
       ".decl PT_Q   v_type=G type=UQ num_elts=8    alias=<%6,0>\n"
 
 #define CUTLASS_BF16_DECL_ALL(PT_DECLS, P_TYPE) \
-      ".decl BIG    v_type=G type=UD num_elts=1568 align=wordx32\n" \
-      ".decl HOT    v_type=G type=UD num_elts=16   alias=<%5,0>\n" \
-      ".decl HOT_D  v_type=G type=D  num_elts=16   alias=<%5,0>\n" \
-      ".decl HOT_F  v_type=G type=F  num_elts=16   alias=<%5,0>\n" \
-      ".decl HOT_Q  v_type=G type=UQ num_elts=8    alias=<%5,0>\n" \
+      ".decl BIG    v_type=G type=UD num_elts=1632 align=GRFx2\n" \
+      MHA_XE35_DECLARE_INPUTS(%5) \
       PT_DECLS \
-      ".decl V_M0   v_type=G type=F  num_elts=16   align=GRF\n" \
-      ".decl V_M1   v_type=G type=F  num_elts=16   align=GRF\n" \
-      ".decl R_DEN0 v_type=G type=F  num_elts=16   align=GRF\n" \
+      ".decl V_M0   v_type=G type=F  num_elts=16   alias=<BIG,6336>\n" \
+      ".decl V_M1   v_type=G type=F  num_elts=16   alias=<BIG,6400>\n" \
+      ".decl R_DEN0 v_type=G type=F  num_elts=16   alias=<BIG,6464>\n" \
       ".decl R_DEN1 v_type=G type=F  num_elts=16   align=GRF\n" \
       ".decl R_BS0  v_type=G type=F  num_elts=16   align=GRF\n" \
       ".decl R_BS1  v_type=G type=F  num_elts=16   align=GRF\n" \
@@ -162,45 +158,38 @@ namespace MHA_NAMESPACE::device {
       CUTLASS_BF16_DECL_Q_BLK(1, 2, 3) \
       CUTLASS_BF16_DECL_Q_BLK(2, 4, 5) \
       CUTLASS_BF16_DECL_Q_BLK(3, 6, 7) \
-      CUTLASS_BF16_DECL_S_ROW(0,    0,  512) \
-      CUTLASS_BF16_DECL_S_ROW(1, 1024, 1536) \
-      CUTLASS_BF16_DECL_S_ROW(2, 2048, 2560) \
-      CUTLASS_BF16_DECL_S_ROW(3, 3072, 3584) \
-      CUTLASS_BF16_DECL_P_ROW(0,   64,  320, P_TYPE) \
-      CUTLASS_BF16_DECL_P_ROW(1,  576,  832, P_TYPE) \
-      CUTLASS_BF16_DECL_P_ROW(2, 1088, 1344, P_TYPE) \
-      CUTLASS_BF16_DECL_P_ROW(3, 1600, 1856, P_TYPE) \
-      ".decl VB1 v_type=G type=UD num_elts=512 alias=<BIG,2176>\n" \
-      ".decl VB1_0_0 v_type=G type=UD num_elts=128 alias=<BIG,2176>\n" \
-      ".decl VB1_0_1 v_type=G type=UD num_elts=128 alias=<BIG,2688>\n" \
-      ".decl VB1_1_0 v_type=G type=UD num_elts=128 alias=<BIG,3200>\n" \
-      ".decl VB1_1_1 v_type=G type=UD num_elts=128 alias=<BIG,3712>\n" \
-      ".decl RS_BO v_type=G type=UD num_elts=128 alias=<BIG,2176>\n" \
-      ".decl RS_D0 v_type=G type=F  num_elts=128 alias=<BIG,2688>\n" \
-      ".decl RS_D1 v_type=G type=F  num_elts=128 alias=<BIG,3200>\n" \
-      ".decl RS_D2 v_type=G type=F  num_elts=128 alias=<BIG,3712>\n" \
-      ".decl KB0 v_type=G type=UD num_elts=256 alias=<BIG,4224>\n" \
-      ".decl KB1 v_type=G type=UD num_elts=256 alias=<BIG,5248>\n" \
-      ".decl KB0_0 v_type=G type=UD num_elts=128 alias=<BIG,4224>\n" \
-      ".decl KB0_1 v_type=G type=UD num_elts=128 alias=<BIG,4736>\n" \
-      ".decl KB1_0 v_type=G type=UD num_elts=128 alias=<BIG,5248>\n" \
-      ".decl KB1_1 v_type=G type=UD num_elts=128 alias=<BIG,5760>\n" \
-      ".decl VB0 v_type=G type=UD num_elts=512 alias=<BIG,4224>\n" \
-      ".decl VB0_0_0 v_type=G type=UD num_elts=128 alias=<BIG,4224>\n" \
-      ".decl VB0_0_1 v_type=G type=UD num_elts=128 alias=<BIG,4736>\n" \
-      ".decl VB0_1_0 v_type=G type=UD num_elts=128 alias=<BIG,5248>\n" \
-      ".decl VB0_1_1 v_type=G type=UD num_elts=128 alias=<BIG,5760>\n" \
+      CUTLASS_BF16_DECL_S_ROW(0,   64,  576) \
+      CUTLASS_BF16_DECL_S_ROW(1, 1088, 1600) \
+      CUTLASS_BF16_DECL_S_ROW(2, 2112, 2624) \
+      CUTLASS_BF16_DECL_S_ROW(3, 3136, 3648) \
+      CUTLASS_BF16_DECL_P_ROW(0,    0,  256, P_TYPE) \
+      CUTLASS_BF16_DECL_P_ROW(1,  512,  768, P_TYPE) \
+      CUTLASS_BF16_DECL_P_ROW(2, 1024, 1280, P_TYPE) \
+      CUTLASS_BF16_DECL_P_ROW(3, 1536, 1792, P_TYPE) \
+      ".decl VB1 v_type=G type=UD num_elts=512 alias=<BIG,2240>\n" \
+      ".decl VB1_0_0 v_type=G type=UD num_elts=128 alias=<BIG,2240>\n" \
+      ".decl VB1_0_1 v_type=G type=UD num_elts=128 alias=<BIG,2752>\n" \
+      ".decl VB1_1_0 v_type=G type=UD num_elts=128 alias=<BIG,3264>\n" \
+      ".decl VB1_1_1 v_type=G type=UD num_elts=128 alias=<BIG,3776>\n" \
+      ".decl RS_BO v_type=G type=UD num_elts=128 alias=<BIG,2240>\n" \
+      ".decl RS_D0 v_type=G type=F  num_elts=128 alias=<BIG,2752>\n" \
+      ".decl RS_D1 v_type=G type=F  num_elts=128 alias=<BIG,3264>\n" \
+      ".decl RS_D2 v_type=G type=F  num_elts=128 alias=<BIG,3776>\n" \
+      ".decl KB0 v_type=G type=UD num_elts=256 alias=<BIG,4288>\n" \
+      ".decl KB1 v_type=G type=UD num_elts=256 alias=<BIG,5312>\n" \
+      ".decl KB0_0 v_type=G type=UD num_elts=128 alias=<BIG,4288>\n" \
+      ".decl KB0_1 v_type=G type=UD num_elts=128 alias=<BIG,4800>\n" \
+      ".decl KB1_0 v_type=G type=UD num_elts=128 alias=<BIG,5312>\n" \
+      ".decl KB1_1 v_type=G type=UD num_elts=128 alias=<BIG,5824>\n" \
+      ".decl VB0 v_type=G type=UD num_elts=512 alias=<BIG,4288>\n" \
+      ".decl VB0_0_0 v_type=G type=UD num_elts=128 alias=<BIG,4288>\n" \
+      ".decl VB0_0_1 v_type=G type=UD num_elts=128 alias=<BIG,4800>\n" \
+      ".decl VB0_1_0 v_type=G type=UD num_elts=128 alias=<BIG,5312>\n" \
+      ".decl VB0_1_1 v_type=G type=UD num_elts=128 alias=<BIG,5824>\n" \
       CUTLASS_F16_DECL_STG(0,    0) \
       CUTLASS_F16_DECL_STG(1,  512) \
       CUTLASS_F16_DECL_STG(2, 1024) \
-      CUTLASS_F16_DECL_STG(3, 1536) \
-      ".decl PLK_Q  v_type=G type=UQ num_elts=8  alias=<%0,0>\n" \
-      ".decl PLK_UD v_type=G type=UD num_elts=16 alias=<%0,0>\n" \
-      ".decl PLK_Y  v_type=G type=D  num_elts=1  alias=<%0,24>\n" \
-      ".decl PLV_H  v_type=G type=D  num_elts=1  alias=<%1,12>\n" \
-      ".decl PLV_Y  v_type=G type=D  num_elts=1  alias=<%1,24>\n" \
-      ".decl PFK_Y  v_type=G type=D  num_elts=1  alias=<%2,24>\n" \
-      ".decl PFV_Y  v_type=G type=D  num_elts=1  alias=<%3,24>\n"
+      CUTLASS_F16_DECL_STG(3, 1536)
 
 // Zero-initialize all 256 GRFs of O_0..3_0..7 and reset online-softmax state (prologue & overflow restart).
 #define CUTLASS_BF16_RESET_STATE() \
@@ -208,8 +197,8 @@ namespace MHA_NAMESPACE::device {
       CUTLASS_F16_ZERO_O_ROW(2) CUTLASS_F16_ZERO_O_ROW(3) \
       "mov (M1_NM, 16) R_DEN0(0,0)<1> 0x00000000:f\n" \
       "mov (M1_NM, 16) R_DEN1(0,0)<1> 0x00000000:f\n" \
-      "mov (M1_NM, 16) V_M0(0,0)<1>   0xF149F2CA:f\n" \
-      "mov (M1_NM, 16) V_M1(0,0)<1>   0xF149F2CA:f\n" \
+      "mov (M1_NM, 16) V_M0(0,0)<1>   0xFF800000:f\n" \
+      "mov (M1_NM, 16) V_M1(0,0)<1>   0xFF800000:f\n" \
       "mov (M1_NM, 1)  HOT_D(0,10)<1> 0:d\n"
 
 // Horizontal row-wise max across 32 columns for one Q row -> DST(0, IDX).
@@ -412,9 +401,14 @@ namespace MHA_NAMESPACE::device {
       CUTLASS_BF16_MASK_ROW8(3, 24, 25, 26, 27, 28, 29, 30, 31)
 
 // Loop 2 exact per-row online-softmax O rescale for one 16-row half (M0 = rows 0..7, M1 = rows 8..15).
+// Uses empty-denominator state (R_DEN <= 0) so finite logits below -1e30f are preserved without
+// clamping, while fully-masked (-inf) rows map to a finite 0 reference so (-inf) - V_M never yields NaN.
 #define CUTLASS_BF16_LOOP2_RESCALE_HALF(M0, M1, V_M, R_DEN, V_BMAX) \
+      "cmp.le (M1_NM, 16) P_ZERO " #R_DEN "(0,0)<1;1,0> 0x00000000:f\n" \
       "max (M1_NM, 16) VT0(0,0)<1> " #V_M "(0,0)<1;1,0> " #V_BMAX "(0,0)<1;1,0>\n" \
-      "cmp.lt (M1_NM, 16) P_ZERO " #V_M "(0,0)<1;1,0> 0xE0A8652B:f\n" \
+      "(P_ZERO) mov (M1_NM, 16) VT0(0,0)<1> " #V_BMAX "(0,0)<1;1,0>\n" \
+      "cmp.eq (M1_NM, 16) TPM VT0(0,0)<1;1,0> 0xFF800000:f\n" \
+      "(TPM) mov (M1_NM, 16) VT0(0,0)<1> 0x00000000:f\n" \
       "add (M1_NM, 16) VT1(0,0)<1> " #V_M "(0,0)<1;1,0> (-)VT0(0,0)<1;1,0>\n" \
       "exp (M1_NM, 16) VT1(0,0)<1> VT1(0,0)<1;1,0>\n" \
       "(P_ZERO) mov (M1_NM, 16) VT1(0,0)<1> 0x00000000:f\n" \
@@ -460,6 +454,7 @@ namespace MHA_NAMESPACE::device {
 #define CUTLASS_FMHA_XE35_F16_MONO_VISA(PF_DESC, PF_N, LBL, PAGED, DPAS_T, P_TYPE, RS_ONE_HEX, BIAS_HEX, SPREAD_HEX) \
       "{\n" \
       CUTLASS_BF16_DECL_ALL(CUTLASS_BF16_DECL_PAGED_##PAGED, P_TYPE) \
+      MHA_XE35_COPY_INPUTS() \
       /* Prologue: load resident Q (32x128) and zero O / online-softmax state */ \
       "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) Q_BLK0:d16.2x16x32nn flat[%4+(0,0)]\n" \
       "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) Q_BLK1:d16.2x16x32nn flat[%4+(32,0)]\n" \
@@ -503,8 +498,8 @@ namespace MHA_NAMESPACE::device {
       CUTLASS_F16_PV_GEMM_32x32( \
           CUTLASS_F16_ADV_V_##PAGED(), \
           CUTLASS_F16_RELOAD_PNEXT_##PAGED() \
-      "(P_NEXT) lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB0:d32.16x16tn flat[%0+(0,0)]\n" \
-      "(P_NEXT) lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB1:d32.16x16tn flat[%0+(0,16)]\n" \
+      "(P_NEXT) lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB0:d32.16x16tn flat[PLK_UD+(0,0)]\n" \
+      "(P_NEXT) lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB1:d32.16x16tn flat[PLK_UD+(0,16)]\n" \
           "fence_sw\n", DPAS_T) \
       "fence_sw\n" \
       CUTLASS_BF16_ACCUM_DEN() \
@@ -544,7 +539,7 @@ namespace MHA_NAMESPACE::device {
       CUTLASS_BF16_ROWMAX_32_SCALED() \
       CUTLASS_BF16_LOOP2_RESCALE_HALF(0, 1, V_M0, R_DEN0, VTA_F) \
       CUTLASS_BF16_LOOP2_RESCALE_HALF(2, 3, V_M1, R_DEN1, VTB_F) \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[%1+(0,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[PLV_UD+(0,0)]\n" \
       "fence_sw\n" \
       CUTLASS_F16_LOOP2_SM_BLK(0, 0, V_M0, 0, 1, 2, 3, 4, 5, 6, 7) \
       CUTLASS_F16_LOOP2_SM_BLK(0, 1, V_M0, 0, 1, 2, 3, 4, 5, 6, 7) \

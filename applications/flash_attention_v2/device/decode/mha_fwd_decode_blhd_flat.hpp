@@ -560,7 +560,7 @@ public:
             int const page_local = t / tiles_per_page;
             int const tile_in_page = t % tiles_per_page;
             int const blk = p.page_table != nullptr
-                ? p.page_table[b * p.max_pages_per_seq + page_local]
+                ? p.page_table[int64_t(b) * p.max_pages_per_seq + page_local]
                 : page_local;
             int64_t const row0 = int64_t(blk) * p.page_size + int64_t(tile_in_page) * kTileK;
             int64_t const off = row0 * Hkv * kD * kKvBytes;

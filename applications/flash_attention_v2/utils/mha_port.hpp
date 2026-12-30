@@ -140,6 +140,12 @@ inline int query_sm_count(const sycl::queue& queue) {
       dev.get_info<sycl::ext::intel::info::device::gpu_subslices_per_slice>());
 }
 
+// Returns true when `queue` matches the framework's current execution stream for DeviceBuffer
+// allocations (always true when DeviceBuffer allocates directly on its explicit `queue`).
+inline bool is_current_stream_queue(sycl::queue const&) {
+  return true;
+}
+
 // Called after an entry point enqueued its kernels on `queue`, before their DeviceBuffers are
 // released: waits, since DeviceBuffer frees its memory without waiting for those kernels.
 inline void sync_after_launch(sycl::queue& queue) {

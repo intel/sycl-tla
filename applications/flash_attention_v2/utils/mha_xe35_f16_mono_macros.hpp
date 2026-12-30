@@ -40,8 +40,8 @@
 #if !defined(CUTLASS_F16_MONO_MACROS_UNDEF)
 
 // O accumulator row block (64 GRFs = 8 x 8-GRF tiles of 8Q x 16D FP32).
-#define CUTLASS_F16_DECL_O_ROW(M, BUF_NAME) \
-      ".decl " #BUF_NAME " v_type=G type=F num_elts=1024 align=wordx32\n" \
+#define CUTLASS_F16_DECL_O_ROW_ALIGN(M, BUF_NAME, ALIGN) \
+      ".decl " #BUF_NAME " v_type=G type=F num_elts=1024 align=" #ALIGN "\n" \
       ".decl O_" #M "_0 v_type=G type=F num_elts=128 alias=<" #BUF_NAME ",0>\n" \
       ".decl O_" #M "_1 v_type=G type=F num_elts=128 alias=<" #BUF_NAME ",512>\n" \
       ".decl O_" #M "_2 v_type=G type=F num_elts=128 alias=<" #BUF_NAME ",1024>\n" \
@@ -50,6 +50,8 @@
       ".decl O_" #M "_5 v_type=G type=F num_elts=128 alias=<" #BUF_NAME ",2560>\n" \
       ".decl O_" #M "_6 v_type=G type=F num_elts=128 alias=<" #BUF_NAME ",3072>\n" \
       ".decl O_" #M "_7 v_type=G type=F num_elts=128 alias=<" #BUF_NAME ",3584>\n"
+
+#define CUTLASS_F16_DECL_O_ROW(M, BUF_NAME) CUTLASS_F16_DECL_O_ROW_ALIGN(M, BUF_NAME, GRFx2)
 
 // Epilogue staging buffer (8 GRFs = 8Q x 32D BF16, aliases dead S region in BIG).
 #define CUTLASS_F16_DECL_STG(I, A) \
@@ -71,8 +73,8 @@
 
 // Load initial D=0..31 chunk of K (32K x 32D transposed) into KB0/KB1.
 #define CUTLASS_F16_LOAD_K_INIT() \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB0:d32.16x16tn flat[%0+(0,0)]\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB1:d32.16x16tn flat[%0+(0,16)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB0:d32.16x16tn flat[PLK_UD+(0,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB1:d32.16x16tn flat[PLK_UD+(0,16)]\n" \
       "fence_sw\n"
 
 // Ping-pong 64-DPAS QK^T GEMM (32Q x 32K x 128D = 128 B/DPAS).
@@ -99,27 +101,27 @@
 #define CUTLASS_F16_QK_GEMM_BODY(DPAS_T) \
       CUTLASS_F16_QK_DPAS8_INIT(0, KB0, 0, 1, DPAS_T) \
       "fence_sw\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB0:d32.16x16tn flat[%0+(16,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB0:d32.16x16tn flat[PLK_UD+(16,0)]\n" \
       "fence_sw\n" \
       CUTLASS_F16_QK_DPAS8_INIT(1, KB1, 0, 1, DPAS_T) \
       "fence_sw\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB1:d32.16x16tn flat[%0+(16,16)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB1:d32.16x16tn flat[PLK_UD+(16,16)]\n" \
       "fence_sw\n" \
       CUTLASS_F16_QK_DPAS8_ACC(0, KB0, 2, 3, DPAS_T) \
       "fence_sw\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB0:d32.16x16tn flat[%0+(32,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB0:d32.16x16tn flat[PLK_UD+(32,0)]\n" \
       "fence_sw\n" \
       CUTLASS_F16_QK_DPAS8_ACC(1, KB1, 2, 3, DPAS_T) \
       "fence_sw\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB1:d32.16x16tn flat[%0+(32,16)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB1:d32.16x16tn flat[PLK_UD+(32,16)]\n" \
       "fence_sw\n" \
       CUTLASS_F16_QK_DPAS8_ACC(0, KB0, 4, 5, DPAS_T) \
       "fence_sw\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB0:d32.16x16tn flat[%0+(48,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB0:d32.16x16tn flat[PLK_UD+(48,0)]\n" \
       "fence_sw\n" \
       CUTLASS_F16_QK_DPAS8_ACC(1, KB1, 4, 5, DPAS_T) \
       "fence_sw\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB1:d32.16x16tn flat[%0+(48,16)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB1:d32.16x16tn flat[PLK_UD+(48,16)]\n" \
       "fence_sw\n" \
       CUTLASS_F16_QK_DPAS8_ACC(0, KB0, 6, 7, DPAS_T) \
       CUTLASS_F16_QK_DPAS8_ACC(1, KB1, 6, 7, DPAS_T)
@@ -155,15 +157,15 @@
                                     AFTER_VB1_96_HOOK, BEFORE_STAGE3_HOOK, DPAS_T)
 
 #define CUTLASS_F16_PV_GEMM_32x32_IMPL(STAGE0, AFTER_VB1_96_HOOK, BEFORE_STAGE3_HOOK, DPAS_T) \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB1:d16.2x16x32nt flat[%1+(32,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB1:d16.2x16x32nt flat[PLV_UD+(32,0)]\n" \
       "fence_sw\n" \
       STAGE0 \
       "fence_sw\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[%1+(64,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[PLV_UD+(64,0)]\n" \
       "fence_sw\n" \
       CUTLASS_F16_PV_STAGE(VB1, 2, 3, DPAS_T) \
       "fence_sw\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB1:d16.2x16x32nt flat[%1+(96,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB1:d16.2x16x32nt flat[PLV_UD+(96,0)]\n" \
       AFTER_VB1_96_HOOK \
       "fence_sw\n" \
       CUTLASS_F16_PV_STAGE(VB0, 4, 5, DPAS_T) \
@@ -217,7 +219,7 @@
       CUTLASS_F16_EPILOG_ROW(M, C0, C1, STG, 2, V2) CUTLASS_F16_EPILOG_ROW(M, C0, C1, STG, 3, V3) \
       CUTLASS_F16_EPILOG_ROW(M, C0, C1, STG, 4, V4) CUTLASS_F16_EPILOG_ROW(M, C0, C1, STG, 5, V5) \
       CUTLASS_F16_EPILOG_ROW(M, C0, C1, STG, 6, V6) CUTLASS_F16_EPILOG_ROW(M, C0, C1, STG, 7, V7) \
-      "lsc_store_block2d.ugm.uc.wb.uc (M1, 1) flat[%0+(" #DX "," #DY ")] STG_UD" #STG ":d32.16x8nn\n"
+      "lsc_store_block2d.ugm.uc.wb.uc (M1, 1) flat[PLK_UD+(" #DX "," #DY ")] STG_UD" #STG ":d32.16x8nn\n"
 
 #define CUTLASS_F16_EPILOG_BAND(M, DY, V0, V1, V2, V3, V4, V5, V6, V7) \
       CUTLASS_F16_EPILOG_TILE(M, 0, 1, 0,  0, DY, V0, V1, V2, V3, V4, V5, V6, V7) \
@@ -263,24 +265,24 @@
 
 // Cooperative KV prefetch issue helpers (1, 2, or 4 column slices per SG).
 #define CUTLASS_F16_PF_ISSUE_1(PF_DESC) \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[%2+(0,0)]\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[%3+(0,0)]\n"
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[PFK_UD+(0,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[PFV_UD+(0,0)]\n"
 
 #define CUTLASS_F16_PF_ISSUE_2(PF_DESC) \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[%2+(0,0)]\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[%2+(32,0)]\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[%3+(0,0)]\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[%3+(32,0)]\n"
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[PFK_UD+(0,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[PFK_UD+(32,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[PFV_UD+(0,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[PFV_UD+(32,0)]\n"
 
 #define CUTLASS_F16_PF_ISSUE_4(PF_DESC) \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[%2+(0,0)]\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[%2+(32,0)]\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[%2+(64,0)]\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[%2+(96,0)]\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[%3+(0,0)]\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[%3+(32,0)]\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[%3+(64,0)]\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[%3+(96,0)]\n"
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[PFK_UD+(0,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[PFK_UD+(32,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[PFK_UD+(64,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[PFK_UD+(96,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[PFV_UD+(0,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[PFV_UD+(32,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[PFV_UD+(64,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" PF_DESC " flat[PFV_UD+(96,0)]\n"
 
 #define CUTLASS_F16_PAGED_PF_IMM(TILE_IMM, PF_DESC, PF_N, LBL, TAG, CACHE_HINT) \
       "mov (M1_NM, 1) VTA_D(0,2)<1> " #TILE_IMM ":d\n" \
@@ -323,12 +325,12 @@
       "L_KE" LBL ":\n"
 
 #define CUTLASS_F16_MID_PF_0(PF_DESC, PF_N, LBL) \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[%1+(0,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[PLV_UD+(0,0)]\n" \
       CUTLASS_F16_CONTIG_PF_PAIR(PF_DESC, PF_N) \
       "fence_sw\n"
 
 #define CUTLASS_F16_MID_PF_1(PF_DESC, PF_N, LBL) \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[%1+(0,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[PLV_UD+(0,0)]\n" \
       CUTLASS_F16_PF_ISSUE_##PF_N(PF_DESC) \
       "fence_sw\n"
 
@@ -440,5 +442,6 @@
 #undef CUTLASS_F16_ZERO_O_COL
 #undef CUTLASS_F16_DECL_STG
 #undef CUTLASS_F16_DECL_O_ROW
+#undef CUTLASS_F16_DECL_O_ROW_ALIGN
 
 #endif

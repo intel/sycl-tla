@@ -170,19 +170,11 @@ FmhaFwdArguments make_args(
   a.k = dk;
   a.v = dv;
   a.o = do_buf;
-  if (nhd) {
-    // NHD: [B, S, H, D] -> stride_seq = H*D, stride_head = D, stride_batch = S*H*D
-    a.stride_q = {hq * head_dim, head_dim, sq * hq * head_dim};
-    a.stride_k = {hkv * head_dim, head_dim, kv_rows * hkv * head_dim};
-    a.stride_v = {hkv * head_dim, head_dim, kv_rows * hkv * head_dim};
-    a.stride_o = {hq * head_dim, head_dim, sq * hq * head_dim};
-  } else {
-    // HND: [B, H, S, D] -> stride_seq = D, stride_head = S*D, stride_batch = H*S*D
-    a.stride_q = {head_dim, head_dim * sq, head_dim * sq * hq};
-    a.stride_k = {head_dim, head_dim * kv_rows, head_dim * kv_rows * hkv};
-    a.stride_v = {head_dim, head_dim * kv_rows, head_dim * kv_rows * hkv};
-    a.stride_o = {head_dim, head_dim * sq, head_dim * sq * hq};
-  }
+  auto packed_stride = [&](int64_t heads, int64_t rows) -> cutlass::mha::device::FmhaFwdStride {
+    return {nhd ? heads * head_dim : head_dim, nhd ? head_dim : rows * head_dim, rows * heads * head_dim};
+  };
+  a.stride_q = a.stride_o = packed_stride(hq, sq);
+  a.stride_k = a.stride_v = packed_stride(hkv, kv_rows);
   a.page_size = page_size;
   a.page_table = pt;
   a.max_pages_per_seq = max_pages;
@@ -327,15 +319,22 @@ int main(int argc, char const** argv) {
 
   std::mt19937 rng(100);
 
-  auto round_up_128 = [](int n) { return ((n + 127) / 128) * 128; };
-  int const p_pages = paged ? ((p_seq_kv + page_size - 1) / page_size) : 0;
-  int const p_kv_rows = paged ? (p_pages * page_size) : round_up_128(p_seq_kv);
+  int const alignment = paged ? page_size : 128;
+  auto padded_rows = [&](int64_t rows) { return (rows + alignment - 1) / alignment * alignment; };
+  int64_t const d_total_kv = int64_t(d_seq_kv) + d_seq_q;
+  constexpr int kMaxRows = cutlass::mha::device::kFmhaMaxBlock2DRows;
+  if (p_seq_q <= 0 || p_seq_q > kMaxRows || padded_rows(p_seq_kv) > kMaxRows ||
+      padded_rows(d_total_kv) > kMaxRows || int64_t(d_batch) * hkv > std::numeric_limits<int>::max()) {
+    std::cerr << "Invalid: PD-mixed sequence length or batch-head count exceeds the kernel range\n";
+    return -1;
+  }
+  int const p_kv_rows = int(padded_rows(p_seq_kv));
+  int const p_pages = paged ? p_kv_rows / page_size : 0;
   size_t const p_q_elems = size_t(p_batch) * hq * p_seq_q * kHeadDim;
   size_t const p_kv_elems = size_t(p_batch) * hkv * p_kv_rows * kHeadDim;
 
-  int const d_total_kv = d_seq_kv + d_seq_q;
-  int const d_pages = paged ? ((d_total_kv + page_size - 1) / page_size) : 0;
-  int const d_kv_rows = paged ? (d_pages * page_size) : round_up_128(d_total_kv);
+  int const d_kv_rows = int(padded_rows(d_total_kv));
+  int const d_pages = paged ? d_kv_rows / page_size : 0;
   size_t const d_q_elems = size_t(d_batch) * hq * d_seq_q * kHeadDim;
   size_t const d_kv_elems = size_t(d_batch) * hkv * d_kv_rows * kHeadDim;
 
@@ -357,11 +356,12 @@ int main(int argc, char const** argv) {
     std::shuffle(p_pt_h.begin(), p_pt_h.end(), rng);
     q.memcpy(p_pt, p_pt_h.data(), p_pt_h.size() * sizeof(int));
 
-    d_pt = sycl::malloc_device<int>(d_batch * d_pages, q);
-    std::vector<int> d_pt_h(d_batch * d_pages);
-    for (int b = 0; b < d_batch; ++b) {
-      for (int p = 0; p < d_pages; ++p) d_pt_h[b * d_pages + p] = p;
-      std::shuffle(d_pt_h.begin() + b * d_pages, d_pt_h.begin() + (b + 1) * d_pages, rng);
+    std::vector<int> d_pt_h(size_t(d_batch) * d_pages);
+    d_pt = sycl::malloc_device<int>(d_pt_h.size(), q);
+    for (int batch = 0; batch < d_batch; ++batch) {
+      auto begin = d_pt_h.begin() + size_t(batch) * d_pages;
+      std::iota(begin, begin + d_pages, 0);
+      std::shuffle(begin, begin + d_pages, rng);
     }
     q.memcpy(d_pt, d_pt_h.data(), d_pt_h.size() * sizeof(int)).wait_and_throw();
   }

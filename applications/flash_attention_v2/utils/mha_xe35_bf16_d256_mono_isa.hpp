@@ -36,12 +36,13 @@
       - A single-SG 16Q x 256D tile reads 4096/16 = 256 B/DPAS from L1, capping throughput at 327 TF.
       - Splitting D=256 across an adjacent SG pair (Even SG owns D=0..127, Odd SG owns D=128..255)
         gives EACH subgroup a full 32Q x 32K x 128D tile (128 B/DPAS = 655 TF L1 ceiling!):
-          * O_0..3_0..7 : 256 GRFs (4 x 64-GRF blocks)
-          * Q_BLK0..3   : 128 GRFs (4 x 32-GRF blocks, resident 32Q x 128D BF16)
-          * BIG         :  98 GRFs (S 64 GRFs | P 32 GRFs + VB1/RS 32 GRFs | KB/VB0/S_PEER 32 GRFs)
-          * Softmax/tmp :  11 GRFs (V_M0, R_DEN0, R_BS0, AA_0..3)
+          * O_0..3_0..7 : 256 GRFs (4 x 64-GRF align=GRFx2 blocks, %4 == (B+2)%4)
+          * Q_BLK0..3   : 128 GRFs (4 x 32-GRF align=GRFx2 blocks, even; resident 32Q x 128D BF16)
+          * BIG         : 102 GRFs (align=GRFx2 at even base B; P[0..32) %4==B%4 | S[1..65) odd |
+                                    VB1/RS[35..67) odd | KB/VB0/S_PEER[67..99) odd | R_DEN0/R_BS0/V_M0[99..102))
+          * Tmp         :   8 GRFs (AA_0..3)
           * Payloads/CTL:   7-8 GRFs (%0..%6 [+ %7 PT for PagedKV])
-          -> ~501 GRFs total, 0 B spill.
+          -> ~501 GRFs total, 0 B spill, 0-BC across all 328 Mono DPAS.
       - Per-pair synchronization uses hardware named barriers (nbarrier IDs 1..NumSGs/2, count=2),
         so causal Q-tile pairs with different K-tile counts never stall or deadlock each other.
       - Softmax work is split 16 Q-rows per SG (16 EMVEC32 steps per SG = half the softmax overhead
@@ -77,8 +78,8 @@ namespace MHA_NAMESPACE::device {
 // (Shared QK/PV/EMVEC-step/Epilogue/PagedKV macros come from mha_xe35_f16_mono_macros.hpp)
 // -------------------------------------------------------------------------------------------------
 
-#define CUTLASS_D256_DECL_Q_BLK(B, K0, K1) \
-      ".decl Q_BLK" #B " v_type=G type=UD num_elts=512 align=wordx32\n" \
+#define CUTLASS_D256_DECL_Q_BLK_ALIGN(B, K0, K1, ALIGN) \
+      ".decl Q_BLK" #B " v_type=G type=UD num_elts=512 align=" #ALIGN "\n" \
       ".decl Q_0_" #K0 " v_type=G type=UD num_elts=64 alias=<Q_BLK" #B ",0>\n" \
       ".decl Q_1_" #K0 " v_type=G type=UD num_elts=64 alias=<Q_BLK" #B ",256>\n" \
       ".decl Q_2_" #K0 " v_type=G type=UD num_elts=64 alias=<Q_BLK" #B ",512>\n" \
@@ -87,6 +88,8 @@ namespace MHA_NAMESPACE::device {
       ".decl Q_1_" #K1 " v_type=G type=UD num_elts=64 alias=<Q_BLK" #B ",1280>\n" \
       ".decl Q_2_" #K1 " v_type=G type=UD num_elts=64 alias=<Q_BLK" #B ",1536>\n" \
       ".decl Q_3_" #K1 " v_type=G type=UD num_elts=64 alias=<Q_BLK" #B ",1792>\n"
+
+#define CUTLASS_D256_DECL_Q_BLK(B, K0, K1) CUTLASS_D256_DECL_Q_BLK_ALIGN(B, K0, K1, GRFx2)
 
 #define CUTLASS_D256_DECL_S_ROW(M, A0, A1) \
       ".decl S_" #M "_0    v_type=G type=F  num_elts=128 alias=<BIG," #A0 ">\n" \
@@ -106,22 +109,15 @@ namespace MHA_NAMESPACE::device {
       ".decl PT_D   v_type=G type=D  num_elts=16   alias=<%7,0>\n" \
       ".decl PT_Q   v_type=G type=UQ num_elts=8    alias=<%7,0>\n"
 
-#define CUTLASS_D256_DECL_ALL(PT_DECLS) \
-      ".decl BIG    v_type=G type=UD num_elts=1568 align=wordx32\n" \
-      ".decl HOT    v_type=G type=UD num_elts=16   alias=<%5,0>\n" \
-      ".decl HOT_D  v_type=G type=D  num_elts=16   alias=<%5,0>\n" \
-      ".decl HOT_F  v_type=G type=F  num_elts=16   alias=<%5,0>\n" \
-      ".decl HOT_Q  v_type=G type=UQ num_elts=8    alias=<%5,0>\n" \
+#define CUTLASS_D256_DECL_COMMON_HEAD(PT_DECLS) \
+      MHA_XE35_DECLARE_INPUTS(%5) \
       ".decl SLM_D  v_type=G type=D  num_elts=16   alias=<%6,0>\n" \
       ".decl SLM_UD v_type=G type=UD num_elts=16   alias=<%6,0>\n" \
       ".decl NBAR_ID  v_type=G type=UB num_elts=1  alias=<%6,32>\n" \
       ".decl NBAR_CNT v_type=G type=UB num_elts=1  alias=<%6,33>\n" \
-      PT_DECLS \
-      ".decl V_M0      v_type=G type=F  num_elts=16   align=GRF\n" \
-      ".decl R_DEN0    v_type=G type=F  num_elts=16   align=GRF\n" \
-      ".decl R_DEN0_UD v_type=G type=UD num_elts=16   alias=<R_DEN0,0>\n" \
-      ".decl R_BS0     v_type=G type=F  num_elts=16   align=GRF\n" \
-      ".decl R_BS0_UD  v_type=G type=UD num_elts=16   alias=<R_BS0,0>\n" \
+      PT_DECLS
+
+#define CUTLASS_D256_DECL_COMMON_TMP() \
       ".decl AA_0   v_type=G type=F  num_elts=32   align=wordx32\n" \
       ".decl AA_1   v_type=G type=F  num_elts=32   align=wordx32\n" \
       ".decl AA_2   v_type=G type=F  num_elts=32   align=wordx32\n" \
@@ -141,7 +137,77 @@ namespace MHA_NAMESPACE::device {
       ".decl P_LP   v_type=P num_elts=1\n" \
       ".decl P_OV   v_type=P num_elts=16\n" \
       ".decl P_ZERO v_type=P num_elts=16\n" \
-      ".decl TPM    v_type=P num_elts=16\n" \
+      ".decl TPM    v_type=P num_elts=16\n"
+
+// AlignBank=0: compact 98-GRF BIG + wordx32 alignment for always_inline PD-mixed callers
+// (prevents outer-loop spill bleed into the innermost prefill loop).
+#define CUTLASS_D256_DECL_ALL_0(PT_DECLS) \
+      ".decl BIG    v_type=G type=UD num_elts=1568 align=wordx32\n" \
+      CUTLASS_D256_DECL_COMMON_HEAD(PT_DECLS) \
+      ".decl V_M0      v_type=G type=F  num_elts=16   align=GRF\n" \
+      ".decl R_DEN0    v_type=G type=F  num_elts=16   align=GRF\n" \
+      ".decl R_DEN0_UD v_type=G type=UD num_elts=16   alias=<R_DEN0,0>\n" \
+      ".decl R_BS0     v_type=G type=F  num_elts=16   align=GRF\n" \
+      ".decl R_BS0_UD  v_type=G type=UD num_elts=16   alias=<R_BS0,0>\n" \
+      CUTLASS_D256_DECL_COMMON_TMP() \
+      CUTLASS_F16_DECL_O_ROW_ALIGN(0, O0_BUF, wordx32) \
+      CUTLASS_F16_DECL_O_ROW_ALIGN(1, O1_BUF, wordx32) \
+      CUTLASS_F16_DECL_O_ROW_ALIGN(2, O2_BUF, wordx32) \
+      CUTLASS_F16_DECL_O_ROW_ALIGN(3, O3_BUF, wordx32) \
+      CUTLASS_D256_DECL_Q_BLK_ALIGN(0, 0, 1, wordx32) \
+      CUTLASS_D256_DECL_Q_BLK_ALIGN(1, 2, 3, wordx32) \
+      CUTLASS_D256_DECL_Q_BLK_ALIGN(2, 4, 5, wordx32) \
+      CUTLASS_D256_DECL_Q_BLK_ALIGN(3, 6, 7, wordx32) \
+      CUTLASS_D256_DECL_S_ROW(0,    0,  512) \
+      CUTLASS_D256_DECL_S_ROW(1, 1024, 1536) \
+      CUTLASS_D256_DECL_S_ROW(2, 2048, 2560) \
+      CUTLASS_D256_DECL_S_ROW(3, 3072, 3584) \
+      CUTLASS_D256_DECL_P_ROW(0,    0,  256) \
+      CUTLASS_D256_DECL_P_ROW(1,  512,  768) \
+      CUTLASS_D256_DECL_P_ROW(2, 1024, 1280) \
+      CUTLASS_D256_DECL_P_ROW(3, 1536, 1792) \
+      ".decl VB1     v_type=G type=UD num_elts=512 alias=<BIG,2048>\n" \
+      ".decl VB1_0_0 v_type=G type=UD num_elts=128 alias=<BIG,2048>\n" \
+      ".decl VB1_0_1 v_type=G type=UD num_elts=128 alias=<BIG,2560>\n" \
+      ".decl VB1_1_0 v_type=G type=UD num_elts=128 alias=<BIG,3072>\n" \
+      ".decl VB1_1_1 v_type=G type=UD num_elts=128 alias=<BIG,3584>\n" \
+      ".decl RS_BO   v_type=G type=UD num_elts=128 alias=<BIG,2048>\n" \
+      ".decl RS_D0   v_type=G type=F  num_elts=128 alias=<BIG,2560>\n" \
+      ".decl RS_D1   v_type=G type=F  num_elts=128 alias=<BIG,3584>\n" \
+      ".decl KB0     v_type=G type=UD num_elts=256 alias=<BIG,4096>\n" \
+      ".decl KB1     v_type=G type=UD num_elts=256 alias=<BIG,5120>\n" \
+      ".decl KB0_0   v_type=G type=UD num_elts=128 alias=<BIG,4096>\n" \
+      ".decl KB0_1   v_type=G type=UD num_elts=128 alias=<BIG,4608>\n" \
+      ".decl KB1_0   v_type=G type=UD num_elts=128 alias=<BIG,5120>\n" \
+      ".decl KB1_1   v_type=G type=UD num_elts=128 alias=<BIG,5632>\n" \
+      ".decl VB0     v_type=G type=UD num_elts=512 alias=<BIG,4096>\n" \
+      ".decl VB0_0_0 v_type=G type=UD num_elts=128 alias=<BIG,4096>\n" \
+      ".decl VB0_0_1 v_type=G type=UD num_elts=128 alias=<BIG,4608>\n" \
+      ".decl VB0_1_0 v_type=G type=UD num_elts=128 alias=<BIG,5120>\n" \
+      ".decl VB0_1_1 v_type=G type=UD num_elts=128 alias=<BIG,5632>\n" \
+      ".decl S_PEER_0    v_type=G type=F  num_elts=128 alias=<BIG,4096>\n" \
+      ".decl S_PEER_0_UD v_type=G type=UD num_elts=128 alias=<BIG,4096>\n" \
+      ".decl S_PEER_1    v_type=G type=F  num_elts=128 alias=<BIG,4608>\n" \
+      ".decl S_PEER_1_UD v_type=G type=UD num_elts=128 alias=<BIG,4608>\n" \
+      ".decl S_PEER_2    v_type=G type=F  num_elts=128 alias=<BIG,5120>\n" \
+      ".decl S_PEER_2_UD v_type=G type=UD num_elts=128 alias=<BIG,5120>\n" \
+      ".decl S_PEER_3    v_type=G type=F  num_elts=128 alias=<BIG,5632>\n" \
+      ".decl S_PEER_3_UD v_type=G type=UD num_elts=128 alias=<BIG,5632>\n" \
+      CUTLASS_F16_DECL_STG(0,    0) \
+      CUTLASS_F16_DECL_STG(1,  512) \
+      CUTLASS_F16_DECL_STG(2, 1024) \
+      CUTLASS_F16_DECL_STG(3, 1536)
+
+// AlignBank=1: 0-BC 102-GRF BIG + GRFx2 alignment for standalone BF16 d256 Mono (0 B spill).
+#define CUTLASS_D256_DECL_ALL_1(PT_DECLS) \
+      ".decl BIG    v_type=G type=UD num_elts=1632 align=GRFx2\n" \
+      CUTLASS_D256_DECL_COMMON_HEAD(PT_DECLS) \
+      ".decl V_M0      v_type=G type=F  num_elts=16   alias=<BIG,6464>\n" \
+      ".decl R_DEN0    v_type=G type=F  num_elts=16   alias=<BIG,6336>\n" \
+      ".decl R_DEN0_UD v_type=G type=UD num_elts=16   alias=<BIG,6336>\n" \
+      ".decl R_BS0     v_type=G type=F  num_elts=16   alias=<BIG,6400>\n" \
+      ".decl R_BS0_UD  v_type=G type=UD num_elts=16   alias=<BIG,6400>\n" \
+      CUTLASS_D256_DECL_COMMON_TMP() \
       CUTLASS_F16_DECL_O_ROW(0, O0_BUF) \
       CUTLASS_F16_DECL_O_ROW(1, O1_BUF) \
       CUTLASS_F16_DECL_O_ROW(2, O2_BUF) \
@@ -150,52 +216,47 @@ namespace MHA_NAMESPACE::device {
       CUTLASS_D256_DECL_Q_BLK(1, 2, 3) \
       CUTLASS_D256_DECL_Q_BLK(2, 4, 5) \
       CUTLASS_D256_DECL_Q_BLK(3, 6, 7) \
-      CUTLASS_D256_DECL_S_ROW(0,    0,  512) \
-      CUTLASS_D256_DECL_S_ROW(1, 1024, 1536) \
-      CUTLASS_D256_DECL_S_ROW(2, 2048, 2560) \
-      CUTLASS_D256_DECL_S_ROW(3, 3072, 3584) \
-      CUTLASS_D256_DECL_P_ROW(0,   64,  320) \
-      CUTLASS_D256_DECL_P_ROW(1,  576,  832) \
-      CUTLASS_D256_DECL_P_ROW(2, 1088, 1344) \
-      CUTLASS_D256_DECL_P_ROW(3, 1600, 1856) \
-      ".decl VB1     v_type=G type=UD num_elts=512 alias=<BIG,2176>\n" \
-      ".decl VB1_0_0 v_type=G type=UD num_elts=128 alias=<BIG,2176>\n" \
-      ".decl VB1_0_1 v_type=G type=UD num_elts=128 alias=<BIG,2688>\n" \
-      ".decl VB1_1_0 v_type=G type=UD num_elts=128 alias=<BIG,3200>\n" \
-      ".decl VB1_1_1 v_type=G type=UD num_elts=128 alias=<BIG,3712>\n" \
-      ".decl RS_BO   v_type=G type=UD num_elts=128 alias=<BIG,2176>\n" \
-      ".decl RS_D0   v_type=G type=F  num_elts=128 alias=<BIG,2688>\n" \
-      ".decl RS_D1   v_type=G type=F  num_elts=128 alias=<BIG,3200>\n" \
-      ".decl KB0     v_type=G type=UD num_elts=256 alias=<BIG,4224>\n" \
-      ".decl KB1     v_type=G type=UD num_elts=256 alias=<BIG,5248>\n" \
-      ".decl KB0_0   v_type=G type=UD num_elts=128 alias=<BIG,4224>\n" \
-      ".decl KB0_1   v_type=G type=UD num_elts=128 alias=<BIG,4736>\n" \
-      ".decl KB1_0   v_type=G type=UD num_elts=128 alias=<BIG,5248>\n" \
-      ".decl KB1_1   v_type=G type=UD num_elts=128 alias=<BIG,5760>\n" \
-      ".decl VB0     v_type=G type=UD num_elts=512 alias=<BIG,4224>\n" \
-      ".decl VB0_0_0 v_type=G type=UD num_elts=128 alias=<BIG,4224>\n" \
-      ".decl VB0_0_1 v_type=G type=UD num_elts=128 alias=<BIG,4736>\n" \
-      ".decl VB0_1_0 v_type=G type=UD num_elts=128 alias=<BIG,5248>\n" \
-      ".decl VB0_1_1 v_type=G type=UD num_elts=128 alias=<BIG,5760>\n" \
-      ".decl S_PEER_0    v_type=G type=F  num_elts=128 alias=<BIG,4224>\n" \
-      ".decl S_PEER_0_UD v_type=G type=UD num_elts=128 alias=<BIG,4224>\n" \
-      ".decl S_PEER_1    v_type=G type=F  num_elts=128 alias=<BIG,4736>\n" \
-      ".decl S_PEER_1_UD v_type=G type=UD num_elts=128 alias=<BIG,4736>\n" \
-      ".decl S_PEER_2    v_type=G type=F  num_elts=128 alias=<BIG,5248>\n" \
-      ".decl S_PEER_2_UD v_type=G type=UD num_elts=128 alias=<BIG,5248>\n" \
-      ".decl S_PEER_3    v_type=G type=F  num_elts=128 alias=<BIG,5760>\n" \
-      ".decl S_PEER_3_UD v_type=G type=UD num_elts=128 alias=<BIG,5760>\n" \
+      CUTLASS_D256_DECL_S_ROW(0,   64,  576) \
+      CUTLASS_D256_DECL_S_ROW(1, 1088, 1600) \
+      CUTLASS_D256_DECL_S_ROW(2, 2112, 2624) \
+      CUTLASS_D256_DECL_S_ROW(3, 3136, 3648) \
+      CUTLASS_D256_DECL_P_ROW(0,    0,  256) \
+      CUTLASS_D256_DECL_P_ROW(1,  512,  768) \
+      CUTLASS_D256_DECL_P_ROW(2, 1024, 1280) \
+      CUTLASS_D256_DECL_P_ROW(3, 1536, 1792) \
+      ".decl VB1     v_type=G type=UD num_elts=512 alias=<BIG,2240>\n" \
+      ".decl VB1_0_0 v_type=G type=UD num_elts=128 alias=<BIG,2240>\n" \
+      ".decl VB1_0_1 v_type=G type=UD num_elts=128 alias=<BIG,2752>\n" \
+      ".decl VB1_1_0 v_type=G type=UD num_elts=128 alias=<BIG,3264>\n" \
+      ".decl VB1_1_1 v_type=G type=UD num_elts=128 alias=<BIG,3776>\n" \
+      ".decl RS_BO   v_type=G type=UD num_elts=128 alias=<BIG,2240>\n" \
+      ".decl RS_D0   v_type=G type=F  num_elts=128 alias=<BIG,2752>\n" \
+      ".decl RS_D1   v_type=G type=F  num_elts=128 alias=<BIG,3776>\n" \
+      ".decl KB0     v_type=G type=UD num_elts=256 alias=<BIG,4288>\n" \
+      ".decl KB1     v_type=G type=UD num_elts=256 alias=<BIG,5312>\n" \
+      ".decl KB0_0   v_type=G type=UD num_elts=128 alias=<BIG,4288>\n" \
+      ".decl KB0_1   v_type=G type=UD num_elts=128 alias=<BIG,4800>\n" \
+      ".decl KB1_0   v_type=G type=UD num_elts=128 alias=<BIG,5312>\n" \
+      ".decl KB1_1   v_type=G type=UD num_elts=128 alias=<BIG,5824>\n" \
+      ".decl VB0     v_type=G type=UD num_elts=512 alias=<BIG,4288>\n" \
+      ".decl VB0_0_0 v_type=G type=UD num_elts=128 alias=<BIG,4288>\n" \
+      ".decl VB0_0_1 v_type=G type=UD num_elts=128 alias=<BIG,4800>\n" \
+      ".decl VB0_1_0 v_type=G type=UD num_elts=128 alias=<BIG,5312>\n" \
+      ".decl VB0_1_1 v_type=G type=UD num_elts=128 alias=<BIG,5824>\n" \
+      ".decl S_PEER_0    v_type=G type=F  num_elts=128 alias=<BIG,4288>\n" \
+      ".decl S_PEER_0_UD v_type=G type=UD num_elts=128 alias=<BIG,4288>\n" \
+      ".decl S_PEER_1    v_type=G type=F  num_elts=128 alias=<BIG,4800>\n" \
+      ".decl S_PEER_1_UD v_type=G type=UD num_elts=128 alias=<BIG,4800>\n" \
+      ".decl S_PEER_2    v_type=G type=F  num_elts=128 alias=<BIG,5312>\n" \
+      ".decl S_PEER_2_UD v_type=G type=UD num_elts=128 alias=<BIG,5312>\n" \
+      ".decl S_PEER_3    v_type=G type=F  num_elts=128 alias=<BIG,5824>\n" \
+      ".decl S_PEER_3_UD v_type=G type=UD num_elts=128 alias=<BIG,5824>\n" \
       CUTLASS_F16_DECL_STG(0,    0) \
       CUTLASS_F16_DECL_STG(1,  512) \
       CUTLASS_F16_DECL_STG(2, 1024) \
-      CUTLASS_F16_DECL_STG(3, 1536) \
-      ".decl PLK_Q  v_type=G type=UQ num_elts=8  alias=<%0,0>\n" \
-      ".decl PLK_UD v_type=G type=UD num_elts=16 alias=<%0,0>\n" \
-      ".decl PLK_Y  v_type=G type=D  num_elts=1  alias=<%0,24>\n" \
-      ".decl PLV_H  v_type=G type=D  num_elts=1  alias=<%1,12>\n" \
-      ".decl PLV_Y  v_type=G type=D  num_elts=1  alias=<%1,24>\n" \
-      ".decl PFK_Y  v_type=G type=D  num_elts=1  alias=<%2,24>\n" \
-      ".decl PFV_Y  v_type=G type=D  num_elts=1  alias=<%3,24>\n"
+      CUTLASS_F16_DECL_STG(3, 1536)
+
+#define CUTLASS_D256_DECL_ALL(PT_DECLS) CUTLASS_D256_DECL_ALL_1(PT_DECLS)
 
 // Named barrier helpers for the 2-SG pair (independent of all other pairs in the WG).
 #define CUTLASS_D256_NBAR_SIGNAL() \
@@ -213,7 +274,7 @@ namespace MHA_NAMESPACE::device {
       CUTLASS_F16_ZERO_O_ROW(0) CUTLASS_F16_ZERO_O_ROW(1) \
       CUTLASS_F16_ZERO_O_ROW(2) CUTLASS_F16_ZERO_O_ROW(3) \
       "mov (M1_NM, 16) R_DEN0(0,0)<1> 0x00000000:f\n" \
-      "mov (M1_NM, 16) V_M0(0,0)<1>   0xF149F2CA:f\n" \
+      "mov (M1_NM, 16) V_M0(0,0)<1>   0xFF800000:f\n" \
       "mov (M1_NM, 1)  HOT_D(0,10)<1> 0:d\n"
 
 // Add 8 GRFs (128 floats): DST = SRC0 + SRC1.
@@ -509,9 +570,10 @@ namespace MHA_NAMESPACE::device {
 // -------------------------------------------------------------------------------------------------
 // Unified 2-SG D-Split BF16 hdim256 Monolithic Kernel Skeleton (Contig/Paged x 2/4/8/16/32 SG)
 // -------------------------------------------------------------------------------------------------
-#define CUTLASS_FMHA_XE35_BF16_D256_MONO_VISA(PF_DESC, PF_N, LBL, PAGED, LEAD) \
+#define CUTLASS_FMHA_XE35_BF16_D256_MONO_VISA(PF_DESC, PF_N, LBL, PAGED, LEAD, ALIGN_BANK) \
       "{\n" \
-      CUTLASS_D256_DECL_ALL(CUTLASS_D256_DECL_PAGED_##PAGED) \
+      CUTLASS_D256_DECL_ALL_##ALIGN_BANK(CUTLASS_D256_DECL_PAGED_##PAGED) \
+      MHA_XE35_COPY_INPUTS() \
       /* Prologue: load resident Q half (32Q x 128D) and zero O / online-softmax state */ \
       "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) Q_BLK0:d16.2x16x32nn flat[%4+(0,0)]\n" \
       "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) Q_BLK1:d16.2x16x32nn flat[%4+(32,0)]\n" \
@@ -529,11 +591,11 @@ namespace MHA_NAMESPACE::device {
       CUTLASS_D256_EXCHANGE_AND_REDUCE_S(LBL, T0, CUTLASS_D256_PREFETCH_##PAGED(PF_DESC, PF_N)) \
       CUTLASS_D256_ROWMAX_16_SCALED() \
       CUTLASS_D256_TILE0_PAIR_SPREAD(LBL) \
-      "add (M1_NM, 1) VT0(0,0)<1> VT0(0,0)<0;1,0> 0x42000000:f\n" \
-      "add (M1_NM, 1) VT1(0,0)<1> VT0(0,0)<0;1,0> (-)VT1(0,0)<0;1,0>\n" \
-      "cmp.gt (M1_NM, 1) P_LP VT1(0,0)<0;1,0> 0x42C00000:f\n" \
+      /* Use the smallest valid row maximum: each row has a unit-or-larger weight for PV. */ \
+      "add (M1_NM, 1) VT0(0,0)<1> VT0(0,0)<0;1,0> (-)VT1(0,0)<0;1,0>\n" \
+      "cmp.gt (M1_NM, 1) P_LP VT0(0,0)<0;1,0> 0x42000000:f\n" \
       "(P_LP) jmp (M1_NM, 1) L_LOOP2_AFTER_S" LBL "\n" \
-      "mov (M1_NM, 16) V_M0(0,0)<1> VT0(0,0)<0;1,0>\n" \
+      "mov (M1_NM, 16) V_M0(0,0)<1> VT1(0,0)<0;1,0>\n" \
       CUTLASS_F16_T0_ADV_K_##PAGED(LBL, ".ca.ca.uc") \
       "fence_sw\n" \
       "jmp (M1_NM, 1) L_SM_ENTRY" LBL "\n" \
@@ -544,7 +606,7 @@ namespace MHA_NAMESPACE::device {
       "fence_sw\n" \
                   CUTLASS_D256_EXCHANGE_AND_REDUCE_S(LBL, L1, CUTLASS_D256_PREFETCH_##PAGED(PF_DESC, PF_N)) \
       "L_SM_ENTRY" LBL ":\n" \
-                  "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[%1+(0,0)]\n" \
+                  "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[PLV_UD+(0,0)]\n" \
       "cmp.lt (M1_NM, 1) P_NEXT HOT_D(0,10)<0;1,0> HOT_D(0,11)<0;1,0>\n" \
                   CUTLASS_D256_EMVEC32_LOOP1_16STEP() \
       CUTLASS_D256_ADVANCE_PF_##LEAD(PAGED, LBL) \
@@ -554,8 +616,8 @@ namespace MHA_NAMESPACE::device {
                               CUTLASS_D256_PV_FIRST_HALF(2, 3), \
           CUTLASS_F16_ADV_V_##PAGED(), \
           CUTLASS_F16_RELOAD_PNEXT_##PAGED() \
-      "(P_NEXT) lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB0:d32.16x16tn flat[%0+(0,0)]\n" \
-      "(P_NEXT) lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB1:d32.16x16tn flat[%0+(0,16)]\n" \
+      "(P_NEXT) lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB0:d32.16x16tn flat[PLK_UD+(0,0)]\n" \
+      "(P_NEXT) lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB1:d32.16x16tn flat[PLK_UD+(0,16)]\n" \
           "fence_sw\n", "bf") \
       "fence_sw\n" \
       CUTLASS_D256_ACCUM_DEN() \
@@ -590,8 +652,11 @@ namespace MHA_NAMESPACE::device {
       "fence_sw\n" \
       CUTLASS_D256_ROWMAX_16_SCALED() \
       /* Compute my 16 rows' rescale factor VT1, update V_M0 & R_DEN0, save VT1 to META slot */ \
+      "cmp.le (M1_NM, 16) P_ZERO R_DEN0(0,0)<1;1,0> 0x00000000:f\n" \
       "max (M1_NM, 16) VT0(0,0)<1> V_M0(0,0)<1;1,0> VTA_F(0,0)<1;1,0>\n" \
-      "cmp.lt (M1_NM, 16) P_ZERO V_M0(0,0)<1;1,0> 0xE0A8652B:f\n" \
+      "(P_ZERO) mov (M1_NM, 16) VT0(0,0)<1> VTA_F(0,0)<1;1,0>\n" \
+      "cmp.eq (M1_NM, 16) TPM VT0(0,0)<1;1,0> 0xFF800000:f\n" \
+      "(TPM) mov (M1_NM, 16) VT0(0,0)<1> 0x00000000:f\n" \
       "add (M1_NM, 16) VT1(0,0)<1> V_M0(0,0)<1;1,0> (-)VT0(0,0)<1;1,0>\n" \
       "exp (M1_NM, 16) VT1(0,0)<1> VT1(0,0)<1;1,0>\n" \
       "(P_ZERO) mov (M1_NM, 16) VT1(0,0)<1> 0x00000000:f\n" \
@@ -599,7 +664,7 @@ namespace MHA_NAMESPACE::device {
       "mul (M1_NM, 16) R_DEN0(0,0)<1> R_DEN0(0,0)<1;1,0> VT1(0,0)<1;1,0>\n" \
       "mov (M1_NM, 1) VT0_UD(0,0)<1> SLM_UD(0,4)<0;1,0>\n" \
       "lsc_store.slm (M1_NM, 1) flat[VT0_UD+128]:a32 VT1_UD:d32x16t\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[%1+(0,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[PLV_UD+(0,0)]\n" \
       "fence_sw\n" \
       CUTLASS_F16_LOOP2_SM_BLK(0, 0, V_M0, 0, 1, 2, 3, 4, 5, 6, 7) \
       CUTLASS_F16_LOOP2_SM_BLK(0, 1, V_M0, 0, 1, 2, 3, 4, 5, 6, 7) \
@@ -628,7 +693,7 @@ namespace detail {
 // Per-SG SLM budget: 6400 B per 2-SG pair = 3200 B per SG.
 inline constexpr size_t kXe35Bf16D256SlmBytesPerSg = 3200;
 
-template <int NumSGs, bool PagedKV>
+template <int NumSGs, bool PagedKV, bool AlignBank = true>
 inline __attribute__((always_inline)) void xe35_bf16_d256_mono_run_tile(
     Xe35Bf16MonoParams const& p, Xe35MonoSubgroupWork const& w, uint32_t slm_base_offset) {
 #if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
@@ -703,16 +768,34 @@ inline __attribute__((always_inline)) void xe35_bf16_d256_mono_run_tile(
   pl_q.set_xy(0, w.q0);
 
 #define CUTLASS_D256_ASM_CONTIG(PF_DESC, PF_N, LBL, LEAD) \
-      asm volatile(CUTLASS_FMHA_XE35_BF16_D256_MONO_VISA(PF_DESC, PF_N, LBL, 0, LEAD) \
-               :: "rw.u"(pl_k.payload), "rw.u"(pl_v.payload), "rw.u"(pl_pfk.payload), \
-                  "rw.u"(pl_pfv.payload), "rw.u"(pl_q.payload), "rw"(hot_in), \
-                  "rw"(slm_info) : "memory")
+      do { \
+        if constexpr (AlignBank) { \
+          asm volatile(CUTLASS_FMHA_XE35_BF16_D256_MONO_VISA(PF_DESC, PF_N, LBL, 0, LEAD, 1) \
+                   :: "rw.u"(pl_k.payload), "rw.u"(pl_v.payload), "rw.u"(pl_pfk.payload), \
+                      "rw.u"(pl_pfv.payload), "rw.u"(pl_q.payload), "rw"(hot_in), \
+                      "rw"(slm_info) : "memory"); \
+        } else { \
+          asm volatile(CUTLASS_FMHA_XE35_BF16_D256_MONO_VISA(PF_DESC, PF_N, LBL, 0, LEAD, 0) \
+                   :: "rw.u"(pl_k.payload), "rw.u"(pl_v.payload), "rw.u"(pl_pfk.payload), \
+                      "rw.u"(pl_pfv.payload), "rw.u"(pl_q.payload), "rw"(hot_in), \
+                      "rw"(slm_info) : "memory"); \
+        } \
+      } while (0)
 
 #define CUTLASS_D256_ASM_PAGED(PF_DESC, PF_N, LBL, LEAD) \
-      asm volatile(CUTLASS_FMHA_XE35_BF16_D256_MONO_VISA(PF_DESC, PF_N, LBL, 1, LEAD) \
-               :: "rw.u"(pl_k.payload), "rw.u"(pl_v.payload), "rw.u"(pl_pfk.payload), \
-                  "rw.u"(pl_pfv.payload), "rw.u"(pl_q.payload), "rw"(hot_in), \
-                  "rw"(slm_info), "rw"(pt_in) : "memory")
+      do { \
+        if constexpr (AlignBank) { \
+          asm volatile(CUTLASS_FMHA_XE35_BF16_D256_MONO_VISA(PF_DESC, PF_N, LBL, 1, LEAD, 1) \
+                   :: "rw.u"(pl_k.payload), "rw.u"(pl_v.payload), "rw.u"(pl_pfk.payload), \
+                      "rw.u"(pl_pfv.payload), "rw.u"(pl_q.payload), "rw"(hot_in), \
+                      "rw"(slm_info), "rw"(pt_in) : "memory"); \
+        } else { \
+          asm volatile(CUTLASS_FMHA_XE35_BF16_D256_MONO_VISA(PF_DESC, PF_N, LBL, 1, LEAD, 0) \
+                   :: "rw.u"(pl_k.payload), "rw.u"(pl_v.payload), "rw.u"(pl_pfk.payload), \
+                      "rw.u"(pl_pfv.payload), "rw.u"(pl_q.payload), "rw"(hot_in), \
+                      "rw"(slm_info), "rw"(pt_in) : "memory"); \
+        } \
+      } while (0)
 
   if constexpr (NumSGs == 2 && !PagedKV) {
             CUTLASS_D256_ASM_CONTIG("d16.32x32nn", 4, "_d256_c2", 1);
@@ -765,33 +848,8 @@ inline __attribute__((always_inline)) void xe35_bf16_d256_mono_run_tile(
       CUTLASS_F16_ZERO_O_ROW(0) CUTLASS_F16_ZERO_O_ROW(1) \
       CUTLASS_F16_ZERO_O_ROW(2) CUTLASS_F16_ZERO_O_ROW(3) \
       "mov (M1_NM, 16) R_DEN0(0,0)<1> 0x00000000:f\n" \
-      "mov (M1_NM, 16) V_M0(0,0)<1>   0xF149F2CA:f\n" \
+      "mov (M1_NM, 16) V_M0(0,0)<1>   0xFF800000:f\n" \
       "mov (M1_NM, 1)  HOT_D(0,10)<1> HOT_D(0,12)<0;1,0>\n"
-
-#define CUTLASS_D256_SPLITK_PROLOG_PF_1(PF_DESC, PF_N, LBL) \
-      "mov (M1_NM, 1) VTA_D(0,2)<1> HOT_D(0,12)<0;1,0>\n" \
-      CUTLASS_F16_PAGED_RESOLVE_TILE_ROW(LBL, 0, ".ca.ca.uc") \
-      "add (M1_NM, 1) VT0_D(0,0)<1> VT0_D(0,0)<0;1,0> PT_D(0,6)<0;1,0>\n" \
-      "mov (M1_NM, 1) PFK_Y(0,0)<1> VT0_D(0,0)<0;1,0>\n" \
-      "mov (M1_NM, 1) PFV_Y(0,0)<1> VT0_D(0,0)<0;1,0>\n" \
-      CUTLASS_F16_PF_ISSUE_##PF_N(PF_DESC) \
-      "add (M1_NM, 1) VTA_D(0,2)<1> HOT_D(0,12)<0;1,0> 1:d\n" \
-      CUTLASS_F16_PAGED_RESOLVE_TILE_ROW(LBL, 4, ".ca.ca.uc") \
-      "add (M1_NM, 1) VT0_D(0,0)<1> VT0_D(0,0)<0;1,0> PT_D(0,6)<0;1,0>\n" \
-      "mov (M1_NM, 1) PFK_Y(0,0)<1> VT0_D(0,0)<0;1,0>\n" \
-      "mov (M1_NM, 1) PFV_Y(0,0)<1> VT0_D(0,0)<0;1,0>\n"
-
-#define CUTLASS_D256_SPLITK_T0_ADV_K_1(LBL) \
-      "add (M1_NM, 1) VTA_D(0,2)<1> HOT_D(0,12)<0;1,0> 1:d\n" \
-      "and (M1_NM, 1) VTA_D(0,3)<1> VTA_D(0,2)<0;1,0> PT_D(0,2)<0;1,0>\n" \
-      "cmp.ne (M1_NM, 1) P_LP VTA_D(0,3)<0;1,0> 0:d\n" \
-      "(P_LP) jmp (M1_NM, 1) L_T0KS" LBL "\n" \
-      CUTLASS_F16_PAGED_RESOLVE_PAGE_BASE(LBL, 5, ".ca.ca.uc") \
-      "mov (M1_NM, 1) PLK_Y(0,0)<1> VT0_D(0,0)<0;1,0>\n" \
-      "jmp (M1_NM, 1) L_T0KE" LBL "\n" \
-      "L_T0KS" LBL ":\n" \
-      "add (M1_NM, 1) PLK_Y(0,0)<1> PLK_Y(0,0)<0;1,0> 32:d\n" \
-      "L_T0KE" LBL ":\n"
 
 // 2-way merge scale: alpha_sp = exp2(m_sp - max(m0, m1)) * sv / (d0*e0 + d1*e1).
 // Layout at HALF_ADDR_UD: [0]=m0, [64]=m1, [128]=d0, [192]=d1 (256 B).
@@ -799,6 +857,8 @@ inline __attribute__((always_inline)) void xe35_bf16_d256_mono_run_tile(
       "lsc_load.slm (M1_NM, 1) S_PEER_0_UD:d64x32t flat[" #HALF_ADDR_UD "+0]:a32\n" \
       "fence_sw\n" \
       "max (M1_NM, 16) VT0(0,0)<1> S_PEER_0(0,0)<1;1,0> S_PEER_0(1,0)<1;1,0>\n" \
+      "cmp.eq (M1_NM, 16) P_ZERO VT0(0,0)<1;1,0> 0xFF800000:f\n" \
+      "(P_ZERO) mov (M1_NM, 16) VT0(0,0)<1> 0x00000000:f\n" \
       "add (M1_NM, 16) S_PEER_0(0,0)<1> S_PEER_0(0,0)<1;1,0> (-)VT0(0,0)<1;1,0>\n" \
       "exp (M1_NM, 16) S_PEER_0(0,0)<1> S_PEER_0(0,0)<1;1,0>\n" \
       "add (M1_NM, 16) S_PEER_0(1,0)<1> S_PEER_0(1,0)<1;1,0> (-)VT0(0,0)<1;1,0>\n" \
@@ -881,8 +941,8 @@ inline __attribute__((always_inline)) void xe35_bf16_d256_mono_run_tile(
       "L_S2AD_" #C0 LBL ":\n" \
       CUTLASS_D256_SPLIT2_PACK_BAND(0, S_PEER_0, S_PEER_1) \
       CUTLASS_D256_SPLIT2_PACK_BAND(1, S_PEER_2, S_PEER_3) \
-      "lsc_store_block2d.ugm.uc.wb.uc (M1, 1) flat[%0+(" #DX ",0)] STG_UD0:d32.16x8nn\n" \
-      "lsc_store_block2d.ugm.uc.wb.uc (M1, 1) flat[%0+(" #DX ",8)] STG_UD1:d32.16x8nn\n" \
+      "lsc_store_block2d.ugm.uc.wb.uc (M1, 1) flat[PLK_UD+(" #DX ",0)] STG_UD0:d32.16x8nn\n" \
+      "lsc_store_block2d.ugm.uc.wb.uc (M1, 1) flat[PLK_UD+(" #DX ",8)] STG_UD1:d32.16x8nn\n" \
       CUTLASS_D256_SPLIT2_BAR_NEXT_##NEXT_BAR
 
 #define CUTLASS_D256_EPILOGUE_SPLIT2(LBL) \
@@ -890,7 +950,7 @@ inline __attribute__((always_inline)) void xe35_bf16_d256_mono_run_tile(
       "barrier\n" \
       "cmp.le (M1_NM, 16) P_ZERO R_DEN0(0,0)<1;1,0> 0x00000000:f\n" \
       "(P_ZERO) mov (M1_NM, 16) R_DEN0(0,0)<1> 0x00000000:f\n" \
-      "(P_ZERO) mov (M1_NM, 16) V_M0(0,0)<1>   0xF149F2CA:f\n" \
+      "(P_ZERO) mov (M1_NM, 16) V_M0(0,0)<1>   0xFF800000:f\n" \
       /* SLM_UD(0,11) = group_meta_base (slm_base + grp * 512) */ \
       "shl (M1_NM, 1) VT0_UD(0,0)<1> SLM_UD(0,6)<0;1,0> 8:ud\n" \
       "shl (M1_NM, 1) VT1_UD(0,0)<1> SLM_UD(0,12)<0;1,0> 6:ud\n" \
@@ -924,64 +984,57 @@ inline __attribute__((always_inline)) void xe35_bf16_d256_mono_run_tile(
       CUTLASS_D256_DECL_O_ROW_UD(1, O1_BUF) \
       CUTLASS_D256_DECL_O_ROW_UD(2, O2_BUF) \
       CUTLASS_D256_DECL_O_ROW_UD(3, O3_BUF) \
+      MHA_XE35_COPY_INPUTS() \
       "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) Q_BLK0:d16.2x16x32nn flat[%4+(0,0)]\n" \
       "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) Q_BLK1:d16.2x16x32nn flat[%4+(32,0)]\n" \
       "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) Q_BLK2:d16.2x16x32nn flat[%4+(64,0)]\n" \
       "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) Q_BLK3:d16.2x16x32nn flat[%4+(96,0)]\n" \
       CUTLASS_D256_SPLITK_RESET_STATE() \
-      "add (M1_NM, 1) HOT_D(0,11)<1> HOT_D(0,0)<0;1,0> -1:d\n" \
-      "cmp.le (M1_NM, 1) P_LP HOT_D(0,0)<0;1,0> HOT_D(0,12)<0;1,0>\n" \
+      /* HOT_D(0,11) = last full 32-row physical KV tile (causal diagonal masked inline). */ \
+      "cmp.lt (M1_NM, 1) P_LP HOT_D(0,11)<0;1,0> HOT_D(0,12)<0;1,0>\n" \
       "(P_LP) jmp (M1_NM, 1) L_LOOP2_CHECK" LBL "\n" \
-      CUTLASS_D256_SPLITK_PROLOG_PF_1(PF_DESC, PF_N, LBL) \
+      /* Reference -16 keeps near-zero logits above the PV underflow guard without a Tile-0 probe. */ \
+      "mov (M1_NM, 16) V_M0(0,0)<1> 0xC1800000:f\n" \
+      CUTLASS_F16_PF_ISSUE_##PF_N(PF_DESC) \
       CUTLASS_F16_LOAD_K_INIT() \
-      CUTLASS_F16_QK_GEMM_BODY("bf") \
-      "fence_sw\n" \
-      CUTLASS_D256_EXCHANGE_AND_REDUCE_S(LBL, T0, CUTLASS_D256_PREFETCH_1(PF_DESC, PF_N)) \
-      CUTLASS_D256_ROWMAX_16_SCALED() \
-      CUTLASS_D256_TILE0_PAIR_SPREAD(LBL) \
-      "add (M1_NM, 1) VT0(0,0)<1> VT0(0,0)<0;1,0> 0x42000000:f\n" \
-      "add (M1_NM, 1) VT1(0,0)<1> VT0(0,0)<0;1,0> (-)VT1(0,0)<0;1,0>\n" \
-      "cmp.gt (M1_NM, 1) P_LP VT1(0,0)<0;1,0> 0x42C00000:f\n" \
-      "(P_LP) jmp (M1_NM, 1) L_LOOP2_AFTER_S" LBL "\n" \
-      "mov (M1_NM, 16) V_M0(0,0)<1> VT0(0,0)<0;1,0>\n" \
-      CUTLASS_D256_SPLITK_T0_ADV_K_1(LBL) \
-      "fence_sw\n" \
-      "jmp (M1_NM, 1) L_SM_ENTRY" LBL "\n" \
       "L_LOOP1_TOP" LBL ":\n" \
       CUTLASS_F16_QK_GEMM_BODY("bf") \
       CUTLASS_F16_LOOP1_ADV_K_1(LBL) \
+      /* Reuse next K tile's resolved physical row for 1-tile K/V prefetch without duplicate page lookup. */ \
+      "mov (M1_NM, 1) PFK_Y(0,0)<1> PLK_Y(0,0)<0;1,0>\n" \
+      "mov (M1_NM, 1) PFV_Y(0,0)<1> PLK_Y(0,0)<0;1,0>\n" \
       "fence_sw\n" \
       CUTLASS_D256_EXCHANGE_AND_REDUCE_S(LBL, L1, CUTLASS_D256_PREFETCH_1(PF_DESC, PF_N)) \
+      "cmp.lt (M1_NM, 1) P_LP HOT_D(0,10)<0;1,0> HOT_D(0,0)<0;1,0>\n" \
+      "(P_LP) jmp (M1_NM, 1) L_SM_ENTRY" LBL "\n" \
+      CUTLASS_D256_LOOP2_MASK_16x32() \
       "L_SM_ENTRY" LBL ":\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[%1+(0,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[PLV_UD+(0,0)]\n" \
       "cmp.lt (M1_NM, 1) P_NEXT HOT_D(0,10)<0;1,0> HOT_D(0,11)<0;1,0>\n" \
       CUTLASS_D256_EMVEC32_LOOP1_16STEP() \
-      CUTLASS_D256_ADVANCE_PF_1(1, LBL) \
       "fence_sw\n" \
       CUTLASS_D256_EXCHANGE_P_AND_ROWSUM(CUTLASS_D256_PV_FIRST_HALF(0, 1), "") \
       CUTLASS_F16_PV_GEMM_32x32_IMPL( \
           CUTLASS_D256_PV_FIRST_HALF(2, 3), \
           CUTLASS_F16_ADV_V_1(), \
           CUTLASS_F16_RELOAD_PNEXT_1() \
-      "(P_NEXT) lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB0:d32.16x16tn flat[%0+(0,0)]\n" \
-      "(P_NEXT) lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB1:d32.16x16tn flat[%0+(0,16)]\n" \
+      "(P_NEXT) lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB0:d32.16x16tn flat[PLK_UD+(0,0)]\n" \
+      "(P_NEXT) lsc_load_block2d.ugm.ca.ca.uc (M1, 1) KB1:d32.16x16tn flat[PLK_UD+(0,16)]\n" \
           "fence_sw\n", "bf") \
       "fence_sw\n" \
       CUTLASS_D256_ACCUM_DEN() \
-      "and (M1_NM, 1) VT0_D(0,0)<1> HOT_D(0,10)<0;1,0> 15:d\n" \
-      "cmp.eq (M1_NM, 1) P_LP VT0_D(0,0)<0;1,0> 0:d\n" \
-      "(P_LP) jmp (M1_NM, 1) L_OV_CHK" LBL "\n" \
       "(P_NEXT) jmp (M1_NM, 1) L_LOOP1_TOP" LBL "\n" \
+      /* At most 2048 keys: DEN >= 2048 implies max(P) >= 1. Otherwise redo PV with row maxima in Loop 2. */ \
+      "cmp.lt (M1_NM, 16) P_ZERO R_DEN0(0,0)<1;1,0> 0x45000000:f\n" \
+      "(P_ZERO) mov (M1_NM, 16) R_DEN0(0,0)<1> 0x7F800000:f\n" \
       CUTLASS_D256_PAIR_OVERFLOW_CHECK(LBL, "L_LOOP2_CHECK" LBL, 128, 192) \
-      "L_OV_CHK" LBL ":\n" \
-      CUTLASS_D256_PAIR_OVERFLOW_CHECK(LBL, "L_OV_RET" LBL, 0, 64) \
-      "L_OV_RET" LBL ":\n" \
-      "(P_NEXT) jmp (M1_NM, 1) L_LOOP1_TOP" LBL "\n" \
-      "jmp (M1_NM, 1) L_LOOP2_CHECK" LBL "\n" \
       "L_OV_RESTART" LBL ":\n" \
       CUTLASS_D256_SPLITK_RESET_STATE() \
       "jmp (M1_NM, 1) L_LOOP2_TOP" LBL "\n" \
-      CUTLASS_F16_OOL_PAGED_1(LBL, ".ca.ca.uc") \
+      "L_KB" LBL ":\n" \
+      CUTLASS_F16_PAGED_RESOLVE_PAGE_BASE(LBL, 6, ".ca.ca.uc") \
+      "mov (M1_NM, 1) PLK_Y(0,0)<1> VT0_D(0,0)<0;1,0>\n" \
+      "jmp (M1_NM, 1) L_KE" LBL "\n" \
       "L_LOOP2_CHECK" LBL ":\n" \
       "cmp.ge (M1_NM, 1) P_LP HOT_D(0,10)<0;1,0> HOT_D(0,2)<0;1,0>\n" \
       "(P_LP) jmp (M1_NM, 1) L_EPILOG" LBL "\n" \
@@ -991,13 +1044,15 @@ inline __attribute__((always_inline)) void xe35_bf16_d256_mono_run_tile(
       CUTLASS_F16_QK_GEMM_BODY("bf") \
       "fence_sw\n" \
       CUTLASS_D256_EXCHANGE_AND_REDUCE_S(LBL, L2, "") \
-      "L_LOOP2_AFTER_S" LBL ":\n" \
       CUTLASS_F16_LOOP2_SET_V_1(LBL, ".ca.ca.uc") \
       CUTLASS_D256_LOOP2_MASK_16x32() \
       "fence_sw\n" \
       CUTLASS_D256_ROWMAX_16_SCALED() \
+      "cmp.le (M1_NM, 16) P_ZERO R_DEN0(0,0)<1;1,0> 0x00000000:f\n" \
       "max (M1_NM, 16) VT0(0,0)<1> V_M0(0,0)<1;1,0> VTA_F(0,0)<1;1,0>\n" \
-      "cmp.lt (M1_NM, 16) P_ZERO V_M0(0,0)<1;1,0> 0xE0A8652B:f\n" \
+      "(P_ZERO) mov (M1_NM, 16) VT0(0,0)<1> VTA_F(0,0)<1;1,0>\n" \
+      "cmp.eq (M1_NM, 16) TPM VT0(0,0)<1;1,0> 0xFF800000:f\n" \
+      "(TPM) mov (M1_NM, 16) VT0(0,0)<1> 0x00000000:f\n" \
       "add (M1_NM, 16) VT1(0,0)<1> V_M0(0,0)<1;1,0> (-)VT0(0,0)<1;1,0>\n" \
       "exp (M1_NM, 16) VT1(0,0)<1> VT1(0,0)<1;1,0>\n" \
       "(P_ZERO) mov (M1_NM, 16) VT1(0,0)<1> 0x00000000:f\n" \
@@ -1005,7 +1060,7 @@ inline __attribute__((always_inline)) void xe35_bf16_d256_mono_run_tile(
       "mul (M1_NM, 16) R_DEN0(0,0)<1> R_DEN0(0,0)<1;1,0> VT1(0,0)<1;1,0>\n" \
       "mov (M1_NM, 1) VT0_UD(0,0)<1> SLM_UD(0,4)<0;1,0>\n" \
       "lsc_store.slm (M1_NM, 1) flat[VT0_UD+128]:a32 VT1_UD:d32x16t\n" \
-      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[%1+(0,0)]\n" \
+      "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VB0:d16.2x16x32nt flat[PLV_UD+(0,0)]\n" \
       "fence_sw\n" \
       CUTLASS_F16_LOOP2_SM_BLK(0, 0, V_M0, 0, 1, 2, 3, 4, 5, 6, 7) \
       CUTLASS_F16_LOOP2_SM_BLK(0, 1, V_M0, 0, 1, 2, 3, 4, 5, 6, 7) \
@@ -1069,6 +1124,8 @@ inline __attribute__((always_inline)) void xe35_bf16_d256_mono_run_tile_splitk(
   float const sv = (p.descale_v != nullptr) ? *p.descale_v : 1.0f;
 
   uint32_t hot_in = xe35_mono_pack_hot<false>(w, p, ptrs.o, sc, sv);
+  // Loop 1 covers all complete 32-row physical KV tiles (including masked causal diagonals).
+  if (w.lane == 11) hot_in = uint32_t(std::min(w.n_tiles, w.kv_total / 32) - 1);
   if (w.lane == 12) hot_in = uint32_t(k_tile_start);
 
   uint32_t const pair_slm = slm_base_offset + uint32_t(pair_id) * 6400u;
@@ -1189,8 +1246,6 @@ struct Xe35Bf16D256MonoKernel {
 #undef CUTLASS_D256_SPLIT2_BAR_NEXT_0
 #undef CUTLASS_D256_SPLIT2_PACK_BAND
 #undef CUTLASS_D256_SPLIT2_COMPUTE_ALPHA
-#undef CUTLASS_D256_SPLITK_T0_ADV_K_1
-#undef CUTLASS_D256_SPLITK_PROLOG_PF_1
 #undef CUTLASS_D256_SPLITK_RESET_STATE
 #undef CUTLASS_D256_DECL_O_ROW_UD
 #undef CUTLASS_FMHA_XE35_BF16_D256_MONO_VISA
@@ -1224,11 +1279,16 @@ struct Xe35Bf16D256MonoKernel {
 #undef CUTLASS_D256_NBAR_WAIT
 #undef CUTLASS_D256_NBAR_SIGNAL
 #undef CUTLASS_D256_DECL_ALL
+#undef CUTLASS_D256_DECL_ALL_1
+#undef CUTLASS_D256_DECL_ALL_0
+#undef CUTLASS_D256_DECL_COMMON_TMP
+#undef CUTLASS_D256_DECL_COMMON_HEAD
 #undef CUTLASS_D256_DECL_PAGED_1
 #undef CUTLASS_D256_DECL_PAGED_0
 #undef CUTLASS_D256_DECL_P_ROW
 #undef CUTLASS_D256_DECL_S_ROW
 #undef CUTLASS_D256_DECL_Q_BLK
+#undef CUTLASS_D256_DECL_Q_BLK_ALIGN
 
 #define CUTLASS_F16_MONO_MACROS_UNDEF
 #include "utils/mha_xe35_f16_mono_macros.hpp"

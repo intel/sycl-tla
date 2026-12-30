@@ -726,7 +726,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
   template <bool DisableKVPrefetch = false, bool DisableVPrefetch = false,
             bool MaskInvalidV = false, bool SubgroupBarrier = false,
             bool InactiveEarlyExit = false, bool ShiftQRows = false, typename QVCoord,
-            bool AllowVHeightClamp = kIsDecodeTile>
+            bool AllowVHeightClamp = kIsDecodeTile, bool PreloadDecodeV = false>
   CUTLASS_DEVICE
   void
   operator()(TensorQ2D const& Q_2D,     // (q,d)
@@ -1824,6 +1824,7 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
 
     constexpr bool preload_v = (cute::is_any_of_v<ElementQ, cutlass::float_e4m3_t, cutlass::float_e5m2_t>
                                 || QuantizeQ
+                                || PreloadDecodeV
                                 || (Stages == 1 && F8kvF16mma && ATOM_K == 1))
                             && BLK_V <= 64
                             && !(kIsDecodeTile && PerTensorScale && !QuantizeQ && !BlockScale
@@ -2343,9 +2344,14 @@ struct FMHAFwdMainloop<XeDefault<Stages, AlignedHeadWindow_, StreamQ_>,
           }
 
           /* Scale S and subtract maxima, then exponentiate. */
-          if constexpr (FastExp) {
-            static_assert(cutlass::sizeof_bits<ElementQ>::value == 8,
-                          "fast_exp is instantiated only for fp8 QKV formats");
+          static_assert(!FastExp || cutlass::sizeof_bits<ElementQ>::value == 8,
+                        "fast_exp is instantiated only for fp8 QKV formats");
+          // Use compile-time native exp2 on masked FP8 E4M3 prefill blocks (diagonal/tail only)
+          // to protect short causal prefix accuracy without introducing a runtime branch diamond
+          // over the 64-GRF score fragment (which causes severe register spilling in CuTe 8-SG).
+          constexpr bool kProtectMaskedPrefix = IsMaskedBlock && !kIsDecodeTile &&
+              is_same_v<ElementQ, cutlass::float_e4m3_t>;
+          if constexpr (FastExp && !kProtectMaskedPrefix) {
             ElementS const qk_scale_schraudolph = qk_scale * ElementS(8388608.0f);
             FragARow tA_max_schraudolph;
             CUTLASS_PRAGMA_UNROLL
