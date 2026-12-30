@@ -36,6 +36,10 @@
 */
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <string>
 
 #include <sycl/sycl.hpp>
@@ -46,9 +50,9 @@ namespace MHA_NAMESPACE::device {
 
 // Element strides of the sequence, head and batch modes; the head-dim mode is contiguous.
 struct FmhaFwdStride {
-  int seq = 0;
-  int head = 0;
-  int batch = 0;
+  int64_t seq = 0;
+  int64_t head = 0;
+  int64_t batch = 0;
 };
 
 // K/V conversion selection for fixed-length mixed-precision prefill
@@ -150,6 +154,18 @@ struct FmhaFwdArguments {
   std::string* error_message = nullptr;
 };
 
+// Most rows one block-2D load surface addresses.
+inline constexpr int kFmhaMaxBlock2DRows = (1 << 24) - 1;
+
+inline bool fmha_valid_softmax_scale(float scale) {
+  return std::isfinite(scale) && scale > 0.0f;
+}
+
+inline bool fmha_kv_length_fits(FmhaFwdArguments const& args, int tile_rows = 0) {
+  int64_t const total = int64_t(args.seq_len_kv_cache) + args.seq_len_kv;
+  return total >= 0 && total + std::max(args.page_size, tile_rows) <= std::numeric_limits<int>::max();
+}
+
 // Role partitioning and work-stealing schedule for the single-kernel PD-mixed attention launch.
 enum class FmhaPdMixedSchedule {
   // Selects static partitioning, split-KV or work-stealing based on the workload balance.
@@ -158,11 +174,11 @@ enum class FmhaPdMixedSchedule {
   kStaticBalanced,
   // 8-SG: 3 * sm_count WGs (1:2 D:P static); 16-SG: 2 * sm_count WGs (1:1 D:P static).
   kStaticPrefillHeavy,
-  // 8-SG: 4 * sm_count WGs (1:3 D:P); 16-SG: 2 * sm_count WGs (1:1 D:P); D -> P work-stealing.
+  // 8-SG: 4 * sm_count WGs; 16-SG: 2 * sm_count WGs. Both start 1:3 D:P with D -> P stealing.
   kStealDecodeToPrefill,
   // 8-SG: 4 * sm_count WGs (1:1 D:P); 16-SG: 2 * sm_count WGs (1:1 D:P); bidirectional stealing.
   kStealBidirectional,
-  // Short causal BF16 d256: one WG per Mono tile and four decode WGs per batch/KV head.
+  // Short causal BF16 d256: one WG per Mono tile and 4-8 decode WGs per batch/KV head.
   kStaticSplitKV
 };
 

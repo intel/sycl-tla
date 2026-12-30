@@ -165,6 +165,9 @@ public:
 
   cutlass::Status initialize(FmhaFwdArguments const& args, cutlass::KernelHardwareInfo const& hw_info) {
     constexpr int kv_tile_size = CollectiveMainloop::BLK_K;
+    if (!fmha_kv_length_fits(args, kv_tile_size)) {
+      return fmha_reject(args, "KV length exceeds the kernel tile index range");
+    }
     if constexpr (CollectiveMainloop::PagedKV) {
       constexpr int min_page_rows = CollectiveMainloop::kMinPageRows;
       if (!MHA_NAMESPACE::collective::fmha_page_size_fits(args.page_size, min_page_rows)) {
@@ -179,6 +182,28 @@ public:
       if (status != cutlass::Status::kSuccess) {
         return status;
       }
+    }
+    bool const heads_first = DecodeVarLen || (CollectiveMainloop::BlhdGqa && args.num_heads_kv > 0 &&
+        MHA_NAMESPACE::kernel::fmha_blhd_gqa_heads_first(args.num_heads_q / args.num_heads_kv, args.seq_len_qo));
+    constexpr bool varlen_prefill = isVarLen && !DecodeVarLen;
+    bool const qo_nhd = varlen_prefill && fmha_is_nhd(args.stride_q, args.num_heads_q);
+    bool const kv_nhd = varlen_prefill && fmha_is_nhd(args.stride_k, args.num_heads_kv);
+    bool const packed_kv = varlen_prefill && !kv_nhd;
+    auto qo_pitch = [&](FmhaFwdStride const& stride, int dim) {
+      return heads_first ? stride.head : (varlen_prefill && !qo_nhd ? int64_t(dim) : stride.seq);
+    };
+    auto valid_pitch = [&](FmhaFwdStride const& stride, int bits, int64_t pitch) {
+      constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+      return pitch > 0 && pitch <= int64_t(kFmhaMaxBlock2DRows) * 8 / bits &&
+             stride.seq >= 0 && stride.head >= 0 && stride.batch >= 0 &&
+             stride.seq <= kMaxInt && stride.head <= kMaxInt &&
+             (args.batch <= 1 || stride.batch <= kMaxInt);
+    };
+    if (!valid_pitch(args.stride_q, sizeof_bits_v<ElementQ>, qo_pitch(args.stride_q, args.head_size_qk)) ||
+        !valid_pitch(args.stride_o, sizeof_bits_v<ElementO>, qo_pitch(args.stride_o, args.head_size_vo)) ||
+        !valid_pitch(args.stride_k, sizeof_bits_v<ElementK>, packed_kv ? int64_t(args.head_size_qk) : args.stride_k.seq) ||
+        !valid_pitch(args.stride_v, sizeof_bits_v<ElementV>, packed_kv ? int64_t(args.head_size_vo) : args.stride_v.seq)) {
+      return fmha_reject(args, "Invalid tensor stride or block-2D pitch");
     }
     queue_ = args.queue;
 
@@ -209,8 +234,6 @@ public:
           shape.qo_nhd = false;
           shape.kv_nhd = fmha_blhd_layout(args);
         } else {
-          bool const qo_nhd = fmha_is_nhd(args.stride_q, args.num_heads_q);
-          bool const kv_nhd = fmha_is_nhd(args.stride_k, args.num_heads_kv);
           char const* unsupported = nullptr;
           if (fmha_is_nhd(args.stride_o, args.num_heads_q) != qo_nhd ||
               fmha_is_nhd(args.stride_v, args.num_heads_kv) != kv_nhd) {
@@ -240,7 +263,12 @@ public:
       // Varlen kernels rebuild the block-scale strides from each sequence's shape, so the packed
       // batch below only sizes the placeholder scaleQ; batch * max length bounds the Q rows.
       scale_batch = 1;
-      scale_seq_len_qo = args.batch * args.seq_len_qo;
+      if constexpr (BlockScale && !DecodeVarLen) {
+        if (int64_t(args.batch) * args.seq_len_qo > std::numeric_limits<int>::max()) {
+          return fmha_reject(args, "Packed Q scale rows exceed the kernel index range");
+        }
+        scale_seq_len_qo = args.batch * args.seq_len_qo;
+      }
     } else {
       shape.seq_len_qo       = args.seq_len_qo;
       shape.seq_len_kv       = args.seq_len_kv;
@@ -254,7 +282,7 @@ public:
     assert(!CollectiveMainloop::PagedKV || page_size % CollectiveMainloop::kMinPageRows == 0);
 
     // Pages of the longest sequence (of every sequence for fixed-length problems).
-    int const pages_per_seq = ceil_div(max_seq_len_kv_total, page_size);
+    int const pages_per_seq = int(ceil_div(int64_t(max_seq_len_kv_total), page_size));
     int max_pages_per_seq = std::max(pages_per_seq, 1);
     // Varlen problems bound it by the caller's maximum KV length, so the lengths stay on the device.
     int64_t const max_seq_kv_rows = int64_t(pages_per_seq) * page_size;
@@ -281,9 +309,17 @@ public:
                                  args.page_table != nullptr && args.kv_pool_rows > 0;
       // Varlen kernels rebuild these strides per sequence, so only fixed-length ones use kv_rows.
       int const kv_rows = pooled_scales ? args.kv_pool_rows : pages_per_seq * page_size;
+      constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
       int const scale_groups_qk = cute::ceil_div(args.head_size_qk, kFmhaBlockScaleGroupSize);
       int const scale_rows_kv = cutlass::round_up(kv_rows, MHA_NAMESPACE::kernel::kBlockScaleRowAlign);
       int const scale_groups_v = cute::ceil_div(scale_rows_kv, kFmhaBlockScaleGroupSize);
+      if (int64_t(scale_rows_kv) * scale_groups_qk > kMaxInt ||
+          int64_t(args.head_size_vo) * scale_groups_v > kMaxInt ||
+          (int64_t(scale_batch) * args.num_heads_kv > 1 &&
+           (int64_t(scale_rows_kv) * scale_groups_qk * args.num_heads_kv > kMaxInt ||
+            int64_t(args.head_size_vo) * scale_groups_v * args.num_heads_kv > kMaxInt))) {
+        return fmha_reject(args, "Block-scale KV tensor stride exceeds the kernel index range");
+      }
       stride_SK = cutlass::make_cute_packed_stride(StrideScaleK{},
           cute::make_shape(scale_rows_kv, scale_groups_qk, args.num_heads_kv, scale_batch));
       stride_SV = cutlass::make_cute_packed_stride(StrideScaleV{},
@@ -298,8 +334,13 @@ public:
       int const rows_q = MHA_NAMESPACE::kernel::fmha_scaleq_rows(
           PacksGqa, DecodeVarLen ? 1 : scale_seq_len_qo, args.num_heads_q / args.num_heads_kv);
       int const heads_q = PacksGqa ? args.num_heads_kv : args.num_heads_q;
-      auto const shape_scale_Q = cute::make_shape(rows_q, scale_groups_qk, heads_q,
-                                                  DecodeVarLen ? args.batch : scale_batch);
+      int const sq_batch_dim = DecodeVarLen ? args.batch : scale_batch;
+      if (int64_t(rows_q) * scale_groups_qk > kMaxInt ||
+          (int64_t(sq_batch_dim) * heads_q > 1 &&
+           int64_t(rows_q) * scale_groups_qk * heads_q > kMaxInt)) {
+        return fmha_reject(args, "Block-scale Q tensor stride exceeds the kernel index range");
+      }
+      auto const shape_scale_Q = cute::make_shape(rows_q, scale_groups_qk, heads_q, sq_batch_dim);
       stride_SQ = cutlass::make_cute_packed_stride(StrideScaleQ{}, shape_scale_Q);
     }
 
@@ -332,13 +373,18 @@ public:
     ElementScale* ptr_scaleQ = !BlockScale ? nullptr
         : (F8kvF16mma ? ptr_scaleK : external_ptr<ElementScale>(args.block_scale_q));
 
+    auto stride_to_i32 = [&](int64_t value, bool is_batch = false) {
+      constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+      return (is_batch && args.batch <= 1 && value > kMaxInt) ? 0 : int(value);
+    };
+
     typename FMHAKernel::Arguments arguments{
       {
         shape,
-        external_ptr<ElementQ>(args.q), StrideQ(cute::make_stride(args.stride_q.seq, _1{}, args.stride_q.head, args.stride_q.batch)),
-        external_ptr<ElementK>(args.k), StrideK(cute::make_stride(args.stride_k.seq, _1{}, args.stride_k.head, args.stride_k.batch)),
-        external_ptr<ElementV>(args.v), StrideV(cute::make_stride(_1{}, args.stride_v.seq, args.stride_v.head, args.stride_v.batch)),
-        external_ptr<ElementO>(args.o), StrideO(cute::make_stride(args.stride_o.seq, _1{}, args.stride_o.head, args.stride_o.batch)),
+        external_ptr<ElementQ>(args.q), StrideQ(cute::make_stride(stride_to_i32(args.stride_q.seq), _1{}, stride_to_i32(args.stride_q.head), stride_to_i32(args.stride_q.batch, true))),
+        external_ptr<ElementK>(args.k), StrideK(cute::make_stride(stride_to_i32(args.stride_k.seq), _1{}, stride_to_i32(args.stride_k.head), stride_to_i32(args.stride_k.batch, true))),
+        external_ptr<ElementV>(args.v), StrideV(cute::make_stride(_1{}, stride_to_i32(args.stride_v.seq), stride_to_i32(args.stride_v.head), stride_to_i32(args.stride_v.batch, true))),
+        external_ptr<ElementO>(args.o), StrideO(cute::make_stride(stride_to_i32(args.stride_o.seq), _1{}, stride_to_i32(args.stride_o.head), stride_to_i32(args.stride_o.batch, true))),
         ReadsDescaleKV ? args.descale_k : nullptr,
         ReadsDescaleKV ? args.descale_v : nullptr,
         ReadsDescaleQ ? args.descale_q : nullptr,

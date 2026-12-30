@@ -118,9 +118,9 @@ struct XeFmhaFwdPrefillVarlen<72> {
     constexpr int PipelineStages = 2;
 
     // XeFmhaFwdConfig's default strides, copies and store policy, then AlignedHeadWindow.
-    using StrideQKO = Stride<int, _1, int, int>;
-    using StrideV = Stride<_1, int, int, int>;
-    using StrideScale = Stride<_1, int, int, int>;
+    using StrideQKO = FmhaStrideQKO;
+    using StrideV = FmhaStrideV;
+    using StrideScale = FmhaStrideV;
     using FMHACausal = XeFmhaFwdConfig<true, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void,
         PipelineStages, ElementQ, ElementK, ElementV, float, /*kGqaFusion=*/false, cutlass::bfloat16_t,
         /*MMAOperation=*/void, StrideQKO, StrideQKO, StrideV, StrideQKO, StrideScale, StrideScale, StrideScale,
@@ -264,9 +264,9 @@ struct XeFmhaFwdPrefillVarlen<128> {
           }
         }
       }
-      const int num_q_tiles_256 = (args.seq_len_qo + 255) / 256;
-      const int total_wgs_256 = num_q_tiles_256 * args.num_heads_q * args.batch;
-      const bool use_small = (args.seq_len_kv_cache + args.seq_len_kv - 576) * args.num_heads_q <= 11840 ||
+      const int64_t num_q_tiles_256 = (int64_t(args.seq_len_qo) + 255) / 256;
+      const int64_t total_wgs_256 = num_q_tiles_256 * args.num_heads_q * args.batch;
+      const bool use_small = (int64_t(args.seq_len_kv_cache) + args.seq_len_kv - 576) * args.num_heads_q <= 11840 ||
                              total_wgs_256 < 2 * num_xe_cores;
 
       if (args.is_causal) {
@@ -343,9 +343,9 @@ struct XeFmhaFwdPrefillVarlen<128> {
                                                                     ElementQ, ElementK, ElementV, ElementScale>, D>;
 
       const int num_xe_cores = query_sm_count(*args.queue);
-      const int num_heads = args.num_heads_q * args.batch;
-      const int total_wgs_256 = ceil_div(args.seq_len_qo, 256) * num_heads;
-      const int total_wgs_128 = ceil_div(args.seq_len_qo, 128) * num_heads;
+      const int64_t num_heads = int64_t(args.num_heads_q) * args.batch;
+      const int64_t total_wgs_256 = ceil_div(args.seq_len_qo, 256) * num_heads;
+      const int64_t total_wgs_128 = ceil_div(args.seq_len_qo, 128) * num_heads;
       const int total_kv = args.seq_len_kv_cache + args.seq_len_kv;
       const int kv_cache = total_kv - std::min(args.seq_len_qo, args.seq_len_kv);
       const bool use_256 = args.seq_len_qo >= 4096 ||
