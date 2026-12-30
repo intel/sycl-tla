@@ -96,7 +96,13 @@ runs:
           gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg > /dev/null
         echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" | \
           sudo tee /etc/apt/sources.list.d/oneAPI.list
-        sudo apt update
+        # The oneAPI package index of 2026-12-28 has three blank lines in a row. apt 2.8 (Ubuntu 24.04) cannot
+        # parse that ("Encountered a section with no Package: header"). If the update fails, reduce repeated
+        # blank lines to one and check that apt can read the index. Remove this when the index is fixed.
+        if ! sudo apt update; then
+          sudo sed -i '/^$/N;/^\n$/D' /var/lib/apt/lists/apt.repos.intel.com_oneapi_*_Packages
+          apt-cache show intel-oneapi-compiler-dpcpp-cpp > /dev/null
+        fi
         sudo apt install -y intel-oneapi-runtime-libs intel-oneapi-compiler-dpcpp-cpp
         . /opt/intel/oneapi/setvars.sh
         cat <<EOF | tee setvars.sh
