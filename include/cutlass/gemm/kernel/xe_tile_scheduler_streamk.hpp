@@ -298,6 +298,10 @@ public:
     return work_tile_info.is_valid() && work_tile_info.k_tile_count != params.divmod_tiles_per_output_tile_.divisor;
   }
 
+  // The fixup synchronizes the whole work-group. It uses a named barrier only where the build defines
+  // CUTLASS_SYCL_NAMED_BARRIER_ENABLED, because IGC before 2.36.0 crashes on named_barrier_init. The
+  // work-group barrier used otherwise is equivalent here and works with every driver.
+  //
   // IGC sums named_barrier_init calls over all kernels of a device image and fails above 31, so the
   // fixup uses the lowest hardware id: one call per kernel instead of one per id up to StreamkBarrier0.
   static constexpr uint32_t FixupBarrierId = 1;
@@ -305,7 +309,9 @@ public:
   CUTLASS_DEVICE
   static void
   init_barrier() {
+#if defined(CUTLASS_SYCL_NAMED_BARRIER_ENABLED)
     cute::named_barrier_init<FixupBarrierId>();
+#endif
   }
 
   // Performs the reduction across splits for a given output tile.
@@ -318,9 +324,13 @@ template <class FrgTensorC>
     FrgTensorC& accumulators,
     uint32_t num_barriers = 1,
     uint32_t barrier_idx = 0) {
+#if defined(CUTLASS_SYCL_NAMED_BARRIER_ENABLED)
     static constexpr uint32_t Offset = FixupBarrierId;
     static constexpr uint32_t MaxNumNamedBarriers = 1;
     using BarrierManager = NamedBarrierManager<ThreadsPerBlock, Offset, MaxNumNamedBarriers>;
+#else
+    using BarrierManager = SyncManager<cutlass::detail::SyncthreadsSync, ThreadsPerBlock>;
+#endif
     return fixup_helper<FrgTensorC, BarrierManager>(
       params, work_tile_info, accumulators, num_barriers, barrier_idx);
   }
