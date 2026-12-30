@@ -978,6 +978,29 @@ TEST(XE_FMHA_Fwd_Api, d256_blhd_decode_selects_flat_kernels) {
 }
 #endif
 
+TEST(XE_FMHA_Fwd_Api, rejects_invalid_softmax_scale_before_selection) {
+  cutlass::mha::device::FmhaFwdArguments args;
+  std::string reason;
+  args.error_message = &reason;
+  std::unique_ptr<detail::FmhaFwdOperation> operation;
+  bool selected = false;
+  auto select = [&](auto&&) {
+    selected = true;
+    return cutlass::Status::kSuccess;
+  };
+  for (float scale : {0.0f, -1.0f, std::numeric_limits<float>::infinity(),
+                      -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+    reason.clear();
+    args.softmax_scale = scale;
+    EXPECT_EQ(detail::fmha_fwd_prepare<false>(args, select, operation), cutlass::Status::kErrorInvalidProblem);
+    EXPECT_NE(reason.find("softmax_scale"), std::string::npos);
+    EXPECT_FALSE(selected);
+  }
+  args.softmax_scale = 0.0625f;
+  EXPECT_EQ(detail::fmha_fwd_prepare<true>(args, select, operation), cutlass::Status::kSuccess);
+  EXPECT_TRUE(selected);
+}
+
 TEST(XE_FMHA_Fwd_Api, decode_varlen_strides_may_read_as_nhd) {
   // Decode varlen checks its strides in validate_decode_varlen() instead of by layout, because
   // valid decode varlen buffers can read as NHD:
@@ -1269,5 +1292,122 @@ TEST(XE_FMHA_Fwd_Api, d128_nhd_decode_selects_expected_kv_tiles) {
                  detail::dtype::Qfp16KvFp8E4M3MmaFp16>(varlen_args, kv_tile)), 256);
   EXPECT_EQ((detail::XeFmhaFwdDecodeVarlen<128>::select<
                  detail::dtype::Qfp16KvMxFp8E4M3MmaFp16>(varlen_args, kv_tile)), 256);
+}
+
+TEST(XE_FMHA_Fwd_Api, zebin_l0_descriptor_tags_and_live_consumer_rejection) {
+  EXPECT_EQ(detail::Xe35L0Api::kZeStructureTypeModuleDesc, 0x1Bu);
+  EXPECT_EQ(detail::Xe35L0Api::kZeStructureTypeKernelDesc, 0x1Du);
+
+  auto push_inst = [](std::vector<uint8_t>& buf, uint64_t lo, uint64_t hi) {
+    size_t const off = buf.size();
+    buf.resize(off + 16);
+    std::memcpy(buf.data() + off, &lo, 8);
+    std::memcpy(buf.data() + off + 8, &hi, 8);
+  };
+  auto emit_mad = [&](std::vector<uint8_t>& buf, uint32_t g) {
+    uint64_t const lo = 0x000602A88014005BULL | (uint64_t(g & 0xFFu) << 56);
+    uint64_t const hi = 0x46053C0402023204ULL | (uint64_t((g >> 8) & 1u) << 32);
+    push_inst(buf, lo, hi);
+  };
+  auto emit_exp = [&](std::vector<uint8_t>& buf, uint32_t r) {
+    uint64_t const lo = 0x000502A080100038ULL | (uint64_t(r & 0xFFu) << 56);
+    uint64_t const hi = 0x0000000030100004ULL | (uint64_t(r & 0xFFu) << 8)
+                      | (uint64_t((r >> 8) & 1u) << 32) | (uint64_t((r >> 8) & 1u) << 33);
+    push_inst(buf, lo, hi);
+  };
+  auto emit_mov = [&](std::vector<uint8_t>& buf, uint32_t dst, uint32_t src) {
+    uint64_t const lo = 0x00050AA080100061ULL | (uint64_t(dst & 0xFFu) << 56);
+    uint64_t const hi = 0x0000000000100004ULL | (uint64_t(src & 0xFFu) << 8)
+                      | (uint64_t((dst >> 8) & 1u) << 32) | (uint64_t((src >> 8) & 1u) << 33);
+    push_inst(buf, lo, hi);
+  };
+  // SIMD16 FP32 add with Dst.HStride=2: flat-regioned Src1 is <2;1,0> (2 GRFs) when scalar=false,
+  // or <0;1,0> (1 GRF) when scalar=true (hi[52] == 1).
+  auto emit_add_s1_stride2 = [&](std::vector<uint8_t>& buf, uint32_t dst, uint32_t s0, uint32_t s1, bool scalar) {
+    uint64_t const lo = 0x000602A000100040ULL | (uint64_t(dst & 0xFFu) << 56);
+    uint64_t const hi = 0x000000040A100004ULL | (uint64_t(s0 & 0xFFu) << 8)
+                      | (uint64_t((dst >> 8) & 1u) << 32) | (uint64_t((s0 >> 8) & 1u) << 33)
+                      | (uint64_t(s1 & 0xFFu) << 40) | (uint64_t((s1 >> 8) & 1u) << 58)
+                      | (scalar ? (1ULL << 52) : 0ULL);
+    push_inst(buf, lo, hi);
+  };
+
+  auto build_stream = [&](int bad_mode) {
+    std::vector<uint8_t> code;
+    for (uint32_t s = 0; s < 16; ++s) {
+      uint32_t const g = 300u + 2u * (s & 3u);
+      emit_mad(code, g);
+      if (bad_mode == 1 && s == 3) {
+        // Extra MOV reading live MAD destination GRF before its EXPs.
+        emit_mov(code, 120u, g);
+      } else if (bad_mode == 2 && s == 3) {
+        // Extra MOV overwriting the second GRF of a live MAD before its second EXP.
+        emit_mov(code, g + 1u, 120u);
+      } else if (bad_mode == 3 && s == 3) {
+        // Unrelated MOV touching disjoint GRFs must still be accepted.
+        emit_mov(code, 120u, 122u);
+      } else if (bad_mode == 5 && s == 3) {
+        // Strided Src1 starting at g-1 with stride 2 reads [g-1, g], hitting live GRF g.
+        emit_add_s1_stride2(code, 120u, 124u, g - 1u, false);
+      } else if (bad_mode == 6 && s == 3) {
+        // Scalar broadcast Src1 at g-1 (<0;1,0>) reads only g-1, disjoint from live [g, g+1].
+        emit_add_s1_stride2(code, 120u, 124u, g - 1u, true);
+      }
+      emit_exp(code, g);
+      if (bad_mode == 4 && s == 3) {
+        // Extra MOV reading second half GRF g+1 between exp[0] and exp[1].
+        emit_mov(code, 120u, g + 1u);
+      }
+      emit_exp(code, g + 1u);
+      // Normal BF16 post-EXP pack MOV reading retired GRF g must remain accepted.
+      emit_mov(code, 10u + s, g);
+    }
+    return code;
+  };
+
+  std::array<detail::Xe35EmvecStep, 16> steps{};
+  auto good = build_stream(0);
+  EXPECT_TRUE(detail::xe35_match_emvec(good.data(), good.size(),
+                                       detail::xe35_collect_isa_offsets(good.data(), good.size()), steps));
+  auto disjoint_mov = build_stream(3);
+  EXPECT_TRUE(detail::xe35_match_emvec(disjoint_mov.data(), disjoint_mov.size(),
+                                       detail::xe35_collect_isa_offsets(disjoint_mov.data(), disjoint_mov.size()), steps));
+  auto read_live = build_stream(1);
+  EXPECT_FALSE(detail::xe35_match_emvec(read_live.data(), read_live.size(),
+                                        detail::xe35_collect_isa_offsets(read_live.data(), read_live.size()), steps));
+  auto overwrite_live = build_stream(2);
+  EXPECT_FALSE(detail::xe35_match_emvec(overwrite_live.data(), overwrite_live.size(),
+                                        detail::xe35_collect_isa_offsets(overwrite_live.data(), overwrite_live.size()), steps));
+  auto read_second_half = build_stream(4);
+  EXPECT_FALSE(detail::xe35_match_emvec(read_second_half.data(), read_second_half.size(),
+                                        detail::xe35_collect_isa_offsets(read_second_half.data(), read_second_half.size()), steps));
+  auto strided_src1 = build_stream(5);
+  EXPECT_FALSE(detail::xe35_match_emvec(strided_src1.data(), strided_src1.size(),
+                                        detail::xe35_collect_isa_offsets(strided_src1.data(), strided_src1.size()), steps));
+  auto scalar_src1 = build_stream(6);
+  EXPECT_TRUE(detail::xe35_match_emvec(scalar_src1.data(), scalar_src1.size(),
+                                       detail::xe35_collect_isa_offsets(scalar_src1.data(), scalar_src1.size()), steps));
+}
+
+TEST(XE_FMHA_Fwd_Api, mono_shape_excludes_seqused_kv) {
+  sycl::queue queue{sycl::property::queue::in_order{}};
+  alignas(64) uint8_t dummy[128]{};
+  int const seq_dummy[2] = {0, 128};
+
+  FmhaFwdArguments args = make_args(queue, "fp8_e4m3");
+  args.batch = 1;
+  args.num_heads_q = 8;
+  args.num_heads_kv = 2;
+  args.seq_len_qo = 512;
+  args.seq_len_kv = 512;
+  args.head_size_qk = args.head_size_vo = 128;
+  args.q = args.k = args.v = args.o = dummy;
+  args.stride_q = args.stride_o = {128, 512 * 128, 8 * 512 * 128};
+  args.stride_k = args.stride_v = {128, 512 * 128, 2 * 512 * 128};
+  args.cu_seqlens_q = seq_dummy;
+  args.cu_seqlens_kv = seq_dummy;
+  EXPECT_TRUE(detail::xe35_mono_shape_ok<128>(args));
+  args.seqused_kv = seq_dummy;
+  EXPECT_FALSE(detail::xe35_mono_shape_ok<128>(args));
 }
 #endif

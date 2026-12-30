@@ -34,7 +34,7 @@
 
     Algorithm overview (one subgroup owns 32 Q rows x 128 head-dim, 2 KB/SG SLM transpose buffer):
       - Prologue  : Load resident Q (32x128) transposed into Q0/Q1, zero O0/O1 and R_DEN0/1,
-                    init V_M0/1 = -1e30f, precompute the FastExp slope in HOT_F[12].
+                    init V_M0/1 = +inf (uninitialized marker), precompute FastExp slope in HOT_F[12].
       - Hot loop  : Unmasked 64-key tiles with 4-stage KV prefetch, 64-DPAS Swap-AB QK^T, lazy
                     per-row rescale with a growing denominator threshold in HOT_F[14], either
                     FastExp (Schraudolph FP32->E4M3 bit-cast via mov.sat:ub<4> + {Atomic}) or
@@ -51,8 +51,7 @@
       %8 = pt_in (PagedKV only; see PT ABI in mha_xe35_mono_common.hpp)
 
     Hex literal reference used in vISA:
-      0xF149F2CA:f  = -1.0e30f   (uninitialized row-max sentinel)
-      0xE0A8652B:f  = -9.7073e19f (uninitialized sentinel comparison threshold)
+      0x7F800000:f  = +inf       (initial V_M0/1 marker so tile-0 rescale triggers for all finite & -inf rows)
       0x40000000:f  =  2.0f      (first tile only: leave room for a rising peak)
       0x40600000:f  =  3.5f      (native log2 window radius)
       0x40100000:f  =  2.25f     (FastExp log2 window; masked first tile: 6.25 - 2.25 gives peak 16)
@@ -91,28 +90,29 @@ namespace MHA_NAMESPACE::device {
 // DESC and LBL distinguish the two subgroup counts. KV selects page addressing;
 // EXP selects the probability producer. Neither policy changes the C++ kernel ABI.
 
-// BIG is a 165-GRF shared scratch arena (S/P/H/VS/RBUF/STG), while O0_F (128 GRFs),
-// O1_F (128 GRFs), Q0_BUF (32 GRFs), and Q1_BUF (32 GRFs) are independent non-overlapping
-// allocations (485 GRFs total). Splitting them lets vISA pack around any caller/payload
-// registers without requiring a single 487-GRF contiguous hole.
+// Register arena policy (selected by SPLIT = 0 standalone vs 1 PD-mixed):
+//   - SPLIT = 0 (standalone): single 487-GRF BIG arena with +1 GRF parity pads around Q_BUF,
+//     locking mod-16 banks across O/Q/S/P/K/V for guaranteed 0-BC and 0-spill.
+//   - SPLIT = 1 (PD-mixed)  : split GRFx2-aligned blocks (BIG=168 GRFs, O0_F/O1_F=128 GRFs each,
+//     Q_BUF=64 GRFs; all sizes %4 == 0) with SCRATCH at BIG+64B so O/Q share B%4, K/V share
+//     (B+2)%4, and S/P are odd -> 0-BC QK/PV while packing cleanly around Decode/steal state.
 #define CUTLASS_FP8_LAYOUT_REG(N,T,E,ATTR) ".decl " N " v_type=G type=" T " num_elts=" E " " ATTR "\n"
 #define CUTLASS_FP8_LAYOUT_ALIAS(N,T,E,BASE,B) CUTLASS_FP8_LAYOUT_REG(N,T,E,"alias=<" #BASE "," #B ">")
-#define CUTLASS_FP8_LAYOUT_BIG(N,T,E,B) CUTLASS_FP8_LAYOUT_ALIAS(N,T,E,BIG,B)
+#define CUTLASS_FP8_LAYOUT_BIG(N,T,E,B) CUTLASS_FP8_LAYOUT_ALIAS(N,T,E,SCRATCH,B)
 #define CUTLASS_FP8_LAYOUT_PRED(N,E) ".decl " N " v_type=P  num_elts=" #E "\n"
 #define CUTLASS_FP8_LAYOUT_FOUR_BASE(N,PAD,T,E,BASE,I,J,K,L,A,B,C,D) \
     CUTLASS_FP8_LAYOUT_ALIAS(N #I PAD,T,E,BASE,A) CUTLASS_FP8_LAYOUT_ALIAS(N #J PAD,T,E,BASE,B) \
     CUTLASS_FP8_LAYOUT_ALIAS(N #K PAD,T,E,BASE,C) CUTLASS_FP8_LAYOUT_ALIAS(N #L PAD,T,E,BASE,D)
 #define CUTLASS_FP8_LAYOUT_FOUR(N,PAD,T,E,I,J,K,L,A,B,C,D) \
-    CUTLASS_FP8_LAYOUT_FOUR_BASE(N,PAD,T,E,BIG,I,J,K,L,A,B,C,D)
+    CUTLASS_FP8_LAYOUT_FOUR_BASE(N,PAD,T,E,SCRATCH,I,J,K,L,A,B,C,D)
 #define CUTLASS_FP8_LAYOUT_F128(N,...) CUTLASS_FP8_LAYOUT_FOUR(N,"","F","128",__VA_ARGS__)
 #define CUTLASS_FP8_LAYOUT_F128_BASE(N,BASE,...) CUTLASS_FP8_LAYOUT_FOUR_BASE(N,"","F","128",BASE,__VA_ARGS__)
 // The four A temporaries borrow RBUF (A00) or spent score slots (A01/A10/A11A/B)
 // while converting scores. Later K/V loads and the P pack reclaim those slots.
 #define CUTLASS_FP8_LAYOUT_A(N,PAD,...) CUTLASS_FP8_LAYOUT_FOUR(N,PAD,"F","32",0,1,2,3,__VA_ARGS__)
-#define CUTLASS_FP8_LAYOUT_Q(N) \
-    CUTLASS_FP8_LAYOUT_REG(#N "_BUF","UD","512","align=wordx32") \
-    CUTLASS_FP8_LAYOUT_ALIAS(#N "H0","UD","256",N##_BUF,0) CUTLASS_FP8_LAYOUT_ALIAS(#N "H1","UD","256",N##_BUF,1024) \
-    CUTLASS_FP8_LAYOUT_FOUR_BASE(#N "S","","UD","128",N##_BUF,0,1,2,3,0,512,1024,1536)
+#define CUTLASS_FP8_LAYOUT_Q(N,A,B,C,D) \
+    CUTLASS_FP8_LAYOUT_ALIAS(#N "H0","UD","256",Q_BUF,A) CUTLASS_FP8_LAYOUT_ALIAS(#N "H1","UD","256",Q_BUF,C) \
+    CUTLASS_FP8_LAYOUT_FOUR_BASE(#N "S","","UD","128",Q_BUF,0,1,2,3,A,B,C,D)
 // Once their QK scores are consumed, S registers become probability pack/SLM/PV views.
 // ST is the SLM store view; C is the reload view and S slices are DPAS sources.
 #define CUTLASS_FP8_LAYOUT_P(N,A,B,C,D,E,F,G,H) \
@@ -135,7 +135,7 @@ namespace MHA_NAMESPACE::device {
     CUTLASS_FP8_LAYOUT_ALIAS("PT_D  ","D ","16 ",%8,0) CUTLASS_FP8_LAYOUT_ALIAS("PT_Q  ","UQ","8  ",%8,0)
 // Only native exp converts through HF in the consumed S slots, then into packed HF8 P.
 #define CUTLASS_FP8_LAYOUT_H4(H,...) CUTLASS_FP8_LAYOUT_FOUR("H" #H "_","","HF","64",__VA_ARGS__)
-#define CUTLASS_FP8_LAYOUT_H_FAST()
+#define CUTLASS_FP8_LAYOUT_H_FAST() CUTLASS_FP8_LAYOUT_H_NATIVE()
 #define CUTLASS_FP8_LAYOUT_H_NATIVE() \
     CUTLASS_FP8_LAYOUT_H4(0, 0, 1, 2, 3,    0,  128,  256,  384) \
     CUTLASS_FP8_LAYOUT_H4(0, 4, 5, 6, 7,  512,  640,  768,  896) \
@@ -161,14 +161,28 @@ namespace MHA_NAMESPACE::device {
 
 // R_DP0/1 hold the second-half denominator partials in consumed score slots; first halves
 // accumulate directly into R_DEN0/1 after rescale.
-#define CUTLASS_FP8_LAYOUT_STATE(KV) \
-    CUTLASS_FP8_LAYOUT_REG("BIG   ","UD","2640","align=wordx32") \
-    CUTLASS_FP8_LAYOUT_ALIAS("V_SA  ","UD","32 ",%5,0) CUTLASS_FP8_LAYOUT_ALIAS("V_LA  ","UD","16 ",%6,0) \
-    CUTLASS_FP8_LAYOUT_ALIAS("HOT   ","UD","16 ",%7,0) CUTLASS_FP8_LAYOUT_ALIAS("HOT_D ","D ","16 ",%7,0) \
-    CUTLASS_FP8_LAYOUT_ALIAS("HOT_F ","F ","16 ",%7,0) CUTLASS_FP8_LAYOUT_ALIAS("HOT_Q ","UQ","8  ",%7,0) \
-    CUTLASS_FP8_LAYOUT_PT_##KV() \
+#define CUTLASS_FP8_LAYOUT_ARENA_0() \
+    CUTLASS_FP8_LAYOUT_REG("BIG    ","UD","7792","align=wordx32") \
+    CUTLASS_FP8_LAYOUT_ALIAS("O0_F   ","F ","2048",BIG,0) \
+    CUTLASS_FP8_LAYOUT_ALIAS("O1_F   ","F ","2048",BIG,8192) \
+    CUTLASS_FP8_LAYOUT_ALIAS("Q_BUF  ","UD","1024",BIG,16448) \
+    CUTLASS_FP8_LAYOUT_ALIAS("SCRATCH","UD","2640",BIG,20608) \
     CUTLASS_FP8_LAYOUT_REG("V_M0  ","F ","16 ","align=GRF") CUTLASS_FP8_LAYOUT_REG("V_M1  ","F ","16 ","align=GRF") \
-    CUTLASS_FP8_LAYOUT_REG("R_DEN0","F ","16 ","align=GRF") CUTLASS_FP8_LAYOUT_REG("R_DEN1","F ","16 ","align=GRF") \
+    CUTLASS_FP8_LAYOUT_REG("R_DEN0","F ","16 ","align=GRF")
+#define CUTLASS_FP8_LAYOUT_ARENA_1() \
+    CUTLASS_FP8_LAYOUT_REG("BIG    ","UD","2688","align=GRFx2") \
+    CUTLASS_FP8_LAYOUT_REG("O0_F   ","F ","2048","align=GRFx2") \
+    CUTLASS_FP8_LAYOUT_REG("O1_F   ","F ","2048","align=GRFx2") \
+    CUTLASS_FP8_LAYOUT_REG("Q_BUF  ","UD","1024","align=GRFx2") \
+    CUTLASS_FP8_LAYOUT_ALIAS("SCRATCH","UD","2640",BIG,64) \
+    CUTLASS_FP8_LAYOUT_ALIAS("V_M0  ","F ","16 ",BIG,0) CUTLASS_FP8_LAYOUT_ALIAS("V_M1  ","F ","16 ",BIG,10624) \
+    CUTLASS_FP8_LAYOUT_ALIAS("R_DEN0","F ","16 ",BIG,10688)
+#define CUTLASS_FP8_LAYOUT_STATE(KV,SPLIT) \
+    CUTLASS_FP8_LAYOUT_ARENA_##SPLIT() \
+    CUTLASS_FP8_LAYOUT_ALIAS("V_SA  ","UD","32 ",%5,0) CUTLASS_FP8_LAYOUT_ALIAS("V_LA  ","UD","16 ",%6,0) \
+    MHA_XE35_DECLARE_INPUTS(%7) \
+    CUTLASS_FP8_LAYOUT_PT_##KV() \
+    CUTLASS_FP8_LAYOUT_REG("R_DEN1","F ","16 ","align=GRF") \
     CUTLASS_FP8_LAYOUT_BIG("R_DP0 ","F ","16 ",2048) CUTLASS_FP8_LAYOUT_BIG("R_DP1 ","F ","16 ",6208) \
     CUTLASS_FP8_LAYOUT_REG("R_ONES","UD","16 ","align=GRF") \
     CUTLASS_FP8_LAYOUT_BIG("V_BV  ","F ","32 ",8384) CUTLASS_FP8_LAYOUT_REG("VTA   ","F ","32 ","align=wordx32") \
@@ -179,7 +193,6 @@ namespace MHA_NAMESPACE::device {
     CUTLASS_FP8_LAYOUT_PRED("P_NEXT",1) CUTLASS_FP8_LAYOUT_PRED("P_EXIT",1) CUTLASS_FP8_LAYOUT_PRED("P_RS  ",16) \
     CUTLASS_FP8_LAYOUT_PRED("P_ZERO",16) CUTLASS_FP8_LAYOUT_PRED("P_LP  ",1) CUTLASS_FP8_LAYOUT_PRED("TPM   ",16)
 #define CUTLASS_FP8_LAYOUT_OQS() \
-    CUTLASS_FP8_LAYOUT_REG("O0_F","F","2048","align=wordx32") CUTLASS_FP8_LAYOUT_REG("O1_F","F","2048","align=wordx32") \
     CUTLASS_FP8_LAYOUT_F128_BASE("O0_",O0_F, 0, 1, 2, 3,    0,  512, 1024, 1536) \
     CUTLASS_FP8_LAYOUT_F128_BASE("O0_",O0_F, 4, 5, 6, 7, 2048, 2560, 3072, 3584) \
     CUTLASS_FP8_LAYOUT_F128_BASE("O0_",O0_F, 8, 9,10,11, 4096, 4608, 5120, 5632) \
@@ -188,14 +201,14 @@ namespace MHA_NAMESPACE::device {
     CUTLASS_FP8_LAYOUT_F128_BASE("O1_",O1_F, 4, 5, 6, 7, 2048, 2560, 3072, 3584) \
     CUTLASS_FP8_LAYOUT_F128_BASE("O1_",O1_F, 8, 9,10,11, 4096, 4608, 5120, 5632) \
     CUTLASS_FP8_LAYOUT_F128_BASE("O1_",O1_F,12,13,14,15, 6144, 6656, 7168, 7680) \
-    CUTLASS_FP8_LAYOUT_Q(Q0) CUTLASS_FP8_LAYOUT_Q(Q1) \
+    CUTLASS_FP8_LAYOUT_Q(Q0,0,512,1024,1536) CUTLASS_FP8_LAYOUT_Q(Q1,2048,2560,3072,3584) \
     CUTLASS_FP8_LAYOUT_BIG("S0_F","F","1024",0) CUTLASS_FP8_LAYOUT_BIG("S1_F","F","1024",4224) \
     CUTLASS_FP8_LAYOUT_F128("S0_0_",0,1,2,3,    0,  512, 1024, 1536) \
     CUTLASS_FP8_LAYOUT_F128("S0_1_",0,1,2,3, 2048, 2560, 3072, 3584) \
     CUTLASS_FP8_LAYOUT_F128("S1_0_",0,1,2,3, 4224, 4736, 5248, 5760) \
     CUTLASS_FP8_LAYOUT_F128("S1_1_",0,1,2,3, 6272, 6784, 7296, 7808)
-#define CUTLASS_FP8_DECLARE(KV,EXP) \
-    CUTLASS_FP8_LAYOUT_STATE(KV) CUTLASS_FP8_LAYOUT_OQS() CUTLASS_FP8_LAYOUT_H_##EXP() \
+#define CUTLASS_FP8_DECLARE(KV,EXP,SPLIT) \
+    CUTLASS_FP8_LAYOUT_STATE(KV,SPLIT) CUTLASS_FP8_LAYOUT_OQS() CUTLASS_FP8_LAYOUT_H_##EXP() \
     CUTLASS_FP8_LAYOUT_P("P0",   0,  128,  256,  384,  512,  640,  768,  896) \
     CUTLASS_FP8_LAYOUT_P("P1",1024, 1152, 1280, 1408, 1536, 1664, 1792, 1920) \
     CUTLASS_FP8_LAYOUT_KVBUF("VS0", 2112, 2368, 2624, 2880, 3136, 3392, 3648, 3904) \
@@ -209,11 +222,7 @@ namespace MHA_NAMESPACE::device {
     CUTLASS_FP8_LAYOUT_A("A11B_","",6272, 6400, 6528, 6656) \
     CUTLASS_FP8_LAYOUT_MAX(0,9536,9600) CUTLASS_FP8_LAYOUT_MAX1_##EXP() \
     CUTLASS_FP8_LAYOUT_STAGE(0,0) CUTLASS_FP8_LAYOUT_STAGE(1,512) CUTLASS_FP8_LAYOUT_STAGE(2,1024) CUTLASS_FP8_LAYOUT_STAGE(3,1536) \
-    CUTLASS_FP8_LAYOUT_STAGE(4,2048) CUTLASS_FP8_LAYOUT_STAGE(5,2560) CUTLASS_FP8_LAYOUT_STAGE(6,3072) CUTLASS_FP8_LAYOUT_STAGE(7,3584) \
-    CUTLASS_FP8_LAYOUT_ALIAS("PLK_Q ","UQ","8 ",%0,0) CUTLASS_FP8_LAYOUT_ALIAS("PLK_UD","UD","16",%0,0) \
-    CUTLASS_FP8_LAYOUT_ALIAS("PLK_Y ","D ","1 ",%0,24) CUTLASS_FP8_LAYOUT_ALIAS("PLV_H ","D ","1 ",%1,12) \
-    CUTLASS_FP8_LAYOUT_ALIAS("PLV_Y ","D ","1 ",%1,24) \
-    CUTLASS_FP8_LAYOUT_ALIAS("PFK_Y ","D ","1 ",%2,24) CUTLASS_FP8_LAYOUT_ALIAS("PFV_Y ","D ","1 ",%3,24)
+    CUTLASS_FP8_LAYOUT_STAGE(4,2048) CUTLASS_FP8_LAYOUT_STAGE(5,2560) CUTLASS_FP8_LAYOUT_STAGE(6,3072) CUTLASS_FP8_LAYOUT_STAGE(7,3584)
 
 // Rowmax uses two SIMD32 chains. The hot loop already has the low half in VT0;
 // the masked tail must reduce all 64 score registers after masking.
@@ -295,7 +304,7 @@ namespace MHA_NAMESPACE::device {
   "lsc_load.slm (M1_NM, 16) P0_C0:d32x8 flat[V_LA+0]:a32\n" \
   "lsc_load.slm (M1_NM, 16) P0_C1:d32x8 flat[V_LA+512]:a32\n"
 #define CUTLASS_FP8_SM_VLOAD(d,x,y) \
-  "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) " #d ":d8.4x16x32nt flat[%1+(" #x "," #y ")]\n"
+  "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) " #d ":d8.4x16x32nt flat[PLV_UD+(" #x "," #y ")]\n"
 
 // FastExp issues four MADs together, then saturates and packs two pairs of results.
 #define CUTLASS_FP8_SM_FAST_BIAS(q) \
@@ -327,9 +336,9 @@ namespace MHA_NAMESPACE::device {
   CUTLASS_FP8_SM_STORE_1H CUTLASS_FP8_SM_ROWSUM(1) CUTLASS_FP8_SM_FENCE CUTLASS_FP8_SM_VLOAD(VS2,64,32)
 
 // Native EMVEC64. Low/high exp operate on opposite SIMD16 halves of one SIMD32 MAD.
-#define CUTLASS_FP8_SM_NATIVE_BIAS(q) \
-  "add (M1_NM, 16) V_BV(0,0)<1> (-)V_M" #q "(0,0)<1;1,0> 0x40A00000:f\n" \
-  "add (M1_NM, 16) V_BV(1,0)<1> (-)V_M" #q "(0,0)<1;1,0> 0x40A00000:f\n" CUTLASS_FP8_SM_FENCE
+#define CUTLASS_FP8_SM_NATIVE_BIAS(q,bias) \
+  "add (M1_NM, 16) V_BV(0,0)<1> (-)V_M" #q "(0,0)<1;1,0> " bias "\n" \
+  "add (M1_NM, 16) V_BV(1,0)<1> (-)V_M" #q "(0,0)<1;1,0> " bias "\n" CUTLASS_FP8_SM_FENCE
 #define CUTLASS_FP8_SM_NMAD(q,a,s,h,p,lo,hi) CUTLASS_FP8_SM_MAD(q,a,s,1) CUTLASS_FP8_SM_FENCE
 #define CUTLASS_FP8_SM_EXP(a,i) "exp (M1_NM, 16) " a "(" #i ",0)<1> " a "(" #i ",0)<1;1,0>\n"
 #define CUTLASS_FP8_SM_EXP_LO(q,a,s,h,p,lo,hi) CUTLASS_FP8_SM_EXP(a,0) CUTLASS_FP8_SM_FENCE
@@ -373,24 +382,40 @@ namespace MHA_NAMESPACE::device {
   CUTLASS_FP8_SM_PIPE(CUTLASS_FP8_SM_G4(q), CUTLASS_FP8_SM_G5(q), "", "") \
   CUTLASS_FP8_SM_PIPE(CUTLASS_FP8_SM_G5(q), CUTLASS_FP8_SM_G6(q), "", load_v) \
   CUTLASS_FP8_SM_PIPE(CUTLASS_FP8_SM_G6(q), CUTLASS_FP8_SM_G7(q), "", "")
-#define CUTLASS_FP8_SM_SCHEDULE_NATIVE(lbl) \
-  CUTLASS_FP8_SM_ROWMAX_FULL(1) CUTLASS_FP8_SM_LAZY(1,lbl,NATIVE) \
-  CUTLASS_FP8_SM_NATIVE_BIAS(0) CUTLASS_FP8_SM_PRIME(CUTLASS_FP8_SM_G0(0)) \
+#define CUTLASS_FP8_SM_NATIVE_CONVERT(bias) \
+  CUTLASS_FP8_SM_NATIVE_BIAS(0,bias) \
+  CUTLASS_FP8_SM_PRIME(CUTLASS_FP8_SM_G0(0)) \
   CUTLASS_FP8_SM_EMVEC_ROW(0, "", CUTLASS_FP8_SM_STORE_0L CUTLASS_FP8_SM_VLOAD(RBUF,0,32) CUTLASS_FP8_SM_FENCE, "") \
-  CUTLASS_FP8_SM_NATIVE_BIAS(1) \
+  CUTLASS_FP8_SM_NATIVE_BIAS(1,bias) \
   CUTLASS_FP8_SM_PIPE(CUTLASS_FP8_SM_G7(0), CUTLASS_FP8_SM_G0(1), "", \
               CUTLASS_FP8_SM_STORE_0H CUTLASS_FP8_SM_ROWSUM(0) CUTLASS_FP8_SM_VLOAD(VS0,0,0) CUTLASS_FP8_SM_FENCE) \
   CUTLASS_FP8_SM_EMVEC_ROW(1, CUTLASS_FP8_SM_LOAD_P0 CUTLASS_FP8_SM_FENCE, CUTLASS_FP8_SM_STORE_1L CUTLASS_FP8_SM_FENCE, \
                    CUTLASS_FP8_SM_VLOAD(VS1,64,0) CUTLASS_FP8_SM_FENCE) \
   CUTLASS_FP8_SM_DRAIN(CUTLASS_FP8_SM_G7(1)) \
   CUTLASS_FP8_SM_STORE_1H CUTLASS_FP8_SM_ROWSUM(1) CUTLASS_FP8_SM_VLOAD(VS2,64,32)
+#define CUTLASS_FP8_SM_SCHEDULE_NATIVE(lbl) \
+  CUTLASS_FP8_SM_ROWMAX_FULL(1) CUTLASS_FP8_SM_LAZY(1,lbl,NATIVE) CUTLASS_FP8_SM_NATIVE_CONVERT("0x40A00000:f")
+
+#define CUTLASS_FP8_SM_TAIL_NATIVE(lbl) CUTLASS_FP8_SM_SCHEDULE_NATIVE(lbl)
+#define CUTLASS_FP8_SM_TAIL_FAST(lbl) \
+  "cmp.gt (M1_NM, 1) P_LP HOT_D(0,3)<0;1,0> 0:d\n" \
+  "(P_LP) jmp (M1_NM, 1) L_FAST_TAIL" lbl "\n" \
+  CUTLASS_FP8_SM_ROWMAX_FULL(1) \
+  "mul (M1_NM, 16) V_M1(0,0)<1> VT1(0,0)<1;1,0> HOT_F(0,1)<0;1,0>\n" \
+  "add (M1_NM, 16) V_M1(0,0)<1> V_M1(0,0)<1;1,0> " CUTLASS_FP8_INIT_TAIL_FAST "\n" \
+  "cmp.eq (M1_NM, 16) P_ZERO V_M1(0,0)<1;1,0> 0xFF800000:f\n" \
+  "(P_ZERO) mov (M1_NM, 16) V_M1(0,0)<1> 0x00000000:f\n" \
+  CUTLASS_FP8_SM_NATIVE_CONVERT("0x40C80000:f") \
+  "jmp (M1_NM, 1) L_TAIL_PV" lbl "\n" \
+  "L_FAST_TAIL" lbl ":\n" CUTLASS_FP8_SM_SCHEDULE_FAST(lbl) \
+  "L_TAIL_PV" lbl ":\n"
 
 // EXP is FAST or NATIVE; LBL is the kernel's string-literal label suffix.
 // Both packets end at the VS2 load, leaving subsequent prefetches/fences to the caller.
 #define CUTLASS_FP8_SOFTMAX_HOT(EXP,LBL) \
   CUTLASS_FP8_SM_ROWMAX_HOT() CUTLASS_FP8_SM_LAZY(0,LBL,EXP) CUTLASS_FP8_SM_SCHEDULE_##EXP(LBL)
 #define CUTLASS_FP8_SOFTMAX_TAIL(EXP,LBL) \
-  CUTLASS_FP8_SM_ROWMAX_FULL(0) CUTLASS_FP8_SM_LAZY(0,"T" LBL,EXP) CUTLASS_FP8_SM_SCHEDULE_##EXP("T" LBL)
+  CUTLASS_FP8_SM_ROWMAX_FULL(0) CUTLASS_FP8_SM_LAZY(0,"T" LBL,EXP) CUTLASS_FP8_SM_TAIL_##EXP("T" LBL)
 
 // One O half holds 16 query rows x eight 16-float GRFs per row. The same map serves both
 // traversals: rescale a whole row, or pack one column-pair across eight rows for a 2D store.
@@ -422,14 +447,19 @@ namespace MHA_NAMESPACE::device {
     CUTLASS_FP8_OUT_RS_MUL(H,L,E) CUTLASS_FP8_OUT_RS_MUL(H,L,F) CUTLASS_FP8_OUT_RS_MUL(H,L,G) CUTLASS_FP8_OUT_RS_MUL(H,L,J)
 // The first reference needs headroom but no scaling of the zero accumulators.
 // Later drops require DEN below the prefix threshold and amplify DEN and O by at most 2^32.
+// Empty rows (R_DEN <= 0) adopt finite logits directly without sentinel clamping and map
+// fully-masked (-inf) rows to a finite 0 reference so (-inf) - V_M never yields NaN.
 #define CUTLASS_FP8_OUT_RS_HALF(H,SUFFIX,LBL,EXP,HEADROOM) \
     "L_RS" #H "_E" SUFFIX LBL ":\n" \
   "cmp.eq (M1_NM, 1) P_LP HOT_F(0,14)<0;1,0> " CUTLASS_FP8_STEP_##EXP "\n" \
   "(P_LP) jmp (M1_NM, 1) L_RS" #H "_I" SUFFIX LBL "\n" \
+    "cmp.le (M1_NM, 16) P_ZERO R_DEN" #H "(0,0)<1;1,0> 0x00000000:f\n" \
     "add (M1_NM, 16) V_MN" #H "(0,0)<1> V_M" #H "(0,0)<1;1,0> 0xC2000000:f\n" \
     "max (M1_NM, 16) V_MN" #H "(0,0)<1> V_MN" #H "(0,0)<1;1,0> RM_SC" #H "(0,0)<1;1,0>\n" \
+    "(P_ZERO) mov (M1_NM, 16) V_MN" #H "(0,0)<1> RM_SC" #H "(0,0)<1;1,0>\n" \
     "(P_RS) sel (M1_NM, 16) VT0(0,0)<1> V_MN" #H "(0,0)<1;1,0> V_M" #H "(0,0)<1;1,0>\n" \
-  "cmp.lt (M1_NM, 16) P_ZERO V_M" #H "(0,0)<1;1,0> 0xE0A8652B:f\n" \
+    "cmp.eq (M1_NM, 16) P_RS VT0(0,0)<1;1,0> 0xFF800000:f\n" \
+    "(P_RS) mov (M1_NM, 16) VT0(0,0)<1> 0x00000000:f\n" \
     "add (M1_NM, 16) VT1(0,0)<1> V_M" #H "(0,0)<1;1,0> (-)VT0(0,0)<1;1,0>\n" \
     "exp (M1_NM, 16) VT1(0,0)<1> VT1(0,0)<1;1,0>\n" \
     "(P_ZERO) mov (M1_NM, 16) VT1(0,0)<1> 0x00000000:f\n" \
@@ -438,11 +468,12 @@ namespace MHA_NAMESPACE::device {
     CUTLASS_FP8_OUT_ROWS_0(CUTLASS_FP8_OUT_RS_ROW,H,0) CUTLASS_FP8_OUT_ROWS_8(CUTLASS_FP8_OUT_RS_ROW,H,0) \
   "jmp (M1_NM, 1) L_RS" #H "_R" SUFFIX LBL "\n" \
   "L_RS" #H "_I" SUFFIX LBL ":\n" \
-  "add (M1_NM, 16) RM_SC" #H "(0,0)<1> RM_SC" #H "(0,0)<1;1,0> " HEADROOM "\n" \
-  "max (M1_NM, 16) V_M" #H "(0,0)<1> RM_SC" #H "(0,0)<1;1,0> 0xF149F2CA:f\n" \
+  "add (M1_NM, 16) V_M" #H "(0,0)<1> RM_SC" #H "(0,0)<1;1,0> " HEADROOM "\n" \
+  "cmp.eq (M1_NM, 16) P_ZERO RM_SC" #H "(0,0)<1;1,0> 0xFF800000:f\n" \
+  "(P_ZERO) mov (M1_NM, 16) V_M" #H "(0,0)<1> 0x00000000:f\n" \
     "jmp (M1_NM, 1) L_RS" #H "_R" SUFFIX LBL "\n"
 #define CUTLASS_FP8_OUT_RS_BOTH(S,LBL,EXP,HEADROOM) \
-    CUTLASS_FP8_OUT_RS_HALF(0,S,LBL,EXP,HEADROOM) CUTLASS_FP8_OUT_RS_HALF(1,S,LBL,EXP,HEADROOM)
+  CUTLASS_FP8_OUT_RS_HALF(0,S,LBL,EXP,HEADROOM) CUTLASS_FP8_OUT_RS_HALF(1,S,LBL,EXP,HEADROOM)
 
 // Two FP32 GRFs become one BF16 GRF. Both halves reuse half 0's max temporaries here.
 #define CUTLASS_FP8_OUT_PACK(H,S,R,L,LO,HI) \
@@ -456,7 +487,7 @@ namespace MHA_NAMESPACE::device {
 #define CUTLASS_FP8_OUT_PAIR_48(H,S,R,L,A,B,C,D,E,F,G,J) CUTLASS_FP8_OUT_PACK(H,S,R,L,G,J)
 #define CUTLASS_FP8_OUT_TILE(H,S,X,Y) \
     CUTLASS_FP8_OUT_ROWS_##Y(CUTLASS_FP8_OUT_PAIR_##X,H,S) \
-    "lsc_store_block2d.ugm.uc.wb.uc (M1, 1) flat[%0+(" #X "," #Y ")] STG_UD" #S ":d32.16x8nn\n"
+    "lsc_store_block2d.ugm.uc.wb.uc (M1, 1) flat[PLK_UD+(" #X "," #Y ")] STG_UD" #S ":d32.16x8nn\n"
 // Multiply each row by descale_v / DEN; use a zero factor for an empty row.
 #define CUTLASS_FP8_OUT_NORM_HALF(H) \
     "inv (M1_NM, 16) VT0(0,0)<1> R_DEN" #H "(0,0)<1;1,0>\n" \
@@ -492,6 +523,7 @@ namespace MHA_NAMESPACE::device {
     CUTLASS_FP8_APPLY8(CUTLASS_FP8_CLEAR_PAIR, M,  96,  98, 100, 102, 104, 106, 108, 110) \
     CUTLASS_FP8_APPLY8(CUTLASS_FP8_CLEAR_PAIR, M, 112, 114, 116, 118, 120, 122, 124, 126)
 #define CUTLASS_FP8_PROLOGUE() \
+    MHA_XE35_COPY_INPUTS() \
     "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) Q0H0:d32.16x16tn flat[%4+(0,0)]\n" \
     "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) Q0H1:d32.16x16tn flat[%4+(16,0)]\n" \
     "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) Q1H0:d32.16x16tn flat[%4+(0,16)]\n" \
@@ -499,8 +531,8 @@ namespace MHA_NAMESPACE::device {
     "mov (M1_NM, 16) R_ONES(0,0)<1> 0x38383838:ud\n" \
     "mov (M1_NM, 16) R_DEN0(0,0)<1> 0x00000000:f\n" \
     "mov (M1_NM, 16) R_DEN1(0,0)<1> 0x00000000:f\n" \
-    "mov (M1_NM, 16) V_M0(0,0)<1> 0xF149F2CA:f\n" \
-    "mov (M1_NM, 16) V_M1(0,0)<1> 0xF149F2CA:f\n" \
+    "mov (M1_NM, 16) V_M0(0,0)<1> 0x7F800000:f\n" \
+    "mov (M1_NM, 16) V_M1(0,0)<1> 0x7F800000:f\n" \
     CUTLASS_FP8_CLEAR_OUTPUT(0) CUTLASS_FP8_CLEAR_OUTPUT(1) \
     "mul (M1_NM, 1) HOT_F(0,12)<1> HOT_F(0,1)<0;1,0> 0x41000000:f\n"
 
@@ -535,13 +567,13 @@ namespace MHA_NAMESPACE::device {
     "mov (M1_NM, 1) PFV_Y(0,0)<1> VT0_D(0,0)<0;1,0>\n"
 #define CUTLASS_FP8_ADVANCE_Y(Y) "add (M1_NM, 1) " #Y "(0,0)<1> " #Y "(0,0)<0;1,0> 64:d\n"
 #define CUTLASS_FP8_PREFETCH_KV_1(DESC) \
-    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[%2+(0,0)]\n" \
-    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[%3+(0,0)]\n"
+    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[PFK_UD+(0,0)]\n" \
+    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[PFV_UD+(0,0)]\n"
 #define CUTLASS_FP8_PREFETCH_KV_2(DESC) \
-    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[%2+(0,0)]\n" \
-    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[%2+(64,0)]\n" \
-    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[%3+(0,0)]\n" \
-    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[%3+(64,0)]\n"
+    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[PFK_UD+(0,0)]\n" \
+    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[PFK_UD+(64,0)]\n" \
+    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[PFV_UD+(0,0)]\n" \
+    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %%null:" DESC " flat[PFV_UD+(64,0)]\n"
 #define CUTLASS_FP8_PREFETCH_CONTIG(DESC, PF_N) CUTLASS_FP8_PREFETCH_KV_##PF_N(DESC) CUTLASS_FP8_ADVANCE_Y(PFK_Y) CUTLASS_FP8_ADVANCE_Y(PFV_Y)
 #define CUTLASS_FP8_PREFETCH_PRIME_CONTIG(DESC, PF_N, LBL, TILE) CUTLASS_FP8_PREFETCH_CONTIG(DESC, PF_N)
 #define CUTLASS_FP8_PREFETCH_PRIME_PAGED(DESC, PF_N, LBL, TILE) \
@@ -585,19 +617,19 @@ namespace MHA_NAMESPACE::device {
     CUTLASS_FP8_QK_HALF(S0_##N, Q0S##Q0, Q0S##Q1, BUF, FIRST) \
     CUTLASS_FP8_QK_HALF(S1_##N, Q1S##Q0, Q1S##Q1, BUF, FIRST)
 #define CUTLASS_FP8_LOAD_K(PRED) \
-    PRED "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) RBUF:d8.2x32x32nn flat[%0+(0,0)]\n" \
-    PRED "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VS0:d8.2x32x32nn  flat[%0+(64,0)]\n" \
+    PRED "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) RBUF:d8.2x32x32nn flat[PLK_UD+(0,0)]\n" \
+    PRED "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) VS0:d8.2x32x32nn  flat[PLK_UD+(64,0)]\n" \
     "fence_sw\n"
 #define CUTLASS_FP8_QK_GEMM(EARLY_ROWMAX) \
     CUTLASS_FP8_QK_STRIPES(0, 0, 1, RBUF, CUTLASS_FP8_QK_NULL) \
     "fence_sw\n" \
-    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) RBUF:d8.2x32x32nn flat[%0+(0,32)]\n" \
+    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) RBUF:d8.2x32x32nn flat[PLK_UD+(0,32)]\n" \
     "fence_sw\n" \
     CUTLASS_FP8_QK_STRIPES(0, 2, 3, VS0, CUTLASS_FP8_QK_ACC) \
     "fence_sw\n" CUTLASS_FP8_ADVANCE_Y(PLK_Y) "fence_sw\n" \
     CUTLASS_FP8_QK_STRIPES(1, 0, 1, RBUF, CUTLASS_FP8_QK_NULL) \
     "fence_sw\n" \
-    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) RBUF:d8.2x32x32nn flat[%0+(64,-32)]\n" \
+    "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) RBUF:d8.2x32x32nn flat[PLK_UD+(64,-32)]\n" \
     "fence_sw\n" \
     EARLY_ROWMAX \
     CUTLASS_FP8_QK_STRIPES(1, 2, 3, RBUF, CUTLASS_FP8_QK_ACC)
@@ -692,8 +724,8 @@ namespace MHA_NAMESPACE::device {
     "jmp (M1_NM, 1) L_EPILOG" LBL "\n" \
     CUTLASS_FP8_OUT_RS_BOTH("T", LBL, EXP, CUTLASS_FP8_INIT_TAIL_##EXP)
 
-#define CUTLASS_FMHA_XE35_FP8_MONO_VISA(KV, EXP, DESC, PF_N, LBL) \
-    "{\n" CUTLASS_FP8_DECLARE(KV, EXP) CUTLASS_FP8_PROLOGUE() \
+#define CUTLASS_FMHA_XE35_FP8_MONO_VISA(KV, EXP, DESC, PF_N, LBL, SPLIT) \
+    "{\n" CUTLASS_FP8_DECLARE(KV, EXP, SPLIT) CUTLASS_FP8_PROLOGUE() \
     CUTLASS_FP8_PREFETCH_PRIME_##KV(DESC, PF_N, LBL, 0) CUTLASS_FP8_PREFETCH_PRIME_##KV(DESC, PF_N, LBL, 1) \
     CUTLASS_FP8_PREFETCH_PRIME_##KV(DESC, PF_N, LBL, 2) CUTLASS_FP8_PREFETCH_PRIME_##KV(DESC, PF_N, LBL, 3) \
     CUTLASS_FP8_HOT_LOOP(KV, EXP, DESC, PF_N, LBL) \
@@ -703,10 +735,9 @@ namespace MHA_NAMESPACE::device {
 namespace detail {
 
 // Executes one 32Q x 128D subgroup tile of the Xe35 FP8 E4M3 monolithic vISA prefill body.
-// Operands %0..%7 are marked read-write (+rw) because the vISA mutates payload coordinates
-// and HOT scratch lanes; this keeps loop-carried callers (e.g. persistent PD-mixed kernels)
-// free from LICM reuse of mutated registers across tiles.
-template <int NumSGs, bool PagedKV, bool FastExp>
+// SplitRegs = false (standalone) uses a single 487-GRF BIG arena (0-BC, 0-spill);
+// SplitRegs = true (PD-mixed) uses GRFx2-aligned split blocks to avoid spilling around Decode.
+template <int NumSGs, bool PagedKV, bool FastExp, bool SplitRegs = false>
 inline __attribute__((always_inline)) void xe35_fp8_mono_run_tile(
     Xe35Fp8MonoParams const& p,
     Xe35MonoSubgroupWork const& w,
@@ -756,20 +787,27 @@ inline __attribute__((always_inline)) void xe35_fp8_mono_run_tile(
   // All SG counts use the same operand ABI; only paged KV binds %8 (the page table).
 #define CUTLASS_FP8_PT_ARG_CONTIG
 #define CUTLASS_FP8_PT_ARG_PAGED , "rw"(pt_in)
-#define CUTLASS_FP8_ASM(KV, EXP, DESC, LBL) \
-  asm volatile(CUTLASS_FMHA_XE35_FP8_MONO_VISA(KV, EXP, DESC, 1, LBL) \
+#define CUTLASS_FP8_ASM(KV, EXP, DESC, LBL, SPLIT) \
+  asm volatile(CUTLASS_FMHA_XE35_FP8_MONO_VISA(KV, EXP, DESC, 1, LBL, SPLIT) \
       :: "rw.u"(pl_k.payload), "rw.u"(pl_v.payload), "rw.u"(pl_pfk.payload), "rw.u"(pl_pfv.payload), \
          "rw.u"(pl_q.payload), "rw"(sa_pair), "rw"(la), "rw"(hot_in) CUTLASS_FP8_PT_ARG_##KV \
       : "memory")
-#define CUTLASS_FP8_SG_ALL(COND, KV, EXP, TAG) \
-  if constexpr (NumSGs == 4 && COND) { CUTLASS_FP8_ASM(KV, EXP, "d8.64x32nn", "_m4_" TAG); } \
-  else if constexpr (NumSGs == 8 && COND) { CUTLASS_FP8_ASM(KV, EXP, "d8.64x16nn", "_m8_" TAG); } \
-  else if constexpr (NumSGs == 16 && COND) { CUTLASS_FP8_ASM(KV, EXP, "d8.64x8nn", "_m16_" TAG); } \
-  else if constexpr (NumSGs == 32 && COND) { CUTLASS_FP8_ASM(KV, EXP, "d8.64x4nn", "_m32_" TAG); }
-  CUTLASS_FP8_SG_ALL(!PagedKV &&  FastExp, CONTIG, FAST,   "c_f")
-  else CUTLASS_FP8_SG_ALL(PagedKV &&  FastExp, PAGED, FAST,   "p_f")
-  else CUTLASS_FP8_SG_ALL(!PagedKV && !FastExp, CONTIG, NATIVE, "c_e")
-  else CUTLASS_FP8_SG_ALL(PagedKV && !FastExp, PAGED, NATIVE, "p_e")
+#define CUTLASS_FP8_SG_ALL(COND, KV, EXP, TAG, SPLIT) \
+  if constexpr (NumSGs == 4 && COND) { CUTLASS_FP8_ASM(KV, EXP, "d8.64x32nn", "_m4_" TAG, SPLIT); } \
+  else if constexpr (NumSGs == 8 && COND) { CUTLASS_FP8_ASM(KV, EXP, "d8.64x16nn", "_m8_" TAG, SPLIT); } \
+  else if constexpr (NumSGs == 16 && COND) { CUTLASS_FP8_ASM(KV, EXP, "d8.64x8nn", "_m16_" TAG, SPLIT); } \
+  else if constexpr (NumSGs == 32 && COND) { CUTLASS_FP8_ASM(KV, EXP, "d8.64x4nn", "_m32_" TAG, SPLIT); }
+  if constexpr (SplitRegs) {
+    CUTLASS_FP8_SG_ALL(!PagedKV &&  FastExp, CONTIG, FAST,   "c_f", 1)
+    else CUTLASS_FP8_SG_ALL(PagedKV &&  FastExp, PAGED, FAST,   "p_f", 1)
+    else CUTLASS_FP8_SG_ALL(!PagedKV && !FastExp, CONTIG, NATIVE, "c_e", 1)
+    else CUTLASS_FP8_SG_ALL(PagedKV && !FastExp, PAGED, NATIVE, "p_e", 1)
+  } else {
+    CUTLASS_FP8_SG_ALL(!PagedKV &&  FastExp, CONTIG, FAST,   "c_f", 0)
+    else CUTLASS_FP8_SG_ALL(PagedKV &&  FastExp, PAGED, FAST,   "p_f", 0)
+    else CUTLASS_FP8_SG_ALL(!PagedKV && !FastExp, CONTIG, NATIVE, "c_e", 0)
+    else CUTLASS_FP8_SG_ALL(PagedKV && !FastExp, PAGED, NATIVE, "p_e", 0)
+  }
 #undef CUTLASS_FP8_SG_ALL
 #undef CUTLASS_FP8_ASM
 #undef CUTLASS_FP8_PT_ARG_PAGED
@@ -867,6 +905,9 @@ struct Xe35Fp8MonoKernel {
 #undef CUTLASS_FP8_OUT_ROWS_8
 #undef CUTLASS_FP8_OUT_ROWS_0
 #undef CUTLASS_FP8_SOFTMAX_TAIL
+#undef CUTLASS_FP8_SM_TAIL_FAST
+#undef CUTLASS_FP8_SM_TAIL_NATIVE
+#undef CUTLASS_FP8_SM_NATIVE_CONVERT
 #undef CUTLASS_FP8_SOFTMAX_HOT
 #undef CUTLASS_FP8_SM_SCHEDULE_NATIVE
 #undef CUTLASS_FP8_SM_EMVEC_ROW
@@ -936,6 +977,8 @@ struct Xe35Fp8MonoKernel {
 #undef CUTLASS_FP8_DECLARE
 #undef CUTLASS_FP8_LAYOUT_OQS
 #undef CUTLASS_FP8_LAYOUT_STATE
+#undef CUTLASS_FP8_LAYOUT_ARENA_1
+#undef CUTLASS_FP8_LAYOUT_ARENA_0
 #undef CUTLASS_FP8_LAYOUT_MAX1_NATIVE
 #undef CUTLASS_FP8_LAYOUT_MAX1_FAST
 #undef CUTLASS_FP8_LAYOUT_MAX
@@ -1000,16 +1043,36 @@ inline int xe35_patch_zebin_acc_atomic(std::vector<uint8_t>& bin, char const* ke
   int patched_pairs = 0;
   xe35_for_each_kernel_text_section(bin, kernel_name, 192, [&](uint8_t* p, size_t nbytes) {
     auto const offs = xe35_collect_isa_offsets(p, nbytes);
-    std::array<size_t, 32> groups{};
+    struct AccAtomicGroup {
+      size_t mad_start = 0;
+      size_t mov_start = 0;
+    };
+    std::array<AccAtomicGroup, 32> groups{};
     size_t count = 0;
     for (size_t pos = 4; pos + 7 < offs.size(); ++pos) {
       uint64_t lo = 0, hi = 0;
-      if (!xe35_read_inst16(p, nbytes, offs[pos - 4], lo, hi) ||
-          xe35_opcode(lo) != kXe35OpMad || xe35_exec_size(lo) != kXe35ExecSize32) continue;
+      if (!xe35_read_inst16(p, nbytes, offs[pos], lo, hi) || !decode_xe35_mov_sat_ub4(lo, hi).ok) {
+        continue;
+      }
+      // IGC may insert sync.nop (opcode 0x01, fc 0) for scoreboard waits between mad[3] and mov[0].
+      size_t mad_end = pos;
+      while (mad_end > 4) {
+        uint64_t slo = 0, shi = 0;
+        if (!xe35_read_inst16(p, nbytes, offs[mad_end - 1], slo, shi) ||
+            xe35_opcode(slo) != 0x01u || ((slo >> 24) & 0xFu) != 0u) {
+          break;
+        }
+        --mad_end;
+      }
+      size_t const mad_start = mad_end - 4;
+      if (!xe35_read_inst16(p, nbytes, offs[mad_start], lo, hi) ||
+          xe35_opcode(lo) != kXe35OpMad || xe35_exec_size(lo) != kXe35ExecSize32) {
+        continue;
+      }
       if (count == groups.size()) return;
       uint32_t mad_dst[4] = {};
       for (size_t slot = 0; slot < 4; ++slot) {
-        if (!xe35_read_inst16(p, nbytes, offs[pos - 4 + slot], lo, hi) || !xe35_is_emvec_mad(lo, hi)) return;
+        if (!xe35_read_inst16(p, nbytes, offs[mad_start + slot], lo, hi) || !xe35_is_emvec_mad(lo, hi)) return;
         mad_dst[slot] = xe35_dst_reg(lo, hi);
         for (size_t prev = 0; prev < slot; ++prev) {
           if (mad_dst[slot] <= mad_dst[prev] + 1 && mad_dst[prev] <= mad_dst[slot] + 1) return;
@@ -1023,23 +1086,26 @@ inline int xe35_patch_zebin_acc_atomic(std::vector<uint8_t>& bin, char const* ke
         if (!mov.ok || mov.dst_reg != first_dst + part / 4 || mov.dst_sub != (part & 3) ||
             mov.src0_reg != mad_dst[part / 2] + (part & 1)) return;
       }
-      groups[count++] = pos;
-      pos += 11;
+      groups[count++] = {mad_start, pos};
+      pos += 7;
     }
     if (count != groups.size()) return;
     for (size_t group = 0; group < groups.size(); ++group) {
-      size_t const pos = groups[group];
+      auto const g = groups[group];
       for (uint32_t slot = 0; slot < 4; ++slot) {
-        xe35_retarget_mad_dst_acc_at(p, offs[pos - 4 + slot], 2 * slot);
+        xe35_retarget_mad_dst_acc_at(p, offs[g.mad_start + slot], 2 * slot);
       }
       for (uint32_t part = 0; part < 8; ++part) {
-        xe35_retarget_mov_src0_acc_at(p, offs[pos + part], part);
-        uint32_t const sw = part == 0 ? xe35_swsb_float(4) : xe35_swsb_none();
-        xe35_set_swsb_at(p + offs[pos + part], sw, (part & 3) < 3);
+        xe35_retarget_mov_src0_acc_at(p, offs[g.mov_start + part], part);
+        uint32_t const orig_sw = xe35_get_swsb(p + offs[g.mov_start + part]);
+        uint32_t const sw = xe35_is_swsb_regdist_only(orig_sw)
+            ? (part == 0 ? xe35_swsb_float(4) : xe35_swsb_none())
+            : orig_sw;
+        xe35_set_swsb_at(p + offs[g.mov_start + part], sw, (part & 3) < 3);
       }
-      if (group + 1 < groups.size() && groups[group + 1] == pos + 12) {
+      if (group + 1 < groups.size() && groups[group + 1].mad_start == g.mov_start + 8) {
         for (uint32_t slot = 0; slot < 4; ++slot) {
-          auto* next = p + offs[pos + 8 + slot];
+          auto* next = p + offs[g.mov_start + 8 + slot];
           if (xe35_is_swsb_regdist_only(xe35_get_swsb(next))) {
             xe35_set_swsb_at(next, xe35_swsb_int(7 - 2 * slot), false);
           }

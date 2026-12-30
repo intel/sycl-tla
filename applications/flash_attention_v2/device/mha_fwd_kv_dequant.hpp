@@ -32,6 +32,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <utility>
 
@@ -142,8 +143,14 @@ private:
     params_.out_v = ws.v.get();
     params_.out_pages = ws.pages.get();
     params_.pages_before = ws.pages_before.get();
-    params_.stride_k = args.stride_k;
-    params_.stride_v = args.stride_v;
+    auto to_stride32 = [&](FmhaFwdStride const& s) {
+      constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+      return kernel::FmhaKvDequantParams::Stride32{
+          int(s.seq), int(s.head),
+          (args.batch <= 1 && s.batch > kMaxInt) ? 0 : int(s.batch)};
+    };
+    params_.stride_k = to_stride32(args.stride_k);
+    params_.stride_v = to_stride32(args.stride_v);
     params_.cu_seqlens_kv = args.cu_seqlens_kv;
     params_.cu_seqlens_kv_cache = args.cu_seqlens_kv_cache;
     params_.batch = args.batch;
@@ -168,7 +175,7 @@ public:
     auto converted = args_;
     auto const& ws = workspace_;
     bool const paged = args_.page_table != nullptr;
-    int const sequence_rows = params_.rows / args_.batch;
+    int64_t const sequence_rows = params_.rows / args_.batch;
     converted.k = ws.k.get();
     converted.v = ws.v.get();
     converted.stride_k = {args_.head_size_qk, (paged ? params_.rows : sequence_rows) * args_.head_size_qk,

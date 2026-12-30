@@ -43,11 +43,16 @@ namespace MHA_NAMESPACE::kernel {
 
 #if INTEL_TARGET_XE35
 struct FmhaKvDequantParams {
+  struct Stride32 {
+    int seq = 0;
+    int head = 0;
+    int batch = 0;
+  };
   uint8_t const* k;
   uint8_t const* v;
   uint16_t* out_k;
   uint16_t* out_v;
-  device::FmhaFwdStride stride_k, stride_v;
+  Stride32 stride_k, stride_v;
   int const* pages;
   int* out_pages;
   uint8_t const* scale_k;

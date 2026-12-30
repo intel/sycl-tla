@@ -34,7 +34,7 @@
            host-reference accuracy across Mono and CuTe prefill backends, FP8 d=128 and BF16
            d=128/d=256, GQA=8 and GQA=16 decode, HND and NHD layouts, multi-batch per-batch paged
            KV, batch==1 varlen prefill (actual_seq < max_seq), static and work-stealing schedules,
-           per-tensor descales, repeated calls with self-resetting counters, and argument validation.
+           per-tensor descales, repeated launches with pointer rebinding, and argument validation.
 */
 
 #include <algorithm>
@@ -224,6 +224,10 @@ void run_pd_mixed_suite(
   // Prefill host tensors
   int const p_pages = (p_seq + page_size - 1) / page_size;
   int const p_kv_rows = use_page_table ? (p_pages * page_size) : p_seq;
+  constexpr float kTinyValue = 0x1p-110f;
+  bool const check_tiny_pv = check_split_kv && IsNhd && p_causal && use_page_table &&
+                             hq / hkv >= 3 && p_seq >= 512 && p_seq % 64 == 0;
+  size_t const tiny_row = (size_t(p_seq - 1) * hq + 2) * HeadDim;
   auto pq = make_host_tensor<ElementQKV>(rng, size_t(p_batch) * hq * p_seq * HeadDim);
   auto pk = make_host_tensor<ElementQKV>(rng, size_t(p_batch) * hkv * p_kv_rows * HeadDim);
   auto pv = make_host_tensor<ElementQKV>(rng, size_t(p_batch) * hkv * p_kv_rows * HeadDim);
@@ -234,6 +238,33 @@ void run_pd_mixed_suite(
       for (int p = 0; p < p_pages; ++p) p_pt[b * p_pages + p] = p;
       std::shuffle(p_pt.begin() + b * p_pages, p_pt.begin() + (b + 1) * p_pages, rng);
       poison_v_tail(pv.data, p_pt, b, p_pages, p_seq);
+      // Inject extreme positive/negative causal scores to exercise Loop 1 overflow and underflow
+      // fallback restarts into exact Loop 2 in the BF16 d=256 split-KV Mono prefill path.
+      if (check_split_kv && IsNhd && p_causal && hq >= 2 * hkv && p_seq >= 64 && p_seq % 32 == 0) {
+        for (int row : {p_seq - 2, p_seq - 1}) {
+          auto query = pq.data.begin() + (size_t(b) * p_seq + row) * hq * HeadDim;
+          std::fill_n(query, HeadDim, ElementQKV(0.0f));
+          *query = ElementQKV(std::sqrt(float(HeadDim)));
+        }
+        size_t const page = size_t(b) * p_pages + p_pt[(b + 1) * p_pages - 1];
+        size_t const last_key = (page * page_size + (p_seq - 1) % page_size) * hkv * HeadDim;
+        pk.data[last_key] = ElementQKV(192.0f);
+        pv.data[last_key] = ElementQKV(1.0f);
+        auto negative_query = pq.data.begin() + ((size_t(b) * p_seq + p_seq - 1) * hq + 1) * HeadDim;
+        std::fill_n(negative_query, HeadDim, ElementQKV(0.0f));
+        negative_query[1] = ElementQKV(-192.0f * std::sqrt(float(HeadDim)));
+        if (check_tiny_pv && b == 0) {
+          std::fill_n(pq.data.begin() + tiny_row, HeadDim, ElementQKV(0.0f));
+          pq.data[tiny_row + 1] = ElementQKV(-16.0f * std::sqrt(float(HeadDim)));
+        }
+        for (int row = 0; row < p_seq; ++row) {
+          size_t const physical = size_t(b) * p_pages + p_pt[b * p_pages + row / page_size];
+          size_t const offset = (physical * page_size + row % page_size) * hkv * HeadDim;
+          pk.data[offset + 1] = ElementQKV(1.0f);
+          pv.data[offset + 1] = ElementQKV(1.0f);
+          if (check_tiny_pv && b == 0) pv.data[offset + 2] = ElementQKV(kTinyValue);
+        }
+      }
     }
   }
   auto p_ref = host_paged_attention<ElementQKV, HeadDim, IsNhd>(
@@ -361,59 +392,88 @@ void run_pd_mixed_suite(
   }
 
   std::vector<cutlass::bfloat16_t> hp(p_ref.size()), hd(d_ref.size());
+  cutlass::mha::DeviceBuffer<cutlass::bfloat16_t> rebound;
+  rebound.reset(q, hp.size() + hd.size());
+  auto poison_outputs = [&](FmhaFwdPdMixedArguments const& args) {
+    q.memset(args.prefill.o, 0xff, hp.size() * sizeof(hp[0]));
+    q.memset(args.decode.o, 0xff, hd.size() * sizeof(hd[0]));
+  };
+  auto check_outputs = [&](FmhaFwdPdMixedArguments const& args) {
+    q.memcpy(hp.data(), args.prefill.o, hp.size() * sizeof(hp[0]));
+    q.memcpy(hd.data(), args.decode.o, hd.size() * sizeof(hd[0]));
+    q.wait_and_throw();
+    check_against_ref(hp, p_ref, p_tol, p_tol, "prefill");
+    check_against_ref(hd, d_ref, d_tol, d_tol, "decode");
+    if (check_tiny_pv) {
+      EXPECT_NEAR(float(hp[tiny_row + 2]) / kTinyValue, 1.0f, p_tol);
+    }
+  };
   std::vector<FmhaPdMixedPrefillMode> modes{FmhaPdMixedPrefillMode::kMono, FmhaPdMixedPrefillMode::kCute};
+  bool candidate = false;
+  bool fits = false;
   if (check_split_kv) {
     modes.push_back(FmhaPdMixedPrefillMode::kAutomatic);
     scheds.push_back(FmhaPdMixedSchedule::kAutomatic);
     scheds.push_back(FmhaPdMixedSchedule::kStaticSplitKV);
+    using Split = cutlass::mha::kernel::detail::PdMixedDecodeBf16D256SplitTypes;
+    using Kernel = cutlass::mha::kernel::XeFmhaFwdPdMixedMonoKernel<detail::Xe35MonoBf16D256Tag, Split, false>;
+    int const cores = cutlass::mha::query_sm_count(q);
+    int const min_prefill_wgs = p_batch * hq * cute::ceil_div(p_seq, Kernel::kBlkQ);
+    int const min_decode_wgs = Split::kSplits * d_batch * hkv;
+    candidate = min_prefill_wgs <= 4 * cores && min_decode_wgs <= cores;
+    auto const* patched = detail::pd_mixed_patched_kernel<Kernel, false>(q);
+    fits = size_t(min_prefill_wgs + min_decode_wgs) <= detail::pd_mixed_cooperative_capacity<Kernel>(q, patched);
   }
   for (auto mode : modes) {
     for (auto sched : scheds) {
-      FmhaFwdPdMixedArguments args{pa, da, sched, mode, nullptr};
+      std::string reason;
+      FmhaFwdPdMixedArguments args{pa, da, sched, mode, &reason};
       std::unique_ptr<detail::FmhaFwdPdMixedOperation> op;
-      bool const split = check_split_kv && mode != FmhaPdMixedPrefillMode::kCute &&
-                         (sched == FmhaPdMixedSchedule::kAutomatic || sched == FmhaPdMixedSchedule::kStaticSplitKV) &&
-                         d_batch * hkv * 4 <= cutlass::mha::query_sm_count(q);
+      bool const try_split = candidate && mode != FmhaPdMixedPrefillMode::kCute &&
+          (sched == FmhaPdMixedSchedule::kAutomatic || sched == FmhaPdMixedSchedule::kStaticSplitKV);
+      bool const split = try_split && fits;
       if (!split && sched == FmhaPdMixedSchedule::kStaticSplitKV) {
         EXPECT_EQ((detail::fmha_fwd_pd_mixed_prepare_typed<HeadDim, ElementQKV>(args, op)),
                   cutlass::Status::kErrorNotSupported);
+        EXPECT_EQ(op, nullptr);
+        if (try_split) EXPECT_NE(reason.find("cooperative"), std::string::npos);
         continue;
       }
+      SCOPED_TRACE(::testing::Message() << "prefill=" << int(mode) << " schedule=" << int(sched));
       ASSERT_EQ((detail::fmha_fwd_pd_mixed_prepare_typed<HeadDim, ElementQKV>(args, op)),
                 cutlass::Status::kSuccess);
       EXPECT_EQ(op->resolved_schedule() == FmhaPdMixedSchedule::kStaticSplitKV, split);
-      EXPECT_EQ(op->uses_mono_prefill(), split || mode == FmhaPdMixedPrefillMode::kMono);
+      EXPECT_EQ(op->uses_mono_prefill(), try_split || mode == FmhaPdMixedPrefillMode::kMono);
+      if (op->uses_mono_prefill() && q.get_backend() == sycl::backend::ext_oneapi_level_zero) {
+        EXPECT_TRUE(op->uses_patched_zebin());
+      }
       if (split) {
         EXPECT_EQ(op->num_subgroups(), 8);
+      } else if (try_split) {
+        EXPECT_EQ(op->num_subgroups(), 16);
+        EXPECT_EQ(op->resolved_schedule(), FmhaPdMixedSchedule::kStealDecodeToPrefill);
       }
 
-      // Run 2 consecutive launches to verify self-resetting device counters across iterations.
-      for (int iter = 0; iter < 2; ++iter) {
-        q.memset(d_po, 0xff, p_ref.size() * sizeof(cutlass::bfloat16_t));
-        q.memset(d_do, 0xff, d_ref.size() * sizeof(cutlass::bfloat16_t));
-        op->update(args);
-        op->run();
-        q.memcpy(hp.data(), d_po, hp.size() * sizeof(cutlass::bfloat16_t));
-        q.memcpy(hd.data(), d_do, hd.size() * sizeof(cutlass::bfloat16_t));
-        q.wait();
-        check_against_ref(hp, p_ref, p_tol, p_tol, "prefill");
-        check_against_ref(hd, d_ref, d_tol, d_tol, "decode");
-      }
+      // Run two back-to-back launches with rebound output buffers (no host sync between them)
+      // to verify async parameter staging and prologue counter reset.
+      auto updated = args;
+      updated.prefill.o = rebound.get();
+      updated.decode.o = rebound.get() + hp.size();
+      poison_outputs(args);
+      poison_outputs(updated);
+      op->run();
+      op->update(updated);
+      op->run();
+      check_outputs(args);
+      check_outputs(updated);
     }
   }
 
   // Also test the public one-shot entry point xe_fmha_fwd_pd_mixed_base<HeadDim>.
-  q.memset(d_po, 0, p_ref.size() * sizeof(cutlass::bfloat16_t));
-  q.memset(d_do, 0, d_ref.size() * sizeof(cutlass::bfloat16_t));
-  q.wait();
-  FmhaFwdPdMixedArguments auto_args{
-      pa, da, FmhaPdMixedSchedule::kAutomatic, FmhaPdMixedPrefillMode::kAutomatic, nullptr};
-  EXPECT_EQ(cutlass::mha::device::xe_fmha_fwd_pd_mixed_base<HeadDim>(auto_args), 0);
-  q.memcpy(hp.data(), d_po, hp.size() * sizeof(cutlass::bfloat16_t));
-  q.memcpy(hd.data(), d_do, hd.size() * sizeof(cutlass::bfloat16_t));
-  q.wait();
-  check_against_ref(hp, p_ref, p_tol, p_tol, "auto_prefill");
-  check_against_ref(hd, d_ref, d_tol, d_tol, "auto_decode");
+  FmhaFwdPdMixedArguments const args{pa, da};
+  poison_outputs(args);
+  EXPECT_EQ(cutlass::mha::device::xe_fmha_fwd_pd_mixed_base<HeadDim>(args), 0);
+  check_outputs(args);
 
   sycl::free(d_pq, q); sycl::free(d_pk, q); sycl::free(d_pv, q); sycl::free(d_po, q);
   if (d_ppt != nullptr) sycl::free(d_ppt, q);
@@ -427,7 +487,7 @@ void run_pd_mixed_suite(
 // across both HND and NHD layouts (contiguous and paged KV).
 template <class ElementQKV, int HeadDim, bool IsNhd>
 void run_varlen_batch1_sublength_test(
-    int hq, int hkv, int max_seq, int actual_seq, int page_size, bool use_page_table) {
+  int hq, int hkv, int max_seq, int actual_seq, int page_size, bool use_page_table, int d_batch = 4) {
   constexpr bool kIsFp8 = std::is_same_v<ElementQKV, cutlass::float_e4m3_t>;
   char const* kDtypeStr = kIsFp8 ? "fp8_e4m3" : "bf16";
   std::mt19937 rng(9001 + HeadDim + hq * 7 + actual_seq + int(IsNhd) * 19 + int(use_page_table) * 29);
@@ -450,7 +510,6 @@ void run_varlen_batch1_sublength_test(
   auto p_ref = host_paged_attention<ElementQKV, HeadDim, IsNhd>(
       1, hq, hkv, actual_seq, actual_seq, 0, page_size, max_pages, true, pq, pk, pv, p_pt, p_kv_rows);
 
-  int const d_batch = 4;
   int const d_kv_cache = 256;
   int const d_pages = (d_kv_cache + 1 + page_size - 1) / page_size;
   int const d_kv_rows = d_pages * page_size;
@@ -495,8 +554,8 @@ void run_varlen_batch1_sublength_test(
   auto* d_dv = alloc_copy(dv.data);
   auto* d_do = sycl::aligned_alloc_device<cutlass::bfloat16_t>(64, d_ref.size() + 256, q);
   int* d_dpt = alloc_copy(d_pt);
-  q.memset(d_po, 0, p_ref.size() * sizeof(cutlass::bfloat16_t));
-  q.memset(d_do, 0, d_ref.size() * sizeof(cutlass::bfloat16_t));
+  q.memset(d_po, 0xff, p_ref.size() * sizeof(cutlass::bfloat16_t));
+  q.memset(d_do, 0xff, d_ref.size() * sizeof(cutlass::bfloat16_t));
   q.wait();
 
   FmhaFwdArguments pa;
@@ -570,6 +629,9 @@ void run_varlen_batch1_sublength_test(
   ASSERT_EQ((detail::fmha_fwd_pd_mixed_prepare_typed<HeadDim, ElementQKV>(auto_args, op)),
             cutlass::Status::kSuccess);
   EXPECT_TRUE(op->uses_mono_prefill());
+  if (HeadDim == 256 && max_seq >= 2048) {
+    EXPECT_EQ(op->resolved_schedule(), FmhaPdMixedSchedule::kStealDecodeToPrefill);
+  }
   EXPECT_EQ(auto_args.prefill.queue, nullptr);
   op->run();
 
@@ -660,6 +722,8 @@ TEST(XE_FMHA_Fwd_PdMixed, bf16_d256_split_kv_nhd) {
   // Exercises 2-way Intra-WG Prefill Split-K (seq_len_qo >= 512) and dynamic Decode splits (> 4).
   run_pd_mixed_suite<cutlass::bfloat16_t, 256, true>(
       1, 8, 1, 512, 1, 5120, 128, true, false, true, false, true);
+  run_pd_mixed_suite<cutlass::bfloat16_t, 256, true>(
+      1, 8, 1, 576, 7, 2047, 128, true, false, true, false, true);
 #endif
 }
 
@@ -680,21 +744,58 @@ TEST(XE_FMHA_Fwd_PdMixed, bf16_d256_split_kv_selection) {
   decode.num_heads_kv = 2;
   decode.seq_len_qo = decode.seq_len_kv = 1;
   decode.seq_len_kv_cache = 2047;
-  EXPECT_TRUE(detail::pd_mixed_d256_split_kv(args, 32));
-  EXPECT_FALSE(detail::pd_mixed_d256_split_kv(args, 31));
+  using Schedule = FmhaPdMixedSchedule;
+  EXPECT_EQ(detail::pd_mixed_d256_short_schedule(args, 32), Schedule::kStaticSplitKV);
+  auto const full = detail::resolve_pd_mixed_split_kv(args, 32, 192);
+  EXPECT_EQ(full.num_wgs, 192);
+  EXPECT_EQ(full.p_split_q_blocks, 4);
+  auto const reduced = detail::resolve_pd_mixed_split_kv(args, 32, 176);
+  EXPECT_EQ(reduced.num_wgs, 176);
+  EXPECT_EQ(reduced.p_split_q_blocks, 2);
+  EXPECT_EQ(reduced.p_unsplit_q_tiles, 7);
+  EXPECT_EQ(reduced.d_splits, 4);
+  auto const minimum = detail::resolve_pd_mixed_split_kv(args, 32, 160);
+  EXPECT_EQ(minimum.num_wgs, 160);
+  EXPECT_FALSE(minimum.exceeds_capacity());
+  EXPECT_TRUE(detail::resolve_pd_mixed_split_kv(args, 32, 159).exceeds_capacity());
+  EXPECT_TRUE(detail::resolve_pd_mixed_split_kv(args, 32, 128).exceeds_capacity());
+  auto smaller = args;
+  smaller.prefill.seq_len_qo = smaller.prefill.seq_len_kv = 512;
+  smaller.decode.batch = 1;
+  for (int splits = 4; splits <= 8; ++splits) {
+    int const capacity = 80 + 2 * splits;
+    auto const plan = detail::resolve_pd_mixed_split_kv(smaller, 32, capacity);
+    EXPECT_EQ(plan.d_splits, splits);
+    EXPECT_EQ(plan.num_wgs, capacity);
+  }
+  EXPECT_EQ(detail::pd_mixed_d256_short_schedule(args, 31), Schedule::kAutomatic);
   decode.batch = 5;
-  EXPECT_FALSE(detail::pd_mixed_d256_split_kv(args, 32));
+  EXPECT_EQ(detail::pd_mixed_d256_short_schedule(args, 32), Schedule::kAutomatic);
   decode.batch = 4;
   decode.seq_len_kv_cache = 2046;
-  EXPECT_FALSE(detail::pd_mixed_d256_split_kv(args, 32));
+  EXPECT_EQ(detail::pd_mixed_d256_short_schedule(args, 32), Schedule::kStealDecodeToPrefill);
+  args.schedule = Schedule::kStaticSplitKV;
+  EXPECT_EQ(detail::pd_mixed_d256_short_schedule(args, 32), Schedule::kAutomatic);
+  args.schedule = Schedule::kAutomatic;
+  prefill.seq_len_qo = prefill.seq_len_kv = 1023;
+  EXPECT_EQ(detail::pd_mixed_d256_short_schedule(args, 32), Schedule::kAutomatic);
   decode.seq_len_kv_cache = 5120;
   prefill.seq_len_qo = prefill.seq_len_kv = 1025;
-  EXPECT_FALSE(detail::pd_mixed_d256_split_kv(args, 32));
+  EXPECT_EQ(detail::pd_mixed_d256_short_schedule(args, 32), Schedule::kStealDecodeToPrefill);
   prefill.seq_len_qo = prefill.seq_len_kv = 2048;
-  EXPECT_FALSE(detail::pd_mixed_d256_split_kv(args, 64));
+  EXPECT_EQ(detail::pd_mixed_d256_short_schedule(args, 64), Schedule::kAutomatic);
   prefill.seq_len_qo = prefill.seq_len_kv = 1024;
   args.schedule = FmhaPdMixedSchedule::kStaticPrefillHeavy;
-  EXPECT_FALSE(detail::pd_mixed_d256_split_kv(args, 32));
+  EXPECT_EQ(detail::pd_mixed_d256_short_schedule(args, 32), Schedule::kAutomatic);
+#endif
+}
+
+TEST(XE_FMHA_Fwd_PdMixed, bf16_d256_split_kv_auto_capacity) {
+#if !INTEL_TARGET_XE35
+  GTEST_SKIP() << "PD-mixed FMHA requires Xe3p (CRI)";
+#else
+  run_pd_mixed_suite<cutlass::bfloat16_t, 256, true>(
+      1, 16, 2, 1024, 4, 2047, 128, true, false, true, false, true);
 #endif
 }
 
@@ -721,12 +822,15 @@ TEST(XE_FMHA_Fwd_PdMixed, varlen_batch1_nhd_and_hnd_sublength) {
       /*hq=*/16, /*hkv=*/2, /*max_seq=*/512, /*actual_seq=*/384, /*page_size=*/128, false);
   run_varlen_batch1_sublength_test<cutlass::bfloat16_t, 128, false>(8, 2, 129, 129, 128, false);
   run_varlen_batch1_sublength_test<cutlass::bfloat16_t, 128, false>(8, 2, 512, 385, 128, false);
+  // Multi-KV-head 16-SG causal GQA8 mapping (max_seq >= 2048) with partial Q/KV tail.
+  run_varlen_batch1_sublength_test<cutlass::bfloat16_t, 128, false>(16, 2, 2048, 545, 128, false);
   // BF16 d=256 HND contiguous varlen (actual < max)
   run_varlen_batch1_sublength_test<cutlass::bfloat16_t, 256, false>(
       /*hq=*/8, /*hkv=*/2, /*max_seq=*/512, /*actual_seq=*/384, /*page_size=*/128, false);
   // BF16 d=256 NHD paged varlen (actual < max)
   run_varlen_batch1_sublength_test<cutlass::bfloat16_t, 256, true>(
       /*hq=*/8, /*hkv=*/1, /*max_seq=*/512, /*actual_seq=*/384, /*page_size=*/128, true);
+  run_varlen_batch1_sublength_test<cutlass::bfloat16_t, 256, true>(16, 2, 2048, 289, 256, true, 17);
 #endif
 }
 
@@ -898,12 +1002,61 @@ TEST(XE_FMHA_Fwd_PdMixed, resolved_backend_limits) {
   decode.page_size = 64;
   EXPECT_EQ(prepare(), cutlass::Status::kSuccess);
 
+  for (auto* input : {&prefill, &decode}) {
+    for (float scale : {0.0f, -1.0f, std::numeric_limits<float>::infinity(),
+                        std::numeric_limits<float>::quiet_NaN()}) {
+      input->softmax_scale = scale;
+      EXPECT_EQ(prepare(), cutlass::Status::kErrorInvalidProblem);
+    }
+    input->softmax_scale = 1.0f;
+  }
+
+  // Causal Q > KV prefill must be rejected during validation (both kCute and kAutomatic).
   prefill.seq_len_qo = 65;
   prefill.seq_len_kv = 32;
-  decode.num_heads_q = 16;
-  decode.stride_q = decode.stride_o = {256, 256, 16 * 256};
   EXPECT_EQ(prepare(), cutlass::Status::kErrorNotSupported);
   args.prefill_mode = FmhaPdMixedPrefillMode::kAutomatic;
   EXPECT_EQ(prepare(), cutlass::Status::kErrorNotSupported);
+
+  // Decode total_rows > 8 must be rejected when CuTe backend is selected (explicit or automatic fallback).
+  prefill.seq_len_qo = prefill.seq_len_kv = 128;
+  prefill.q = buffer.get() + 1; // unaligned -> forces kAutomatic to fall back from Mono to CuTe
+  decode.num_heads_q = 16;
+  decode.stride_q = decode.stride_o = {256, 256, 16 * 256};
+  args.prefill_mode = FmhaPdMixedPrefillMode::kCute;
+  EXPECT_EQ(prepare(), cutlass::Status::kErrorNotSupported);
+  args.prefill_mode = FmhaPdMixedPrefillMode::kAutomatic;
+  EXPECT_EQ(prepare(), cutlass::Status::kErrorNotSupported);
+  prefill.q = buffer.get();
+
+  // Multi-token GQA decode must reject unpacked (padded) HND Q/O head strides.
+  prefill.seq_len_qo = prefill.seq_len_kv = 128;
+  prefill.page_size = decode.page_size = 64;
+  decode.num_heads_q = 4;
+  decode.num_heads_kv = 2;
+  decode.seq_len_qo = 2;
+  decode.seq_len_kv = 2;
+  decode.seq_len_kv_cache = 126;
+  decode.is_causal = true;
+  decode.stride_q = decode.stride_o = {256, 4 * 256, 16 * 256}; // unpacked: head stride != 2 * 256
+  args.prefill_mode = FmhaPdMixedPrefillMode::kCute;
+  EXPECT_EQ(prepare(), cutlass::Status::kErrorNotSupported);
+  decode.stride_q = decode.stride_o = {256, 2 * 256, 8 * 256};  // packed: head stride == 2 * 256
+  EXPECT_EQ(prepare(), cutlass::Status::kSuccess);
+
+  // Block-2D surface bounds must reject oversized kv_pool_rows or byte pitch.
+  decode.seq_len_qo = decode.seq_len_kv = 1;
+  decode.seq_len_kv_cache = 127;
+  decode.num_heads_q = 8;
+  decode.num_heads_kv = 1;
+  decode.stride_q = decode.stride_o = {256, 256, 8 * 256};
+  int const pt_dummy = 0;
+  decode.page_table = &pt_dummy;
+  decode.max_pages_per_seq = 4;
+  decode.kv_pool_rows = (1 << 24); // exceeds (1 << 24) - 1
+  EXPECT_EQ(prepare(), cutlass::Status::kErrorInvalidProblem);
+  decode.kv_pool_rows = 0;
+  decode.page_table = nullptr;
+  decode.max_pages_per_seq = 0;
 #endif
 }

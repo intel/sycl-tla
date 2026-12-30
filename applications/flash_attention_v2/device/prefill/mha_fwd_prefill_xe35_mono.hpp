@@ -69,10 +69,12 @@ template <int HeadDim = 128, int QPerSg = 32>
 inline bool xe35_mono_shape_ok(FmhaFwdArguments const& a) {
   bool const fixed_len = (a.cu_seqlens_q == nullptr && a.cu_seqlens_kv == nullptr);
   // Single-sequence varlen (batch == 1) resolves exact device lengths in the mono prologue.
+  // Mono kernels read KV lengths from cu_seqlens_kv only, so seqused_kv is excluded.
   bool const varlen_b1 = (a.batch == 1 && a.cu_seqlens_q != nullptr && a.cu_seqlens_kv != nullptr &&
                           (!a.is_causal || a.seq_len_qo <= a.seq_len_kv));
   // The monolithic kernels have no sliding-window variant.
-  return a.window_left < 0 && a.head_size_qk == HeadDim && a.head_size_vo == HeadDim && a.batch > 0 &&
+  return a.window_left < 0 && a.seqused_kv == nullptr &&
+         a.head_size_qk == HeadDim && a.head_size_vo == HeadDim && a.batch > 0 &&
          a.num_heads_q > 0 && a.num_heads_kv > 0 && a.num_heads_q % a.num_heads_kv == 0 &&
          a.seq_len_qo > 0 && a.seq_len_kv > 0 && a.seq_len_kv_cache >= 0 &&
          (fixed_len || varlen_b1) &&
@@ -86,22 +88,28 @@ inline int64_t xe35_mono_kv_rows(FmhaFwdArguments const& a, int64_t kv_total) {
 }
 
 template <class ElementQKV>
+inline void xe35_mono_update_params(Xe35MonoParams<ElementQKV>& p, FmhaFwdArguments const& args) {
+  constexpr bool is_fp8 = std::is_same_v<ElementQKV, uint8_t>;
+  p.q = static_cast<ElementQKV const*>(args.q);
+  p.k = static_cast<ElementQKV const*>(args.k);
+  p.v = static_cast<ElementQKV const*>(args.v);
+  p.o = static_cast<uint16_t*>(args.o);
+  p.descale_q = is_fp8 ? args.descale_q : nullptr;
+  p.descale_k = is_fp8 ? args.descale_k : nullptr;
+  p.descale_v = is_fp8 ? args.descale_v : nullptr;
+  p.page_table = args.page_table;
+  p.cu_seqlens_q = args.cu_seqlens_q;
+  p.cu_seqlens_kv = args.cu_seqlens_kv;
+  p.cu_seqlens_kv_cache = args.cu_seqlens_kv_cache;
+}
+
+template <class ElementQKV>
 inline Xe35MonoParams<ElementQKV> xe35_mono_make_params(FmhaFwdArguments const& args) {
   constexpr double kLog2e = 1.4426950408889634074;
   constexpr int kElemBytes = int(sizeof(ElementQKV));
   int const kv_total = args.seq_len_kv_cache + args.seq_len_kv;
   Xe35MonoParams<ElementQKV> p{};
-  p.q = static_cast<ElementQKV const*>(args.q);
-  p.k = static_cast<ElementQKV const*>(args.k);
-  p.v = static_cast<ElementQKV const*>(args.v);
-  p.o = static_cast<uint16_t*>(args.o);
-  p.descale_q = args.descale_q;
-  p.descale_k = args.descale_k;
-  p.descale_v = args.descale_v;
-  p.page_table = args.page_table;
-  p.cu_seqlens_q = args.cu_seqlens_q;
-  p.cu_seqlens_kv = args.cu_seqlens_kv;
-  p.cu_seqlens_kv_cache = args.cu_seqlens_kv_cache;
+  xe35_mono_update_params(p, args);
   p.batch = args.batch;
   p.num_heads_q = args.num_heads_q;
   p.num_heads_kv = args.num_heads_kv;
@@ -109,10 +117,10 @@ inline Xe35MonoParams<ElementQKV> xe35_mono_make_params(FmhaFwdArguments const& 
   p.seq_len_kv_total = kv_total;
   p.seq_len_kv_cache = args.seq_len_kv_cache;
   p.kv_rows_surface = static_cast<int>(xe35_mono_kv_rows(args, kv_total));
-  p.pitch_q_bytes = args.stride_q.seq * kElemBytes;
-  p.pitch_k_bytes = args.stride_k.seq * kElemBytes;
-  p.pitch_v_bytes = args.stride_v.seq * kElemBytes;
-  p.pitch_o_bytes = args.stride_o.seq * 2;
+  p.pitch_q_bytes = static_cast<int>(args.stride_q.seq * kElemBytes);
+  p.pitch_k_bytes = static_cast<int>(args.stride_k.seq * kElemBytes);
+  p.pitch_v_bytes = static_cast<int>(args.stride_v.seq * kElemBytes);
+  p.pitch_o_bytes = static_cast<int>(args.stride_o.seq * 2);
   p.stride_q_head = args.stride_q.head;
   p.stride_q_batch = args.stride_q.batch;
   p.stride_k_head = args.stride_k.head;
@@ -126,21 +134,6 @@ inline Xe35MonoParams<ElementQKV> xe35_mono_make_params(FmhaFwdArguments const& 
   p.softmax_scale_log2 = static_cast<float>(double(args.softmax_scale) * kLog2e);
   p.is_causal = args.is_causal ? 1 : 0;
   return p;
-}
-
-template <class ElementQKV>
-inline void xe35_mono_update_params(Xe35MonoParams<ElementQKV>& p, FmhaFwdArguments const& args) {
-  p.q = static_cast<ElementQKV const*>(args.q);
-  p.k = static_cast<ElementQKV const*>(args.k);
-  p.v = static_cast<ElementQKV const*>(args.v);
-  p.o = static_cast<uint16_t*>(args.o);
-  p.descale_q = args.descale_q;
-  p.descale_k = args.descale_k;
-  p.descale_v = args.descale_v;
-  p.page_table = args.page_table;
-  p.cu_seqlens_q = args.cu_seqlens_q;
-  p.cu_seqlens_kv = args.cu_seqlens_kv;
-  p.cu_seqlens_kv_cache = args.cu_seqlens_kv_cache;
 }
 
 template <class MonoTag>
@@ -237,7 +230,8 @@ inline bool xe35_mono_can_implement(FmhaFwdArguments const& args) {
       args.q == nullptr || args.k == nullptr || args.v == nullptr || args.o == nullptr) {
     return false;
   }
-  if (args.page_size < 0 || args.kv_pool_rows < 0 ||
+  if (args.page_size < 0 || args.kv_pool_rows < 0 || !fmha_kv_length_fits(args, Traits::kKvTileSize) ||
+      int64_t(args.batch) * args.num_heads_q > std::numeric_limits<int>::max() ||
       (args.kv_pool_rows > 0 &&
        (args.page_table == nullptr || args.page_size <= 0 ||
         args.kv_pool_rows % args.page_size != 0))) {
@@ -250,15 +244,17 @@ inline bool xe35_mono_can_implement(FmhaFwdArguments const& args) {
        kv_total > int64_t(args.max_pages_per_seq) * args.page_size)) {
     return false;
   }
-  if (args.stride_q.seq < Traits::kHeadDim || args.stride_k.seq < Traits::kHeadDim ||
-      args.stride_v.seq < Traits::kHeadDim || args.stride_o.seq < Traits::kHeadDim) {
-    return false;
-  }
   constexpr int64_t kB = Traits::kQkvElemBytes;
-  if (((int64_t(args.stride_q.seq) * kB) & 15) != 0 ||
-      ((int64_t(args.stride_k.seq) * kB) & 15) != 0 ||
-      ((int64_t(args.stride_v.seq) * kB) & 15) != 0 ||
-      ((int64_t(args.stride_o.seq) * 2) & 15) != 0) {
+  auto valid_stride = [&](FmhaFwdStride const& stride, int heads, int64_t bytes) {
+    return stride.seq >= Traits::kHeadDim && stride.seq <= kFmhaMaxBlock2DRows / bytes &&
+           stride.seq % (16 / bytes) == 0 && stride.head >= 0 && stride.batch >= 0 &&
+           (heads == 1 || stride.head % (64 / bytes) == 0) &&
+           (args.batch == 1 || stride.batch % (64 / bytes) == 0);
+  };
+  if (!valid_stride(args.stride_q, args.num_heads_q, kB) ||
+      !valid_stride(args.stride_k, args.num_heads_kv, kB) ||
+      !valid_stride(args.stride_v, args.num_heads_kv, kB) ||
+      !valid_stride(args.stride_o, args.num_heads_q, 2)) {
     return false;
   }
   if ((reinterpret_cast<uintptr_t>(args.q) & 63) != 0 ||
@@ -267,24 +263,8 @@ inline bool xe35_mono_can_implement(FmhaFwdArguments const& args) {
       (reinterpret_cast<uintptr_t>(args.o) & 63) != 0) {
     return false;
   }
-  if ((args.num_heads_q > 1 && (((int64_t(args.stride_q.head) * kB) & 63) != 0 ||
-                                ((int64_t(args.stride_o.head) * 2) & 63) != 0)) ||
-      (args.num_heads_kv > 1 && (((int64_t(args.stride_k.head) * kB) & 63) != 0 ||
-                                 ((int64_t(args.stride_v.head) * kB) & 63) != 0)) ||
-      (args.batch > 1 && (((int64_t(args.stride_q.batch) * kB) & 63) != 0 ||
-                          ((int64_t(args.stride_k.batch) * kB) & 63) != 0 ||
-                          ((int64_t(args.stride_v.batch) * kB) & 63) != 0 ||
-                          ((int64_t(args.stride_o.batch) * 2) & 63) != 0))) {
-    return false;
-  }
-  constexpr int64_t kMax2D = (1LL << 24) - 1;
   int64_t const kv_rows = xe35_mono_kv_rows(args, kv_total);
-  if (kv_rows <= 0 || kv_rows > kMax2D || args.seq_len_qo > kMax2D ||
-      int64_t(args.stride_q.seq) * kB > kMax2D || int64_t(args.stride_k.seq) * kB > kMax2D ||
-      int64_t(args.stride_v.seq) * kB > kMax2D || int64_t(args.stride_o.seq) * 2 > kMax2D) {
-    return false;
-  }
-  return true;
+  return kv_rows > 0 && kv_rows <= kFmhaMaxBlock2DRows && args.seq_len_qo <= kFmhaMaxBlock2DRows;
 }
 
 template <class MonoTag>
