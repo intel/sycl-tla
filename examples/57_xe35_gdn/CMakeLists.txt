@@ -72,7 +72,7 @@ if(NOT "${DPCPP_HOST_COMPILER}" MATCHES "g\\+\\+")
     # "causal_conv1d/kernels/...", as in their source tree.
     target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor)
     # The source's Xe3p build macro (its build passes it). It selects the Xe3p
-    # code paths, including grf_size<512> for the prefill; without it the kernels
+    # code paths, including the 512-GRF requests; without it the kernels
     # take their non-Xe3p branches, which is not the code that ships on CRI.
     target_compile_definitions(${TARGET_NAME} PRIVATE XPU_ENABLED_XE3P=1)
     if(DRIVER MATCHES "^prefill")
