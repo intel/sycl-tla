@@ -211,14 +211,12 @@ function(cutlass_fmha_get_blhd_tests OUT_VAR)
   set(${OUT_VAR} ${BLHD_TESTS} PARENT_SCOPE)
 endfunction()
 
-if(UNIX)
-  cutlass_example_add_executable(
-    06_xe_fmha_fwd
-    06_xe_fmha_fwd.cpp
-    TEST_COMMAND_OPTIONS
-    TEST_FMHA_DISPATCHER_HELP
-  )
-endif()
+cutlass_example_add_executable(
+  06_xe_fmha_fwd
+  06_xe_fmha_fwd.cpp
+  TEST_COMMAND_OPTIONS
+  TEST_FMHA_DISPATCHER_HELP
+)
 
 set(FMHA_FWD_TARGET_OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/targets)
 
