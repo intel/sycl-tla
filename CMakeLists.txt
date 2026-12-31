@@ -1357,7 +1357,7 @@ if (CUTLASS_ENABLE_BENCHMARKS)
   add_subdirectory(benchmarks/applications benchmarks)
 endif()
 
-# Added after tests/benchmarks: Ninja releases cutlass_heavy pool jobs in
+# Added after tests/benchmarks: Ninja releases the jobs of a pool in
 # declaration order, so their few long jobs should queue ahead of the many examples.
 if (CUTLASS_ENABLE_EXAMPLES)
   add_subdirectory(examples)
@@ -1367,33 +1367,94 @@ endif()
 if (CUTLASS_ENABLE_SYCL)
   cutlass_finalize_build_partitions("${CMAKE_CURRENT_SOURCE_DIR}")
 
-  set(CUTLASS_HEAVY_JOB_POOL_SIZE 0 CACHE STRING
-    "Max concurrent compile/link jobs for memory-heavy targets under Ninja (0 = no limit)")
-  set(CUTLASS_DEFAULT_JOB_POOL_SIZE 0 CACHE STRING
-    "Max concurrent compile/link jobs for targets neither heavy nor light under Ninja (0 = no limit)")
-  # Matched against the lowercased "<source dir relative to repo>/<target name>".
+  # Job pools limit the memory of a build with Ninja; other generators ignore them.
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/JobPoolSizes.cmake)
+  set(CUTLASS_HUGE_JOB_POOL_SIZE AUTO CACHE STRING
+    "Max concurrent compile jobs for the CRI targets above the heavy budget under Ninja (AUTO = from the machine's memory, 0 = no limit)")
+  set(CUTLASS_HEAVY_JOB_POOL_SIZE AUTO CACHE STRING
+    "Max concurrent compile jobs for memory-heavy targets under Ninja (AUTO = from the machine's memory, 0 = no limit)")
+  set(CUTLASS_DEFAULT_JOB_POOL_SIZE AUTO CACHE STRING
+    "Max concurrent compile jobs for all other targets under Ninja (AUTO = from the machine's memory, 0 = no limit)")
+  set(CUTLASS_LIGHT_JOB_POOL_SIZE AUTO CACHE STRING
+    "Max concurrent compile jobs for light targets and links of all targets under Ninja (AUTO = from the machine's memory, 0 = no limit)")
+
+  # Matched against the lowercased "<source dir relative to repo>/<target name>", in the order huge, heavy, light;
+  # the rest joins the default pool. The budget per job of each pool is in cmake/JobPoolSizes.cmake.
   # Not cached so edits to the default take effect; -DCUTLASS_HEAVY_TARGET_REGEX=... still overrides.
-  # Of the examples only 06 (fmha) and 57 (gdn) are heavy; the rest fit the LOCAL_NINJA_GB_PER_JOB budget.
+  if (NOT DEFINED CUTLASS_HUGE_TARGET_REGEX AND SYCL_TARGET_INTEL_GPU_CRI)
+    string(CONCAT CUTLASS_HUGE_TARGET_REGEX
+      "^test/unit/flash_attention/(decode_varlen|fast_exp|pd_mixed)/"
+      "|/06_xe_fmha_fwd_(decode|prefill)_hdim(128|256)_q"
+      "|/06_xe_fmha_fwd_(decode_hdim128_mxfp8|prefill_hdim128_varlen_q|prefill_hdim256_varlen_fp8|pd_mixed_hdim128_fp8)")
+  endif()
   if (NOT DEFINED CUTLASS_HEAVY_TARGET_REGEX)
-    set(CUTLASS_HEAVY_TARGET_REGEX
-      "flash_attention|fmha|gdn|_gemm_kernel_obj|cutlass_benchmarks_gemm_sycl|cutlass_test_unit_cute_intel_xe$")
+    string(CONCAT CUTLASS_HEAVY_TARGET_REGEX
+      "/06_xe_fmha_fwd_decode_hdim[0-9]+_(bf|fp|mx|q)"
+      "|flash_attention/decode_lib$"
+      "|/cutlass_test_unit_cute_intel_xe$")
+    if (SYCL_TARGET_INTEL_GPU_CRI)
+      string(APPEND CUTLASS_HEAVY_TARGET_REGEX
+        "|/06_xe_fmha_fwd_(decode_hdim128_varlen|pd_mixed|prefill_.*fp8|prefill_hdim256_varlen_bf16)"
+        "|/57_xe35_gdn_decode_conv"
+        "|/cutlass_test_unit_gemm_device_unaligned_pitch_xe$")
+    endif()
   endif()
-  # Light targets join no pool, so only the overall job limit bounds them; list only targets whose
-  # compile RSS fits the LOCAL_LIGHT_GB_PER_JOB budget.
   if (NOT DEFINED CUTLASS_LIGHT_TARGET_REGEX)
-    set(CUTLASS_LIGHT_TARGET_REGEX
-      "^examples/06_bmg_flash_attention/06_xe_fmha_fwd_(prefill_|decode_hdim[0-9]+_varlen_)")
+    string(CONCAT CUTLASS_LIGHT_TARGET_REGEX
+      "^_deps/|^tools/"
+      "|^examples/(0[0-57]|09|10|11|14|51|58)_|/08_bmg_gemm_f8$"
+      "|^examples/cute/tutorial/(layout|quickstart)/"
+      "|/cutlass_benchmarks_(gemm_sycl|flash_attention_(decode|prefill)_xe)$"
+      "|^test/unit/(cute|util|gemm_tile_selector)/"
+      "|^test/unit/flash_attention/(api_dispatch|decode_dynamic_split)/")
   endif()
-  if (CUTLASS_HEAVY_JOB_POOL_SIZE GREATER 0)
-    set_property(GLOBAL APPEND PROPERTY JOB_POOLS cutlass_heavy=${CUTLASS_HEAVY_JOB_POOL_SIZE})
-    cutlass_assign_job_pools("${CMAKE_CURRENT_SOURCE_DIR}" cutlass_heavy "${CUTLASS_HEAVY_TARGET_REGEX}"
-      "${CUTLASS_LIGHT_TARGET_REGEX}")
+
+  cutlass_get_build_memory(CUTLASS_BUILD_MEMORY_MIB)
+  if (CUTLASS_HUGE_TARGET_REGEX)
+    set(CUTLASS_HAS_HUGE_TARGETS ON)
+  else()
+    set(CUTLASS_HAS_HUGE_TARGETS OFF)
   endif()
-  # Runs after the heavy pool: targets that already have a pool keep it.
-  if (CUTLASS_DEFAULT_JOB_POOL_SIZE GREATER 0)
-    set_property(GLOBAL APPEND PROPERTY JOB_POOLS cutlass_default=${CUTLASS_DEFAULT_JOB_POOL_SIZE})
-    cutlass_assign_job_pools("${CMAKE_CURRENT_SOURCE_DIR}" cutlass_default ".*"
-      "${CUTLASS_LIGHT_TARGET_REGEX}")
+  cutlass_compute_job_pool_sizes(CUTLASS_AUTO_POOL ${CUTLASS_BUILD_MEMORY_MIB} ${CUTLASS_HAS_HUGE_TARGETS})
+  foreach(POOL HUGE HEAVY DEFAULT LIGHT)
+    if (CUTLASS_${POOL}_JOB_POOL_SIZE STREQUAL "AUTO")
+      set(CUTLASS_POOL_SIZE_${POOL} ${CUTLASS_AUTO_POOL_${POOL}})
+    elseif (CUTLASS_${POOL}_JOB_POOL_SIZE MATCHES "^[0-9]+$")
+      set(CUTLASS_POOL_SIZE_${POOL} ${CUTLASS_${POOL}_JOB_POOL_SIZE})
+    else()
+      message(FATAL_ERROR "CUTLASS_${POOL}_JOB_POOL_SIZE must be AUTO or a number, not '${CUTLASS_${POOL}_JOB_POOL_SIZE}'.")
+    endif()
+  endforeach()
+  if (NOT CUTLASS_HAS_HUGE_TARGETS)
+    set(CUTLASS_POOL_SIZE_HUGE 0)
+  endif()
+
+  set(CUTLASS_HUGE_POOL_REGEX "${CUTLASS_HUGE_TARGET_REGEX}")
+  set(CUTLASS_HEAVY_POOL_REGEX "${CUTLASS_HEAVY_TARGET_REGEX}")
+  set(CUTLASS_LIGHT_POOL_REGEX "${CUTLASS_LIGHT_TARGET_REGEX}")
+  set(CUTLASS_DEFAULT_POOL_REGEX ".*")
+  # An unlimited class gets a pool too, so that it does not fall into the default pool.
+  set(CUTLASS_POOL_SUMMARY)
+  foreach(POOL HUGE HEAVY LIGHT DEFAULT)
+    if (CUTLASS_${POOL}_POOL_REGEX STREQUAL "")
+      continue()
+    endif()
+    string(TOLOWER "cutlass_${POOL}" POOL_NAME)
+    set(POOL_DEPTH ${CUTLASS_POOL_SIZE_${POOL}})
+    list(APPEND CUTLASS_POOL_SUMMARY "${POOL_NAME}=${POOL_DEPTH}")
+    if (POOL_DEPTH EQUAL 0)
+      set(POOL_DEPTH 1000000)
+    endif()
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS ${POOL_NAME}=${POOL_DEPTH})
+    cutlass_assign_job_pools("${CMAKE_CURRENT_SOURCE_DIR}" ${POOL_NAME} cutlass_light "${CUTLASS_${POOL}_POOL_REGEX}")
+  endforeach()
+  if (CMAKE_GENERATOR MATCHES "Ninja")
+    string(REPLACE ";" ", " CUTLASS_POOL_SUMMARY "${CUTLASS_POOL_SUMMARY}")
+    message(STATUS "Parallel jobs for ${CUTLASS_BUILD_MEMORY_MIB} MiB of memory (0 = no limit): ${CUTLASS_POOL_SUMMARY}")
+    math(EXPR CUTLASS_HUGE_MEMORY_MIB "${CUTLASS_LARGEST_JOB_MIB} * 10 / 9")
+    if (CUTLASS_HAS_HUGE_TARGETS AND CUTLASS_BUILD_MEMORY_MIB LESS CUTLASS_HUGE_MEMORY_MIB)
+      message(STATUS "The largest CRI flash attention unit tests need up to ${CUTLASS_LARGEST_JOB_MIB} MiB for one compile and may run out of memory on this machine")
+    endif()
   endif()
 endif()
 
