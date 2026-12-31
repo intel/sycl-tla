@@ -91,7 +91,8 @@ endfunction()
 
 # Walks every directory, including EXCLUDE_FROM_ALL ones whose targets are still
 # built as dependencies (e.g. the applications/gemm kernel objects).
-function(cutlass_assign_job_pools SOURCE_DIRECTORY POOL_NAME TARGET_REGEX EXCLUDE_REGEX)
+# Targets that already have a pool keep it.
+function(cutlass_assign_job_pools SOURCE_DIRECTORY COMPILE_POOL LINK_POOL TARGET_REGEX)
   get_property(DIRECTORY_TARGETS DIRECTORY "${SOURCE_DIRECTORY}" PROPERTY BUILDSYSTEM_TARGETS)
   foreach(TARGET_NAME IN LISTS DIRECTORY_TARGETS)
     get_target_property(TARGET_TYPE ${TARGET_NAME} TYPE)
@@ -104,19 +105,16 @@ function(cutlass_assign_job_pools SOURCE_DIRECTORY POOL_NAME TARGET_REGEX EXCLUD
     endif()
     file(RELATIVE_PATH POOL_KEY "${CMAKE_SOURCE_DIR}" "${SOURCE_DIRECTORY}/${TARGET_NAME}")
     string(TOLOWER "${POOL_KEY}" POOL_KEY)
-    if(NOT EXCLUDE_REGEX STREQUAL "" AND POOL_KEY MATCHES "${EXCLUDE_REGEX}")
-      continue()
-    endif()
     if(POOL_KEY MATCHES "${TARGET_REGEX}")
       set_target_properties(${TARGET_NAME} PROPERTIES
-        JOB_POOL_COMPILE ${POOL_NAME}
-        JOB_POOL_LINK ${POOL_NAME})
+        JOB_POOL_COMPILE ${COMPILE_POOL}
+        JOB_POOL_LINK ${LINK_POOL})
     endif()
   endforeach()
 
   get_property(SUBDIRECTORIES DIRECTORY "${SOURCE_DIRECTORY}" PROPERTY SUBDIRECTORIES)
   foreach(SUBDIRECTORY IN LISTS SUBDIRECTORIES)
-    cutlass_assign_job_pools("${SUBDIRECTORY}" ${POOL_NAME} "${TARGET_REGEX}" "${EXCLUDE_REGEX}")
+    cutlass_assign_job_pools("${SUBDIRECTORY}" ${COMPILE_POOL} ${LINK_POOL} "${TARGET_REGEX}")
   endforeach()
 endfunction()
 
