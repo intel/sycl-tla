@@ -41,8 +41,6 @@
 #undef SYCL_INTEL_TARGET
 #define SYCL_INTEL_TARGET 1
 
-#include <stdlib.h>
-
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -51,12 +49,15 @@
 #include "gemm/runner/gemm_tile_list.hpp"
 #include "gemm/runner/gemm_tile_selector.hpp"
 #include "test_device.hpp"
+#include "test_env.hpp"
 
 namespace {
 
 using cutlass::apps::gemm::GemmTileSolver;
 using cutlass::apps::gemm::kTileSelectDeclined;
 using cutlass::apps::gemm::TileCandidate;
+using cutlass::apps::gemm::test::set_env;
+using cutlass::apps::gemm::test::unset_env;
 using cutlass::apps::gemm::TileQuery;
 using cutlass::apps::gemm::detail::kTileSelectorEnv;
 using cutlass::apps::gemm::detail::TileSelection;
@@ -108,18 +109,18 @@ TEST(GemmTileSolverNonCri, EveryChoiceIsOff) {
 // The hook is off (launches run exactly as without it) whatever the variable names, and a
 // per-call choice through it gets the built-in (default) tile.
 TEST(GemmTileSolverNonCri, TheHookIsOff) {
-  unsetenv(kTileSelectorEnv);
-  unsetenv("CUTLASS_GEMM_TILE_SELECTOR_VERBOSE");
-  unsetenv("CUTLASS_GEMM_DISABLE_TILE_SOLVER");
+  unset_env(kTileSelectorEnv);
+  unset_env("CUTLASS_GEMM_TILE_SELECTOR_VERBOSE");
+  unset_env("CUTLASS_GEMM_DISABLE_TILE_SOLVER");
   for (char const *value :
        {static_cast<char const *>(nullptr), "hybrid", "model", "cost-model", "off", "other"}) {
     if (value) {
-      setenv(kTileSelectorEnv, value, 1);
+      set_env(kTileSelectorEnv, value);
     }
     testing::internal::CaptureStderr();
     TileSelectorSettings const settings = TileSelectorSettings::from_env();
     testing::internal::GetCapturedStderr();
-    unsetenv(kTileSelectorEnv);
+    unset_env(kTileSelectorEnv);
     EXPECT_FALSE(settings.built_in_model) << (value ? value : "(unset)");
     EXPECT_FALSE(TileSelection(settings).enabled()) << (value ? value : "(unset)");
   }

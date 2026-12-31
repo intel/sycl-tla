@@ -44,6 +44,7 @@
 #include "gemm/runner/gemm_tile_list.hpp"
 #include "gemm/runner/gemm_tile_selector.hpp"
 #include "test_device.hpp"
+#include "test_env.hpp"
 
 namespace {
 
@@ -58,6 +59,7 @@ using cutlass::apps::gemm::TileProblem;
 using cutlass::apps::gemm::TileSolver;
 using cutlass::apps::gemm::test::describe_test_device;
 using cutlass::apps::gemm::test::test_device;
+using cutlass::apps::gemm::test::unset_env;
 using cutlass::benchmark::built_in_tile_solver;
 using cutlass::benchmark::kTileSolverTarget;
 namespace tile_solver = cutlass::benchmark::tile_solver;
@@ -204,7 +206,7 @@ TEST(GemmTileSolver, TheSolverChoiceNamesTheSolver) {
   EXPECT_EQ(choose(off, GemmTileSolver::kHybrid), hybrid);
   EXPECT_EQ(choose(off, GemmTileSolver::kOff), kBuiltIn);
   EXPECT_EQ(choose(off, GemmTileSolver::kDefault), kBuiltIn);  // the selector is off
-  unsetenv("CUTLASS_GEMM_TILE_SELECTOR");  // kDefault below is the process default, read once
+  unset_env("CUTLASS_GEMM_TILE_SELECTOR");  // kDefault below is the process default, read once
   TileSelection on(TileSelectorSettings{/*verbose=*/false, /*built_in_model=*/true});
   EXPECT_EQ(choose(on, GemmTileSolver::kCostModel), cost);
   EXPECT_EQ(choose(on, GemmTileSolver::kDefault), hybrid);
@@ -215,8 +217,8 @@ TEST(GemmTileSolver, TheDefaultIsTheHybrid) {
   // the hybrid on CRI; see GemmTileSolverNonCri in test_tile_solver_non_cri.cpp for the off path.
   if (!kTileSolverTarget) GTEST_SKIP() << "the built-in solver default is CRI-only";
   // The process default is read once; this test reads it with neither variable set.
-  unsetenv("CUTLASS_GEMM_TILE_SELECTOR");
-  unsetenv("CUTLASS_GEMM_DISABLE_TILE_SOLVER");
+  unset_env("CUTLASS_GEMM_TILE_SELECTOR");
+  unset_env("CUTLASS_GEMM_DISABLE_TILE_SOLVER");
   EXPECT_EQ(cutlass::benchmark::resolve_tile_solver(GemmTileSolver::kDefault), GemmTileSolver::kHybrid);
 }
 

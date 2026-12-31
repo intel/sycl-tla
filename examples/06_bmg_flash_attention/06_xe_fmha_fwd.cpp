@@ -38,8 +38,14 @@
 #include <cstring>
 #include <iostream>
 #include <string>
-#include <unistd.h>
 #include <vector>
+
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "cutlass/cutlass.h"
 #include "06_xe_fmha_fwd_dispatch.hpp"
@@ -285,16 +291,29 @@ void print_usage(char const* argv0) {
 }
 
 bool is_executable(std::string const& path) {
+#ifdef _WIN32
+  return _access(path.c_str(), 0) == 0;  // exists; Windows has no execute permission bit
+#else
   return access(path.c_str(), X_OK) == 0;
+#endif
 }
 
 std::string executable_directory(char const* argv0) {
+#ifdef _WIN32
+  char* program = nullptr;  // full path, also when found through PATH
+  std::string argv0_string(_get_pgmptr(&program) == 0 && program ? program : argv0);
+  auto slash = argv0_string.find_last_of("/\\");
+#else
   std::string argv0_string(argv0);
   auto slash = argv0_string.find_last_of('/');
+#endif
   if (slash != std::string::npos) {
     return argv0_string.substr(0, slash + 1);
   }
 
+#ifdef _WIN32
+  return "";
+#else
   char path[PATH_MAX] = {};
   ssize_t size = readlink("/proc/self/exe", path, sizeof(path) - 1);
   if (size <= 0) {
@@ -307,6 +326,7 @@ std::string executable_directory(char const* argv0) {
     return "";
   }
   return resolved_path.substr(0, slash + 1);
+#endif
 }
 
 std::string executable_path(char const* argv0, std::string const& selected_target) {
@@ -428,10 +448,33 @@ int main(int argc, char const** argv) {
   }
 
   std::string selected_target = concrete_target_name(options);
+#ifdef _WIN32
+  std::string selected_path = executable_path(argv[0], selected_target + ".exe");
+#else
   std::string selected_path = executable_path(argv[0], selected_target);
+#endif
   std::vector<std::string> forwarded_args = make_forwarded_args(argc, argv, options, selected_path);
   print_execution_command(forwarded_args);
 
+#ifdef _WIN32
+  // Windows cannot replace a process: _execv returns to the caller at once, so spawn, wait and pass
+  // the exit code on. _spawnv joins the arguments with spaces, so those with spaces need quotes.
+  std::vector<std::string> quoted_args;
+  for (auto const& arg : forwarded_args) {
+    quoted_args.push_back(arg.find(' ') == std::string::npos ? arg : '"' + arg + '"');
+  }
+  std::vector<char const*> spawn_args;
+  for (auto const& arg : quoted_args) {
+    spawn_args.push_back(arg.c_str());
+  }
+  spawn_args.push_back(nullptr);
+
+  std::cout.flush();
+  intptr_t exit_code = _spawnv(_P_WAIT, selected_path.c_str(), spawn_args.data());
+  if (exit_code != -1) {
+    return static_cast<int>(exit_code);
+  }
+#else
   std::vector<char*> exec_args;
   exec_args.reserve(forwarded_args.size() + 1);
   for (auto& arg : forwarded_args) {
@@ -444,6 +487,7 @@ int main(int argc, char const** argv) {
   } else {
     execv(selected_path.c_str(), exec_args.data());
   }
+#endif
   if (errno == ENOENT) {
     print_missing_executable_error(options, selected_target, selected_path);
     return EXIT_FAILURE;

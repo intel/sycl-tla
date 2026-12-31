@@ -29,6 +29,8 @@
 *
 **************************************************************************************************/
 
+#include <chrono>
+#include <thread>
 #include <sycl/sycl.hpp>
 #include <cute/util/compat.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -437,7 +439,7 @@ test_case(sycl::queue &Q, int m, int n, int k, int iterations, int verify)
   if (first)
     first = false;
   else
-    sleep(1);
+    std::this_thread::sleep_for(std::chrono::seconds(1));
 }
 
 int main(int argc, const char** argv)
